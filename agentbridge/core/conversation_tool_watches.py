@@ -60,6 +60,27 @@ def definitions(service, subject, credential, route):
     return _tools(route.get("watchCreate") is True, route.get("autonomy"))
 
 
+def limited(tool, limits):
+    """Constrain each mutation at the schema and at dispatch, including signed retries."""
+    key = tool["name"]
+    if key not in SINGLE_ONLY or not any(limits.get(k) for k in ("noFetch", "previewOnly", "noSend")):
+        return tool
+    spec = tool["parameters"]
+    fields = dict(spec["properties"])
+    fields.pop("proposal", None)
+    if key == CREATE or limits.get("previewOnly"):
+        if "preview" not in fields:
+            return None
+        return dict(tool, description="本轮仅可传 preview 在本地核对关注设置。不会更改关注、回源或发送。",
+                    parameters=dict(spec, required=[*spec["required"], "preview"], properties=fields))
+    # Never resume a background check or preserve an implicit push target on
+    # a restricted turn. GET.preview still compares the proposed configuration.
+    fields["action"] = dict(type="string", enum=["pause", "stop"])
+    fields.pop("preview", None)
+    return dict(tool, description="仅可暂停或停止原关注，须本人确认。不会发送通知或取消流程。",
+                parameters=dict(spec, properties=fields))
+
+
 def validate(key, args):
     if key not in KEYS:
         raise PermissionError
@@ -91,6 +112,12 @@ def preflight(service, subject, credential, row, state, key, args):
     if row["subject"] != subject or (route.get("watchCreate") is not True and (
             key == CREATE or key == UPDATE and args["action"] not in ("pause", "stop"))):
         raise PermissionError
+    if key in SINGLE_ONLY and (limits := state.get("limits")):
+        original = next(t for t in _tools(route.get("watchCreate"), route.get("autonomy")) if t["name"] == key)
+        selected = limited(original, limits)
+        if not selected:
+            raise PermissionError
+        oa._validate(args, selected["parameters"])
     _require(service, subject, credential, route)
     if ("preview" in args or "proposal" in args) and not (route.get("autonomy") and route.get("watchCreate")):
         raise PermissionError
@@ -134,9 +161,17 @@ def _watch(state, watch):
                       "last_checked_at next_check_at last_verified_at last_source_observed_at last_check_status "
                       "background_paused change_seq pause_reason consecutive_failures")
     public.update(watchRef=ref, **_strings(watch, "event_types"), pushCount=len(watch.get("endpoint_ids", [])))
+    if state["route"].get("autonomy"):
+        # A visible comparison aid only. An operation still needs an issued
+        # reference, owner binding, version and an explicit confirmation.
+        public["watchCode"] = hints[ref]["watchCode"] = _watch_code(watch)
     if watch.get("snapshot"):
         public["snapshot"] = _workflow_row(watch["snapshot"])
     return public
+
+
+def _watch_code(watch):
+    return digest(["watch", watch["watch_id"]])[:12].upper()
 
 
 def _event(item):
@@ -168,6 +203,8 @@ def summary(state, args):
             options["保留原提醒端点数"] = current["pushCount"]
     if "endpointRefs" in options:
         options["telegram"] = _hosts(state, options.pop("endpointRefs"))
+    if "watchRef" in args and state["route"].get("autonomy"):
+        return dict(args, 关注核对码=_watch_code(_resume(state)["watches"][args["watchRef"]]), proposal=options)
     return dict(args, proposal=options)
 
 

@@ -269,6 +269,8 @@ def test_m5_cross_host_inspect_material_and_web_auto_continue(conversation, monk
 
 @pytest.mark.parametrize("relogin", [False, True])
 def test_m5_web_confirm_oa_detail_sets_auto_continue(tmp_path, monkeypatch, relogin):
+    from tests.support.native_actions import legacy_oa_offers
+    legacy_oa_offers(monkeypatch)
     from tests import test_conversation_proposals as base
     from tests.support.native_tool_scenarios import workspace
     with workspace(tmp_path) as lab:

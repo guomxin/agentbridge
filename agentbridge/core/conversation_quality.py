@@ -282,3 +282,55 @@ def measure(rows, *, observations=None):
     return [
         dict(entry=key[0], intent=key[1], outcome=key[2], **counts) for key, counts in sorted(groups.items())
     ]
+
+
+def record_tool_outcomes(db, turn, step, calls, outputs, blocked, reused, *, direct=False):
+    """Bounded aggregate independent of the detailed event window and of host retries."""
+    row = db.execute("SELECT json_extract(options,'$.nativeStats') FROM conversation_turn_contexts WHERE turn=?",
+                     (turn,)).fetchone()
+    if row is None:
+        return
+    stats = json.loads(row[0] or "{}")
+    counts = Counter(stats.get("counts", {}))
+    counts["groups"] += 1
+    for i, (call, output) in enumerate(zip(calls, outputs, strict=True)):
+        name = call["key"]
+        result = output.get("result")
+        scope = result.get("scope") if isinstance(result, dict) else None
+        coverage = result.get("coverage") if isinstance(result, dict) else None
+        incomplete = any(isinstance(v, dict) and v.get("complete") is False for v in (scope, coverage))
+        if i in blocked:
+            kind = "preflightDenied"
+        elif call["callId"] in reused:
+            kind = "cached"
+        elif name in {"discover", "describe"}:
+            kind = "discovery"
+        elif name in {"read_context", "search_context"}:
+            kind = "history"
+        elif name in {"list_results", "read_result", "analyze_results"}:
+            kind = "local"
+        elif output.get("cardPrepared") or isinstance(result, dict) and result.get("cardPrepared"):
+            kind = "prepared"
+        elif output.get("status") == "confirmation_required":
+            kind = "waiting"
+        else:
+            # Count adapter calls here. Only the operations ledger proves
+            # whether a provider was contacted, and how many times.
+            kind = "adapter"
+        counts[kind] += 1
+        reason = None
+        if i in blocked:
+            reason = blocked[i].get("reason", "preflight")
+        elif incomplete or output.get("status") == "partial":
+            reason = "partial"
+        elif output.get("status") in {"login_required", "invalid_arguments", "rejected", "unavailable",
+                                     "failed", "unknown"}:
+            reason = output["status"]
+        if reason:
+            counts["incomplete"] += 1
+            stats.setdefault("firstIssue", dict(step=step, ordinal=i, reason=reason, kind=kind))
+    stats.update(counts=dict(counts), lastGroupAt=time.time())
+    if direct:
+        stats["directReadyAt"] = stats["lastGroupAt"]
+    db.execute("UPDATE conversation_turn_contexts SET options=json_set(options,'$.nativeStats',json(?)) WHERE turn=?",
+               (json.dumps(stats), turn))

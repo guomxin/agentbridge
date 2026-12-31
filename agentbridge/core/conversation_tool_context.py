@@ -22,8 +22,17 @@ _PAGE = 8
 _FIELDS = ("prompt", "answer", "document", "results")
 
 
-def definitions():
+def definitions(*, no_history=False):
     from .conversation_tool_catalog import _tool
+    if no_history:
+        return [
+            _tool("draft_document", "仅能将本轮最终正文作为新文稿，不能读取或修订原文稿。"),
+            _tool(SEARCH, "用助手目录中分配给本人的完整 id 和模式读取方法及必读资料。不能读取历史。",
+                  ["kind", "query"], kind=dict(type="string", enum=["method"]),
+                  query=dict(type="string", minLength=1, maxLength=128),
+                  profile=dict(type="string", minLength=1, maxLength=128),
+                  version=dict(type="string", minLength=1, maxLength=128)),
+        ]
     return [
         _tool("draft_document", "将本轮最终正文作为会话文稿，不外发。新建不传参数，修订传已查文稿的 contextRef。对读仅用 read_context。",
               contextRef=dict(type="string", pattern="^[0-9a-f]{32}$")),
@@ -147,7 +156,9 @@ def _history(db, service, row, audience, cache, kind, query, source_id):
 
 def execute(service, row, state, key, args, *, token=None):
     validate(key, args)
-    if state.get("limits", {}).get("noHistory") or not state["route"].get("autonomy") or not enabled("derived-read"):
+    no_history = bool(state.get("limits", {}).get("noHistory"))
+    if (not state["route"].get("autonomy") or not enabled("derived-read")
+            or no_history and not (key == SEARCH and args.get("kind") == "method" or key == "draft_document" and not args)):
         raise ValueError
     private = state["private"].setdefault("contexts", {})
     query = args.get("query", "").strip().casefold()
@@ -172,9 +183,10 @@ def execute(service, row, state, key, args, *, token=None):
             raise PermissionError
         options = json.loads(event["options"])
         decision = options.get("decision") or {}
-        if options.get("turnLimits", {}).get("noHistory"):
+        if bool(options.get("turnLimits", {}).get("noHistory")) != no_history:
             raise PermissionError
-        current = memory.capture_project(db, row["subject"], row["conversation"])
+        current = (dict(projectRevision=memory.scope_revision(db, row["conversation"])) if no_history
+                   else memory.capture_project(db, row["subject"], row["conversation"]))
         if any(options.get(k) != value for k, value in current.items()):
             raise ValueError
         row = dict(row, tool_route=state["route"], context=dict(

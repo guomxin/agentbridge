@@ -501,6 +501,9 @@ _WORKFLOW_LIST_OUTPUT_SCHEMA = {
                 "status": {"type": "string"},
                 "queryApplied": {"type": "boolean"},
                 "dateBasis": {"type": "string"},
+                "dateBasisProven": {"type": "boolean"},
+                "source_exhausted": {"type": "boolean"},
+                "output_truncated": {"type": "boolean"},
                 "requestedRange": {
                     "type": "object",
                     "properties": {
@@ -1175,21 +1178,25 @@ class SeeyonCentralAdapter:
             "done": "processed_at",
             "sent": "initiated_at",
         }.get(collection, "collection_display_date")
-        raw_items = [item for item in parsed.get("items") or [] if isinstance(item, dict)]
-        date_basis_is_exact = all(
-            str(item.get("date_basis") or "unknown") == expected_date_basis
-            for item in raw_items
-        )
-        public_items = [_public_workflow_item(item, collection) for item in parsed.get("items") or []]
-        public_items = [item for item in public_items if item.get("title")]
+        raw_items = parsed.get("items")
+        if parsed.get("error") or not isinstance(raw_items, list) or any(not isinstance(item, dict) for item in raw_items):
+            raise SeeyonReadContractMismatch("The OA workflow source did not return a valid list.")
+        rows = [(_public_workflow_item(item, collection), item.get("date_basis") == expected_date_basis)
+                for item in raw_items]
+        rows = [(item, exact) for item, exact in rows if item.get("title")]
+        date_basis_is_exact = all(exact for _, exact in rows)
+        public_items = [item for item, _ in rows]
         source_count = len(public_items)
         unparsed_date_count = 0
         if start_date or end_date:
             date_filtered_items = []
-            for item in public_items:
+            for item, exact in rows:
                 item_date = _workflow_item_date(item.get("date"))
                 if item_date is None:
                     unparsed_date_count += 1
+                    continue
+                if not exact:
+                    # A display fallback cannot prove an initiation or processing date.
                     continue
                 if start_date and item_date < start_date:
                     continue
@@ -1209,7 +1216,7 @@ class SeeyonCentralAdapter:
         public_items = public_items[:limit]
         output_truncated = matched_count > len(public_items)
         total = parsed.get("total")
-        numeric_total = int(total) if isinstance(total, int) else None
+        numeric_total = total if type(total) is int else None
         source_exhausted = (
             numeric_total is not None and numeric_total == source_count
             and int(parsed.get("page") or 1) == 1
@@ -1234,12 +1241,12 @@ class SeeyonCentralAdapter:
         completion_reason = (
             "result_limit_truncated"
             if output_truncated
-            else str(evidence["completionReason"])
-            if evidence
             else "date_basis_not_proven"
             if query_applied and not date_basis_is_exact
             else "unparsed_dates_in_scanned_rows"
             if query_applied and unparsed_date_count
+            else str(evidence["completionReason"])
+            if evidence
             else "source_exhausted"
             if source_exhausted
             else "loaded_page_does_not_cover_requested_range"
@@ -1262,6 +1269,9 @@ class SeeyonCentralAdapter:
             "pagesFetched": int(evidence.get("pagesFetched", 1)),
             "scanBudget": int(evidence.get("scanBudget", source_count)),
             "dateBasis": expected_date_basis,
+            "dateBasisProven": date_basis_is_exact,
+            "source_exhausted": source_exhausted,
+            "output_truncated": output_truncated,
             "requestedRange": {
                 "start": start_date.isoformat() if start_date else None,
                 "end": end_date.isoformat() if end_date else None,
@@ -1812,6 +1822,8 @@ class SeeyonCentralAdapter:
                 if affair_id in tracked_ids and affair_id not in source_rows:
                     source_rows[affair_id] = {
                         **item,
+                        # Reconciled history rows have no tracked-grid display date.
+                        "date_basis": item.get("date_basis") or "unknown",
                         "open_from": open_from,
                     }
 
@@ -1970,6 +1982,7 @@ class SeeyonCentralAdapter:
                     "title": title,
                     "status": str(raw_item.get("status") or ""),
                     "date": str(raw_item.get("date") or ""),
+                    "date_basis": raw_item.get("date_basis", "collection_display_date"),
                     "category": str(raw_item.get("category") or ""),
                     "raw_text": str(raw_item.get("raw_text") or "")[:800],
                     "href": href,
@@ -2272,11 +2285,11 @@ def _validated_optional_date(value, name: str) -> date | None:
 
 
 def _workflow_item_date(value) -> date | None:
-    match = re.search(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)", str(value or ""))
-    if match is None:
+    matches = re.findall(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)", str(value or ""))
+    if len(matches) != 1:
         return None
     try:
-        return date(int(match[1]), int(match[2]), int(match[3]))
+        return date(*map(int, matches[0]))
     except ValueError:
         return None
 

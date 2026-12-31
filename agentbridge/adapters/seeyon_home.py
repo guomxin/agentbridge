@@ -214,6 +214,7 @@ def parse_pending_projection(projection: dict, *, base_url: str) -> dict:
                 "title": title,
                 "sender": _cell_text(cells, 1),
                 "date": _cell_text(cells, 2),
+                "date_basis": "collection_display_date",
                 "category": _cell_text(cells, 3),
                 "affair_id": _query_value(raw_href, "affairId", base_url=base_url)
                 or str(title_cell.get("id") or ""),

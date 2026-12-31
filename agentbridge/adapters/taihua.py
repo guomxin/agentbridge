@@ -14,6 +14,7 @@ from agentbridge.adapters.base import (
     AdapterSessionCheckUnavailable,
     AdapterUnsupportedAuthMethod,
 )
+from agentbridge.adapters.field_dates import business_day
 from agentbridge.core.capability import CapabilityRegistry, CapabilitySpec
 from agentbridge.core.write_workflow import WriteWorkflowDefinition
 
@@ -153,6 +154,10 @@ class TaihuaSessionCheckUnavailable(AdapterSessionCheckUnavailable):
     pass
 
 
+class TaihuaPersonalLogDateUnavailable(TaihuaSessionCheckUnavailable):
+    """The personal-log comparison cannot validate a source date."""
+
+
 class TaihuaWorkLogContractMismatch(RuntimeError):
     pass
 
@@ -171,6 +176,10 @@ class TaihuaDuplicateWorkLog(TaihuaBusinessRuleRejected):
 
 class TaihuaQueryFilterUnverified(AdapterBusinessRuleRejected):
     error_code = "QUERY_FILTER_UNVERIFIED"
+
+
+class TaihuaLogDateUnverified(TaihuaQueryFilterUnverified):
+    error_code = "LOG_DATE_UNVERIFIED"
 
 
 class TaihuaCentralAdapter:
@@ -263,7 +272,12 @@ class TaihuaCentralAdapter:
 
     def invoke_capability(self, capability_name: str, worker, arguments: dict) -> dict:
         if capability_name == TAIHUA_MY_LOGS_CAPABILITY:
-            return self.list_my_logs(worker, arguments)
+            try:
+                return self.list_my_logs(worker, arguments)
+            except TaihuaPersonalLogDateUnavailable as exc:
+                # Preserve the direct comparison contract. A read-only query
+                # can report the date gap without requesting a session check.
+                raise TaihuaLogDateUnverified(str(exc)) from exc
         if capability_name == TAIHUA_TEAM_LOGS_CAPABILITY:
             return self.list_team_logs(worker, arguments)
         if capability_name == TAIHUA_PROJECT_SEARCH_CAPABILITY:
@@ -300,12 +314,11 @@ class TaihuaCentralAdapter:
             if multi_day and identity in seen:
                 raise TaihuaSessionCheckUnavailable("个人日志响应含重复标识，无法核实条数。")
             seen.add(identity)
-            try:
-                log_date = _normalize_date(row.get("logDate"), "logDate")
-            except (ValueError, TypeError):
-                raise TaihuaSessionCheckUnavailable("个人日志响应行日期无效。") from None
+            log_date = business_day(row.get("logDate"))
+            if log_date is None or log_date != str(row["logDate"]).strip():
+                raise TaihuaPersonalLogDateUnavailable("个人日志响应行日期无效。")
             if multi_day and not start_date <= log_date <= end_date:
-                raise TaihuaSessionCheckUnavailable("个人日志响应超出请求日期范围。")
+                raise TaihuaPersonalLogDateUnavailable("个人日志响应超出请求日期范围。")
         items = [_normalize_work_log(item) for item in payload[offset:offset + limit]]
         has_more = offset + len(items) < len(payload)
         return {
@@ -363,6 +376,8 @@ class TaihuaCentralAdapter:
         query = urlencode(params, doseq=True)
         payload = self._authorized_json(worker, "GET", f"/api/work-logs/team?{query}")
         content, total = _page_content(payload, "团队日志")
+        if len(content) != len(payload["content"]):
+            raise TaihuaSessionCheckUnavailable("团队日志接口返回无效记录。")
         _verify_team_log_filters(
             content,
             date_filters=date_filters,
@@ -964,8 +979,12 @@ def _verify_team_log_filters(
                 raise TaihuaQueryFilterUnverified(
                     "团队日志接口未按部门条件筛选，已停止返回可能的全量结果。"
                 )
+    if not date_filters:
+        return
     for item in content:
-        actual_date = str(item.get("logDate") or "")[:10]
+        actual_date = business_day(item.get("logDate"))
+        if actual_date is None:
+            raise TaihuaLogDateUnverified("团队日志响应行缺少可核实的日志日期。")
         if "logDate" in date_filters and actual_date != date_filters["logDate"]:
             raise TaihuaQueryFilterUnverified(
                 "团队日志接口未按日志日期筛选，已停止返回可能的全量结果。"

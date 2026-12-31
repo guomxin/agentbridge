@@ -13,7 +13,7 @@ from tests.test_native_tool_oa import DETAIL, ITEM, NEXT, QUERY, SENT, STATE, TE
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
+def direct_client(tmp_path, monkeypatch):
     with workspace(tmp_path) as lab:
         client = _client(lab, monkeypatch)
         monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True, oa=True, links=True)]))
@@ -21,6 +21,13 @@ def client(tmp_path, monkeypatch):
         sid = sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)["session_id"]
         sessions.activate(sid, observed_principal_ref=OWNER)
         yield client
+
+
+@pytest.fixture
+def client(direct_client, monkeypatch):
+    from tests.support.native_actions import legacy_oa_offers
+    legacy_oa_offers(monkeypatch)
+    return direct_client
 
 
 def _confirm(client, key, args, result):

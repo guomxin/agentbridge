@@ -182,7 +182,7 @@ def _risk(key, args, state):
         return "发送完整原件，收件人仅限本人已配对私聊"
     if key == "inspect_material" and state["private"].get("materials"):
         return "允许本会话已授权的宿主模型使用指定材料整理本次结果，限一次"
-    from . import conversation_tool_oa as oa, conversation_tool_proposal as proposal
+    from . import conversation_tool_proposal as proposal
     from . import conversation_tool_authoring as authoring, conversation_tool_plans as plans
     from . import conversation_tool_watches as watches, conversation_tool_reports as reports
 
@@ -196,8 +196,6 @@ def _risk(key, args, state):
         return "login"
     if key == "agentbridge_task_cancel":
         return "cancellation"
-    if key in oa._MAY_MARK_READ:
-        return "查询所列范围，可能标为已读"
     if key in plans.SINGLE_ONLY:
         return "立即启动持久计划，查询可能标为已读" if key == plans.PREPARE else "取消计划，已执行的步骤无法撤回"
     if key in watches.SINGLE_ONLY and "preview" not in args:
@@ -263,6 +261,7 @@ _FIELD_LABELS = {
     "title": "标题", "name": "名称", "filename": "文件", "date": "日期", "collection": "范围",
     "sender": "发起人", "affair_id": "事项编号", "temporal": "时间范围", "selection": "筛选",
     "delivery": "投递状态", "keyword": "关键词", "limit": "条数上限", "document_type": "证照类型",
+    "certificateCode": "证照核对码",
     "requested_version": "版本", "source_id": "数据源", "query_capability": "查询能力",
     "operation": "操作", "scope": "说明", "row_count": "行数", "original_row_count": "原行数",
     "comparison": "对比", "status": "状态", "fileCount": "文件数", "message": "提示",
@@ -445,7 +444,7 @@ def _summary(row, key, args, state):
                             objects.append(current)
                         break
     fields = {"title", "date", "collection", "sender", "name", "filename", "requested_version", "document_type",
-              "affair_id", "temporal", "selection", "delivery", "keyword", "limit"}
+              "affair_id", "temporal", "selection", "delivery", "keyword", "limit", "certificateCode"}
     public = [{k: v for k, v in obj.items() if k in fields} for obj in objects]
     data = oa._arguments(row, state, key, args) if key == oa._HISTORY else args
     if key == "database_execute":
@@ -478,7 +477,16 @@ def _new(db, row, call_id, kind, status, request_hash, *, item=0, expires=None, 
 
 
 def reserve(db, service, row, state, call, args, token):
+    from . import conversation_tool_oa as oa
     key = call["key"]
+    if key == oa._NEXT and (stop := oa.history_stop(service, row, state, args)):
+        source = oa.results.resolve(state, args["cursorRef"], "cursorRef")
+        if prior := source.get("priorRead"):
+            # Preserve the original cursor when this endpoint cannot consume it.
+            db.execute("""UPDATE conversation_turn_contexts
+                SET options=json_set(options,'$.historyReturn',json(?)) WHERE turn=?""",
+                (catalog.encode(prior).decode(), row["id"]))
+        return stop
     reason = _risk(key, args, state)
     if not reason:
         return
@@ -517,20 +525,11 @@ def reserve(db, service, row, state, call, args, token):
         summary = _summary(row, key, args, state)
     aid = uuid4().hex
     from . import conversation_oa_pages, conversation_read_groups
-    from . import conversation_tool_oa as oa
     if key == oa._NEXT or key == oa._DETAIL and args.get("continueText"):
         name = "cursorRef" if key == oa._NEXT else "rowRef"
         source = oa.results.resolve(state, args[name], name)
-        if key == oa._NEXT:
-            if reason_to_stop := oa.history_stop(service, row, state, args):
-                if source.get("priorRead"):
-                    # Keep only the requested cursor across this non-executing turn.
-                    db.execute("""UPDATE conversation_turn_contexts
-                        SET options=json_set(options,'$.historyReturn',json(?)) WHERE turn=?""",
-                        (catalog.encode(source["priorRead"]).decode(), row["id"]))
-                return reason_to_stop
-            if source.get("origin"):
-                private["historyOrigin"] = source["origin"]
+        if key == oa._NEXT and source.get("origin"):
+            private["historyOrigin"] = source["origin"]
         if source.get("priorRead"):
             private["priorRead"] = source["priorRead"]
     response = dict(status="confirmation_required", submitted=False, executed=False,
@@ -678,7 +677,7 @@ def _check(db, service, aid, *, waiting=False):
         from . import conversation_tool_materials
         conversation_tool_materials.extend(tools, state["private"])
         if key in ("inspect_material", "send_original"):
-            conversation_tool_materials.recheck(db, service, row, state["private"], args)
+            conversation_tool_materials.recheck(db, service, row, state, args)
     if record["revision"] != catalog.revision(service, subject, token, route, tools):
         raise PermissionError
     state.update(actionId=aid, confirmed=True, index={t["name"]: t for t in tools}, refs={})

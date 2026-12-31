@@ -1,4 +1,4 @@
-"""Bounded reads of one owner-approved OA item or history query."""
+"""Bounded reads of one OA item or history query, including pending legacy decisions."""
 from copy import deepcopy
 import time
 from threading import Lock
@@ -30,8 +30,8 @@ UNKNOWN = "unknown"
 _MESSAGES = {
     COMPLETE: "",
     SOURCE_PARTIAL: "OA 尚未核实全部范围或详情。",
-    CALL_LIMIT: "已到本次确认的调用次数上限。",
-    SIZE_LIMIT: "已到本次确认的数量上限，或剩余额度不足一页。",
+    CALL_LIMIT: "已到本次读取的调用次数上限。",
+    SIZE_LIMIT: "已到本次读取的数量上限，或剩余额度不足一页。",
     TIME_LIMIT: "剩余时间不足以继续读取。",
     SOURCE_CHANGED: "来源、版本或分页信息无法核对，已停止拼接。",
     SCOPE_CHANGED: "原会话或指令已变化，已停止续读。",
@@ -46,7 +46,7 @@ class _Changed(ValueError):
 
 
 def plan(state, key, args):
-    """A model can request a proposal. Only a presented and signed decision activates it."""
+    """Freeze the same source, time and size bounds for direct reads and old proposals."""
     if key not in KEYS or args.get("readThrough") is not True:
         return None
     if (not state["route"].get("autonomy") or not state["route"].get("oa")
@@ -249,7 +249,7 @@ def _result(state, progress, reason):
             obj.pop("next", None)
         notice += "请先到 OA 核对缺项。"
     elif reason != COMPLETE and not at_end:
-        notice += "请在原查询下另行请求核对缺项并确认。"
+        notice += "可在原查询范围内继续核对缺项。"
     result["readThrough"] = dict(pages=progress["pages"], stopReason=reason, notice=notice,
                                  start=start, count=count, complete=reason == COMPLETE)
     if at_end:
@@ -332,6 +332,28 @@ _ACTIVE = set()
 _LOCK = Lock()
 
 
+def read_direct(service, host, token, row, state, key, args, call_id, check_current):
+    """Use the live tool reservation. A direct read never issues or consumes a decision."""
+    policy = plan(state, key, args)
+    if not policy:
+        raise ValueError
+    policy["authority"] = oa.pin(service, row["subject"], token, state["route"])
+    scoped = dict(state, private=dict(state["private"], oaPages=policy))
+    output = _run(service, host, token, row, scoped, key, args, call_id, check_current, direct=True)
+    if output["status"] == UNKNOWN:
+        output.update(effectUnknown=True, nextStep="读取结果不明，可能已标为已读，请先到 OA 核对，勿重复读取。")
+    # The continuation consumes just its own cursor. Unrelated aliases still
+    # belong to this turn, including other rows in the original listing.
+    objects = state["private"].setdefault("oa", {})
+    if "result" in output:
+        objects.update(scoped["private"]["oa"])
+    if key == oa._NEXT:
+        objects.pop(args["cursorRef"], None)
+    if key == oa._DETAIL and args.get("continueText") and "result" not in output:
+        objects[args["rowRef"]].pop("next", None)
+    return output
+
+
 def execute(service, host, token, row, state, key, args, aid, check_current):
     with _LOCK:
         if aid in _ACTIVE:
@@ -350,6 +372,12 @@ def _execute(service, host, token, row, state, key, args, aid, check_current):
     if (not expected or not state.get("confirmed") or state.get("actionId") != aid
             or policy != dict(expected, authority=oa.pin(service, row["subject"], token, state["route"]))):
         raise PermissionError
+    return _run(service, host, token, row, state, key, args, aid, check_current, direct=False)
+
+
+def _run(service, host, token, row, state, key, args, aid, check_current, *, direct):
+    from .conversation_tool_field import ReadExpired
+    policy = state["private"]["oaPages"]
     deadline = time.monotonic() + policy["seconds"]
     progress = dict(pages=0)
     while True:
@@ -358,13 +386,18 @@ def _execute(service, host, token, row, state, key, args, aid, check_current):
 
         def before_page(data, task):
             progress["pending"] = dict(request=request, digest=catalog.digest(data), task=task, key=key, args=args)
-            _save(service, aid, check_current, progress, state)
+            if not direct:
+                _save(service, aid, check_current, progress, state)
 
         try:
             check_current()
+            if policy["authority"] != oa.pin(service, row["subject"], token, state["route"]):
+                raise PermissionError
             catalog.validate(catalog.visible(state), key, args)
             reply = oa.execute(service, host, token, row, candidate, key, args, request, before_page=before_page)
             if reply["status"] != "succeeded":
+                if direct and not progress["pages"]:
+                    return reply
                 return _result(state, progress, UNAVAILABLE)
             accepted = _merge(candidate, reply["result"])
             key, args, reason = _next(accepted, policy)
@@ -372,10 +405,17 @@ def _execute(service, host, token, row, state, key, args, aid, check_current):
                 reason = TIME_LIMIT
             if reason:
                 accepted["stop"] = reason
-            _save(service, aid, check_current, accepted, state)
+            if direct:
+                check_current()
+            else:
+                _save(service, aid, check_current, accepted, state)
             progress = accepted
             if reason:
                 return _result(state, progress, reason)
+        except ReadExpired:
+            if direct:
+                raise
+            return _result(state, progress, SCOPE_CHANGED)
         except PermissionError:
             return _result(state, progress, SCOPE_CHANGED)
         except _Changed:

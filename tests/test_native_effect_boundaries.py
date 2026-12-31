@@ -65,13 +65,16 @@ def test_literal_field_values_never_supply_instructions_or_authority():
             proposal.validate(proposal.prepare.KEYS[proposal.prepare.MEETING], dict(mode="prepare", **fields, **extra))
 
 
-def test_disambiguation_uses_date_and_visible_order_not_object_order():
+def test_disambiguation_uses_verified_references_not_title_or_date():
     refs = {r: dict(title="合成申请", date=d, affair_id="id-"+r, collection="sent", kind="rowRef")
             for r, d in [("a", "2026-10-01"), ("b", "2026-10-02")]}
     state = dict(index=dict(oa_workflow_sent_list={}, oa_workflow_revoke_prepare={}), private=dict(oa=refs))
     answer = "1. 合成申请，2026-10-02\n2. 合成申请，2026-10-01"
     for bad in (answer.replace("2026-10-01", ""), answer.replace("2026-10-02", "2026-10-01")):
         assert targets._shown(state, bad) == {}
+    assert targets._shown(state, answer) == {}
+    state["private"]["displayReceipt"] = dict(key="oa_workflow_sent_list", answer=catalog.digest(answer), rowRefs=["b", "a"])
+    assert targets._shown(state, answer + "补充") == {}
     state["private"]["proposalRows"] = targets._shown(state, answer)
     assert targets.target(state, "b", "rowRef") == "id-b"
     assert targets.target(state, "a", "rowRef") == "id-a"

@@ -120,7 +120,7 @@ def _catalog(service, subject, credential, route):
         if transform.get("readOnlyTerminal"):
             transform["allowedSourceCapabilities"] = [c["name"] for c in catalog["capabilities"]
                                                        if c["name"] in transform["allowedSourceCapabilities"]]
-            transform["description"] += "需本人另行同意将事项标为已读。"
+            transform["description"] += "读取可能标为已读。启动持久计划仍需本人确认。"
     filter_planning_examples(catalog)
     return catalog
 

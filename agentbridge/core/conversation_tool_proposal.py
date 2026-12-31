@@ -348,11 +348,10 @@ def _claim(db, row):
 
 def execute(service, host, token, row, state, key, args, call_id, *, check_current):
     from . import conversation_media as media
-    from .conversation_decisions import digest
 
     preflight(service, row["subject"], token, row, state, key, args)
-    cap, prompt = KEYS[key], row["prompt"]
-    _require(prompt == state["view"]["prompt"] and digest(prompt.strip()) == state.get("bodyHash", row["input_hash"]))
+    cap = KEYS[key]
+    _require(catalog.bound_input(row, state))
     preview = args["mode"] == "preview" or _preview_only(state)
     if key in PENDING:
         return _prepare_pending(service, host, token, row, state, key, args, preview)
@@ -370,6 +369,7 @@ def execute(service, host, token, row, state, key, args, call_id, *, check_curre
     def verify(db, service, host, token, claim):
         current, current_state = check_current(db)
         _require(current["run"] == claim.run and current["prompt"] == claim.message
+                 and catalog.bound_input(current, current_state)
                  and current_state["route"] == state["route"] and not media.restricted(db, row["id"]))
         _authorize(service, row["subject"], token, current_state["route"], key)
         pending._workspace(db, row["subject"], host, row)

@@ -72,7 +72,8 @@ def test_request_only_listing_preserves_order_and_public_fields_without_navigati
     assert tracked(reader(html), keyword="隐藏字段")["count"] == 0
     assert tracked(reader(html), limit=1)["coverage"]["status"] == "partial"
     private = read_tracked_list_http(reader(html), base_url=BASE)
-    assert private["items"] == result["items"]
+    assert private["items"] == [dict(item, date_basis="collection_display_date") for item in result["items"]]
+    assert tracked(reader(html), start_date="2026-12-27")["coverage"]["status"] == "complete"
     assert "listPending" not in repr(private)
     worker.goto.assert_not_called()
 

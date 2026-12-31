@@ -17,6 +17,7 @@ from agentbridge.adapters.base import (
     AdapterLoginRequired,
     AdapterSessionCheckUnavailable,
 )
+from agentbridge.adapters.field_dates import business_day
 from agentbridge.core.capability import CapabilityRegistry, CapabilitySpec
 from agentbridge.core.write_workflow import WriteWorkflowDefinition
 
@@ -1095,7 +1096,7 @@ class SmartlightCentralAdapter:
                     "organroleId": context["organroleId"],
                 },
             )
-            page_items = _page_items(payload)
+            page_items = _page_items(payload, strict=True)
             if page == 1:
                 downstream_total = _page_total(payload)
             raw_items.extend(page_items)
@@ -1128,6 +1129,7 @@ class SmartlightCentralAdapter:
         )
         return normalized, {
             "alarmSource": "single_lamp",
+            "timeSemantics": {"filterField": "lastActivityAt"},
             "dateRange": {
                 "source": range_source,
                 "lastDays": last_days,
@@ -1516,8 +1518,8 @@ class SmartlightCentralAdapter:
             page=page,
             size=size,
         )
-        page_payload = payload.get("RtuHisHitchAlarm") if isinstance(payload, dict) else payload
-        items = [_normalize_rtu_leakage_alarm(item) for item in _page_items(page_payload)]
+        page_payload = payload.get("RtuHisHitchAlarm", payload) if isinstance(payload, dict) else payload
+        items = [_normalize_rtu_leakage_alarm(item) for item in _page_items(page_payload, strict=True)]
         return _standard_page_result(
             scope="rtu_branch_leakage_alarms",
             filters=metadata["filters"],
@@ -1529,6 +1531,7 @@ class SmartlightCentralAdapter:
             source_kind="rtu_branch_leakage_alarm",
             warnings=_rtu_leakage_warnings(items),
             extra={
+                "timeSemantics": {"filterField": "lastActivityAt"},
                 "snapshot": {
                     "todayAlarm": payload.get("todayAlarm") if isinstance(payload, dict) else None,
                     "yesterdayAlarm": payload.get("yesterdayAlarm") if isinstance(payload, dict) else None,
@@ -1550,8 +1553,8 @@ class SmartlightCentralAdapter:
                 page=page,
                 size=100,
             )
-            page_payload = payload.get("RtuHisHitchAlarm") if isinstance(payload, dict) else payload
-            page_items = _page_items(page_payload)
+            page_payload = payload.get("RtuHisHitchAlarm", payload) if isinstance(payload, dict) else payload
+            page_items = _page_items(page_payload, strict=True)
             if page == 1:
                 downstream_total = _page_total(page_payload)
                 if isinstance(payload, dict):
@@ -1569,12 +1572,13 @@ class SmartlightCentralAdapter:
                 break
         items = [_normalize_rtu_leakage_alarm(item) for item in records]
         items.sort(
-            key=lambda item: str(item.get("lastActivityAt") or item.get("occurredAt") or ""),
+            key=lambda item: str(item.get("lastActivityAt") or ""),
             reverse=True,
         )
         current_count = sum(item.get("stateCode") in {0, 131} for item in items)
         return {
             "scope": "rtu_branch_leakage_analysis",
+            "timeSemantics": {"filterField": "lastActivityAt"},
             "filters": metadata.get("filters", {}),
             "observedAt": datetime.now(timezone.utc).isoformat(),
             "timezone": _SMARTLIGHT_BUSINESS_TIMEZONE_NAME,
@@ -1834,7 +1838,7 @@ class SmartlightCentralAdapter:
                         "pageSize": _SMARTLIGHT_ANALYSIS_PAGE_SIZE,
                     },
                 )
-                page_items = _page_items(payload)
+                page_items = _page_items(payload, strict=True)
                 if downstream_page == 1:
                     downstream_total = _page_total(payload)
                 raw_items.extend(page_items)
@@ -1855,7 +1859,7 @@ class SmartlightCentralAdapter:
                     "pageSize": size,
                 },
             )
-            raw_items = _page_items(payload)
+            raw_items = _page_items(payload, strict=True)
             downstream_total = _page_total(payload)
         items = [_normalize_maintenance_record(item) for item in raw_items]
         if local_filter:
@@ -1868,6 +1872,7 @@ class SmartlightCentralAdapter:
             total = _page_total(payload)
         return {
             "scope": "inspection_maintenance_records",
+            "timeSemantics": {"filterField": "overhauledAt"},
             "filters": {
                 "keyword": keyword or None,
                 "overhaulUser": overhaul_user or None,
@@ -2132,8 +2137,8 @@ class SmartlightCentralAdapter:
             page=page,
             size=size,
         )
-        page_payload = payload.get("RtuHisHitchAlarm") if isinstance(payload, dict) else payload
-        items = _page_items(page_payload)
+        page_payload = payload.get("RtuHisHitchAlarm", payload) if isinstance(payload, dict) else payload
+        items = _page_items(page_payload, strict=True)
         normalized_items = [_normalize_alarm(item) for item in items]
         if not _smartlight_alarm_order_verified(normalized_items, sort_field):
             raise SmartlightSessionCheckUnavailable(
@@ -2144,6 +2149,7 @@ class SmartlightCentralAdapter:
             sort_field,
         )
         latest_group = None
+        verified = all(business_day(item.get(sort_field)) for item in normalized_items)
         if page == 1:
             tie_items = normalized_items
             if size < _SMARTLIGHT_ALARM_TIE_PROBE_SIZE and _page_total(page_payload) > size:
@@ -2156,11 +2162,11 @@ class SmartlightCentralAdapter:
                     size=_SMARTLIGHT_ALARM_TIE_PROBE_SIZE,
                 )
                 tie_page = (
-                    tie_payload.get("RtuHisHitchAlarm")
+                    tie_payload.get("RtuHisHitchAlarm", tie_payload)
                     if isinstance(tie_payload, dict)
                     else tie_payload
                 )
-                tie_items = [_normalize_alarm(item) for item in _page_items(tie_page)]
+                tie_items = [_normalize_alarm(item) for item in _page_items(tie_page, strict=True)]
                 if not _smartlight_alarm_order_verified(tie_items, sort_field):
                     raise SmartlightSessionCheckUnavailable(
                         "照明告警接口的并列时间探针未保持全局倒序。"
@@ -2169,11 +2175,13 @@ class SmartlightCentralAdapter:
                     tie_items,
                     sort_field,
                 )
-            latest_group = _smartlight_latest_alarm_group(
-                tie_items,
-                total=_page_total(page_payload),
-                sort_field=sort_field,
-            )
+            verified = verified and all(business_day(item.get(sort_field)) for item in tie_items)
+            if verified and (tie_items or _page_total(page_payload) == 0):
+                latest_group = _smartlight_latest_alarm_group(
+                    tie_items,
+                    total=_page_total(page_payload),
+                    sort_field=sort_field,
+                )
             normalized_items = tie_items[:size]
         return {
             "alarmSource": "rtu",
@@ -2196,7 +2204,7 @@ class SmartlightCentralAdapter:
                 "field": sort_field,
                 "direction": "desc",
                 "scope": "downstream_global",
-                "verified": True,
+                "verified": verified,
                 "downstreamParameter": {"dateType": date_type},
                 "tieBreakers": [
                     (
@@ -2303,11 +2311,11 @@ class SmartlightCentralAdapter:
                     ("todayAlarm", "untreated", "yesterdayAlarm"),
                 )
             page_payload = (
-                payload.get("RtuHisHitchAlarm")
+                payload.get("RtuHisHitchAlarm", payload)
                 if isinstance(payload, dict)
                 else payload
             )
-            page_items = _page_items(page_payload)
+            page_items = _page_items(page_payload, strict=True)
             if page == 1:
                 downstream_total = _page_total(page_payload)
             raw_items.extend(page_items)
@@ -4728,13 +4736,13 @@ def _normalize_smartlight_alarm_read_id(arguments: dict) -> str:
 
 def _smartlight_alarm_order_verified(items: list[dict], sort_field: str) -> bool:
     previous: str | None = None
-    missing_seen = False
     for item in items:
         value = str(item.get(sort_field) or "").strip()
-        if not value:
-            missing_seen = True
+        # A missing date prevents a latest group, but the remaining source
+        # timestamps still have to be in descending order.
+        if business_day(value) is None:
             continue
-        if missing_seen or (previous is not None and previous < value):
+        if previous is not None and previous < value:
             return False
         previous = value
     return True
@@ -5118,7 +5126,7 @@ def _normalize_lamp_alarm(item: dict) -> dict:
     return {
         "id": _first(item, "hisHitchAlarmId", "alarmId", "id"),
         "occurredAt": _first(item, "alarmAddDate", "occurDate"),
-        "lastActivityAt": _first(item, "lastDate", "alarmAddDate"),
+        "lastActivityAt": _first(item, "lastDate"),
         "lampPostId": _first(item, "lampPostId"),
         "lampPost": _first(item, "lampPostCode", "lampPostName"),
         "lampId": _first(item, "aloneLampId"),
@@ -5683,16 +5691,14 @@ def _bounded_int(value: Any, *, default: int, minimum: int, maximum: int) -> int
     return normalized
 
 
-def _page_items(payload: Any) -> list[dict]:
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
-    if not isinstance(payload, dict):
-        return []
-    for name in ("list", "data", "rows", "content", "items"):
-        items = payload.get(name)
-        if isinstance(items, list):
-            return [item for item in items if isinstance(item, dict)]
-    return []
+def _page_items(payload: Any, *, strict: bool = False) -> list[dict]:
+    items = payload
+    if isinstance(payload, dict):
+        items = next((payload[name] for name in ("list", "data", "rows", "content", "items")
+                      if isinstance(payload.get(name), list)), None)
+    if strict and (not isinstance(items, list) or any(not isinstance(item, dict) for item in items)):
+        raise SmartlightSessionCheckUnavailable("照明接口未返回有效的记录列表。")
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
 
 def _page_total(payload: Any) -> int:
@@ -5920,9 +5926,8 @@ def _normalize_alarm(item: dict) -> dict:
         "occurDate",
         "alarmTime",
         "hitchTime",
-        "createTime",
     )
-    last_activity_at = _first(item, "lastDate", "lastTime") or occurred_at
+    last_activity_at = _first(item, "lastDate", "lastTime")
     state_code = _first(item, "conductStatue", "alarmState", "dealState")
     if isinstance(state_code, str) and state_code.strip().isdigit():
         state_code = int(state_code.strip())
@@ -6181,7 +6186,7 @@ def _daily_counts(items: list[dict], field: str) -> list[dict]:
     counts = Counter(
         date
         for item in items
-        if (date := _date_part(item.get(field)))
+        if (date := business_day(item.get(field)))
     )
     return [
         {"date": date, "count": counts[date]}

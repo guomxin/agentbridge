@@ -35,7 +35,7 @@ def _common(raw):
                            "date_filtered_count unparsed_date_count collection state has_more")
     if isinstance(raw.get("coverage"), dict):
         coverage = raw["coverage"]
-        public["coverage"] = _project(coverage, "status dateBasis scannedCount matchedCount hasMore completionReason "
+        public["coverage"] = _project(coverage, "status dateBasis dateBasisProven scannedCount matchedCount hasMore completionReason "
             "observedAt queryApplied serverFilterApplied sourceQueryTotal sourceQueryPages pagesFetched scanBudget "
             "scan_complete details_complete details_scope output_truncated source_exhausted")
         if coverage.get("requestedRange"):
@@ -156,6 +156,9 @@ def _certificates(state, raw):
     for row in raw["items"]:
         entry = _project(row, "title filename document_type display_size match_kind requested_name requested_version query")
         if row.get("download_id") and row.get("query") not in (raw.get("ambiguous_queries") or []):
+            if state.get("route", {}).get("autonomy"):
+                from . import conversation_tool_catalog as catalog
+                entry["certificateCode"] = catalog.digest(["certificate", row["download_id"]])[:12].upper()
             entry["candidateRef"] = _issue(state, "candidateRef", download_id=row["download_id"], **entry)
         items.append(entry)
     return {**public, "items": items}
@@ -183,6 +186,7 @@ def _workflow_list(state, key, args, data, raw, task):
     if collection != expected or collection not in {"sent", "pending", "tracked", "done"}:
         raise PermissionError
     if key.startswith("oa_workflow_history_"):
+        public["mayMarkRead"] = True
         temporal = raw.get("temporal") or {}
         public["temporal"] = {**_project(temporal, "dateBasis acceptedAt timeZone bounds"),
             "absoluteRange": _project(temporal.get("absoluteRange", {}), "start end")}
@@ -192,7 +196,7 @@ def _workflow_list(state, key, args, data, raw, task):
             if raw.get(field):
                 public[field] = _project(raw[field], keys)
         if raw.get("has_more") is True and raw.get("next_cursor"):
-            # Carry only the public scope into the next signed page confirmation.
+            # Carry the original scope into the next page without exposing the cursor.
             scope = previous if key == "oa_workflow_history_next" else data
             dates = scope.get("temporal", {})
             if "date_basis" in dates:

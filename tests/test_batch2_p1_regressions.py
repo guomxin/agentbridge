@@ -30,6 +30,8 @@ from tests.test_native_tool_oa import CONSENT, DETAIL, ITEM, SENT, _client, _ok
 
 
 def test_confirmation_human_readable_summary_failure_reason_zombie_clear_and_result_restore(tmp_path, monkeypatch):
+    from tests.support.native_actions import legacy_oa_offers
+    legacy_oa_offers(monkeypatch)
     with workspace(tmp_path) as lab:
         client = _client(lab, monkeypatch)
         service = client.service

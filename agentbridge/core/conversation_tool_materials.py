@@ -100,13 +100,16 @@ def freeze(db, service, row, private, args):
     return "\n".join(lines)
 
 
-def recheck(db, service, row, private, args):
-    if not media.enabled("files"):
+def recheck(db, service, row, state, args):
+    private, limits = state["private"], state.get("limits", {})
+    if (not media.enabled("files") or limits.get("previewOnly")
+            or not catalog.bound_input(row, state, signed=True)):
         raise PermissionError
     if "slots" in args:
-        if delivery.target(db, service, row) != private["target"]:
+        if (any(limits.get(k) for k in ("noSend", "previewOnly", "noFetch"))
+                or delivery.target(db, service, row) != private["target"]):
             raise PermissionError
-    elif not media.available(row) or row["input_hash"] != media._hash(row["prompt"].encode()):
+    elif not media.available(row):
         raise PermissionError
     for part in args.get("selections") or [dict(slot=n) for n in args["slots"]]:
         _checked(db, row, private, part)
@@ -195,7 +198,7 @@ def native(db, service, row, limits, tools):
                  imageSlots=sorted(i["slot"] for i in files if i["mime"] in _IMAGE),
                  paired=can_send and row["channel"] == "web" and any(i["mime"] in _IMAGE for i in files))
     cap = row.get("media_capability") or {}
-    if media.available(row) and cap.get("model") == route["model"]:
+    if not limits.get("previewOnly") and media.available(row) and cap.get("model") == route["model"]:
         index.update(model=cap["model"], images=cap["images"], destination=catalog.digest([
             row["subject"], row["conversation"], row["epoch"],
             service.user_grants.get(row["subject"])["revision"], bool(cap["images"]), bool(route.get("files"))]))

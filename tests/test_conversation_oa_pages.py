@@ -9,9 +9,9 @@ from agentbridge.core import conversation_tool_oa as oa
 from tests import test_conversation_oa_notice as notices, test_conversation_proposals as base
 from tests.support.native_tool_scenarios import OWNER
 from tests.support.web_items import post, present
-from tests.test_conversation_confirmed_oa_read import client, _local, _read
+from tests.test_conversation_confirmed_oa_read import client, direct_client, _local, _read
 from tests.test_conversation_oa_notice import route, lab, paired, shared_oa, chats, ephemeral_key
-from tests.test_native_tool_oa import DETAIL, ITEM, NEXT, QUERY, SENT, STATE, TEMPORAL, _ok, _pages
+from tests.test_native_tool_oa import DETAIL, ITEM, NEXT, OPINIONS, QUERY, SENT, STATE, TEMPORAL, _ok, _pages
 
 
 def _offer(client, *, key=DETAIL, **args):
@@ -115,6 +115,84 @@ def _history():
     end = dict(end, delivery=dict(offset=1, complete=True), total=2, replay_cursor=middle["next_cursor"],
                items=[dict(ITEM, title="合成流程另一记录")])
     return [first, middle, end]
+
+
+@pytest.mark.parametrize("question", ["核对第一项正文和第二项意见", "请按清单看第一条正文、第二条意见。"])
+def test_direct_read_through_and_another_row_in_one_step(direct_client, question):
+    client = direct_client
+    tools = client.open(question)["toolSession"]["tools"]
+    assert all("无需额外确认" in tool["description"] for tool in tools if tool["name"] in oa._MAY_MARK_READ)
+    other = dict(ITEM, title="合成流程乙", affair_id="secret-other")
+    with patch.object(client.service, "invoke", return_value=_ok(collection="sent", items=[ITEM, other])):
+        listed, = client.call((SENT, {}))
+    first, second = listed["result"]["items"]
+    opinions = dict(collection="sent", source_item=other, items=[dict(handler="甲", opinion="合成意见")])
+    with patch.object(client.service, "_invoke_adapter", side_effect=[
+            _part("合成"), _part("核对", 2), _part("正文", 4), opinions]) as downstream:
+        text, comments = client.call((DETAIL, dict(rowRef=first["rowRef"], readThrough=True, text_limit=2)),
+                                     (OPINIONS, dict(rowRef=second["rowRef"])))
+    assert text["status"] == comments["status"] == "succeeded"
+    assert text["result"]["detail"]["text"] == "合成核对正文"
+    assert text["result"]["readThrough"]["pages"] == 3
+    assert comments["result"]["items"][0]["opinion"] == "合成意见"
+    calls = [c.kwargs["arguments"] for c in downstream.call_args_list]
+    assert [c["affair_id"] for c in calls] == [ITEM["affair_id"]] * 3 + [other["affair_id"]]
+    assert [c.get("text_offset") for c in calls] == [None, 2, 4, None]
+    assert "secret-" not in str([text, comments])
+    assert not client.rows("SELECT 1 FROM conversation_actions")
+    client.finish("已按原项核对正文和意见。")
+
+
+@pytest.mark.parametrize("fault", ["unknown", "revision"])
+def test_direct_partial_read_does_not_replay_or_append_unproven_data(direct_client, fault):
+    client = direct_client
+    client.open("读取原流程完整正文")
+    with patch.object(client.service, "invoke", return_value=_ok(collection="sent", items=[ITEM])):
+        listed, = client.call((SENT, {}))
+    ref = listed["result"]["items"][0]["rowRef"]
+    second = RuntimeError() if fault == "unknown" else _ok(**_part("错误", 2, revision="private-other"))
+    with patch.object(client.service, "invoke", side_effect=[_ok(**_part("首段")), second]) as downstream:
+        result, = client.call((DETAIL, dict(rowRef=ref, text_limit=2, readThrough=True)))
+        assert downstream.call_count == 2
+    assert result["status"] == "partial" and result["result"]["detail"]["text"] == "首段"
+    assert result["result"]["readThrough"]["stopReason"] == (
+        pages.UNKNOWN if fault == "unknown" else pages.SOURCE_CHANGED)
+    assert not client.rows("SELECT 1 FROM conversation_actions")
+
+
+def test_unresolved_direct_first_page_never_replays(direct_client):
+    client = direct_client
+    client.open("查询上月已发事项")
+    with patch.object(client.service, "invoke", side_effect=RuntimeError()) as downstream:
+        result, = client.call((QUERY, dict(TEMPORAL, readThrough=True)))
+        downstream.assert_called_once()
+    assert result["status"] == "unknown" and result["effectUnknown"] and "勿重复" in result["nextStep"]
+    assert "result" not in result and not client.rows("SELECT 1 FROM conversation_actions")
+
+
+@pytest.mark.parametrize("through", [True, False])
+def test_direct_history_pages_keep_one_query_without_confirmation(direct_client, through):
+    client = direct_client
+    client.open("查上月已发事项，核对状态")
+    pages = _history()
+    pages[-1]["items"][0]["target_ref"] = "secret-last-target"
+    with patch.object(client.service, "_invoke_adapter", side_effect=pages) as downstream:
+        page, = client.call((QUERY, dict(TEMPORAL, readThrough=through)))
+        if not through:
+            for _ in range(2):
+                page, = client.call((NEXT, dict(cursorRef=page["result"]["cursorRef"])))
+        assert page["result"]["mayMarkRead"] and not page["result"]["has_more"]
+        assert page["status"] == "succeeded"
+        item = page["result"]["items"][-1]
+    with patch.object(client.service.business_watch, "state",
+                      return_value=dict(workflow_state="ended", completeness="complete")) as lookup:
+        state, = client.call((STATE, dict(rowRef=item["rowRef"])))
+        assert state["result"]["workflow_state"] == "ended"
+        lookup.assert_called_once()
+        assert lookup.call_args.args == (OWNER, "secret-last-target")
+    args = [c.kwargs["arguments"] for c in downstream.call_args_list]
+    assert [c.get("cursor") for c in args] == [None, "secret-cursor", "secret-next"]
+    assert not client.rows("SELECT 1 FROM conversation_actions")
 
 
 def test_history_distinguishes_scan_and_delivery_and_preserves_records(client):

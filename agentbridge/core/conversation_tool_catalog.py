@@ -27,6 +27,33 @@ def digest(value):
     return sha256(encode(value)).hexdigest()
 
 
+def _input_binding(row, state, display):
+    # Only the execution envelope holds the original question. Bind its
+    # accepted hash, command body and limits to the exact history projection.
+    return digest([row["id"], row["input_hash"], state.get("bodyHash"), state.get("limits", {}), display])
+
+
+def bind_input(row, state, display):
+    body = state["view"]["prompt"]
+    if sha256(body.strip().encode()).hexdigest() != state.get("bodyHash", row["input_hash"]):
+        raise PermissionError
+    state["private"]["inputBinding"] = _input_binding(row, state, display)
+
+
+def bound_input(row, state, *, signed=False):
+    display = row["prompt"]
+    binding = state["private"].get("inputBinding")
+    if binding is not None and binding != _input_binding(row, state, display):
+        return False
+    # A signed follow-up retains only the projection. Older unbound offers
+    # must still prove an exact, unredacted body, including /once receipts.
+    if binding and (signed or state.get("confirmed")):
+        return True
+    body = display if signed else state["view"]["prompt"]
+    return ((binding is not None or body == display)
+            and sha256(body.strip().encode()).hexdigest() == state.get("bodyHash", row["input_hash"]))
+
+
 SWITCHES = {"yuque", "database", "freeSql", "oa", "smartlight", "taihua", "operations",
             "reports", "files", "watches", "watchCreate", "links", "navigation",
             "trustedPrepare", "trustedCards", "authoring", "authoringManage", "plans", "planManage"}
@@ -285,22 +312,23 @@ def _available(key, limits):
         return True
     from . import conversation_tool_oa as oa, conversation_tool_proposal as proposal
     local, preview, no_send = (limits.get(k) for k in ("noFetch", "previewOnly", "noSend"))
-    if limits.get("noHistory") and key in {"search_context", "read_context", "agentbridge_interaction_get", "agentbridge_task_cancel"}:
+    if limits.get("noHistory") and key in {"read_context", "propose_memory", "agentbridge_interaction_get",
+                                          "agentbridge_task_cancel", "agentbridge_task_plan_get",
+                                          "agentbridge_task_plan_cancel"}:
         return False
     if key in ("draft_document", "propose_memory"):
-        return not (limits.get("noHistory") or preview)
+        return not preview
+    if domain(key) == "authoring":
+        return _adapter("authoring").permitted(key, limits)
     if key in proposal.KEYS:
         return True  # Local preview still works without business access.
     if local or preview or no_send:
-        from . import conversation_tool_watches as watches, conversation_tool_authoring as authoring
-        if key in FILE_KEYS or key in watches.SINGLE_ONLY or key.endswith("_session_login"):
-            return False
-        if key in (authoring.SUBMIT, authoring.drafts.EXPORT, authoring.drafts.EXPORT_STANDARD):
+        if key in FILE_KEYS or key.endswith("_session_login"):
             return False
         if key == "agentbridge_task_plan_prepare":
             return False
         if local or preview:
-            if key in authoring.SINGLE_ONLY or key in {"agentbridge_task_cancel", "agentbridge_task_plan_cancel"}:
+            if key in {"agentbridge_task_cancel", "agentbridge_task_plan_cancel"}:
                 return False
             if key in oa._MAY_MARK_READ or key.endswith("_session_status"):
                 return False
@@ -340,10 +368,16 @@ def definitions(service, subject, token, route, *, limits=None):
                     if tool["name"] != "database_execute" or not cap["enum"]:
                         continue
                     tool["description"] = "仅复用有效 CSV 或领取已有文件。" + reports.GUIDE
-                if tool["name"] == "agentbridge_interaction_get" and (limits.get("noFetch") or limits.get("previewOnly")):
+                if tool["name"] == "agentbridge_interaction_get" and any(
+                        limits.get(k) for k in ("noFetch", "previewOnly", "noSend")):
                     fields = tool["parameters"]["properties"]
-                    tool = dict(tool, description="只读本人交互状态。", parameters=dict(
-                        tool["parameters"], properties={"taskRef": fields["taskRef"]}))
+                    allowed = {k: fields[k] for k in ("taskRef", "offset")}
+                    description = "分页查看本人交互状态，续页传 offset，复核一项传 taskRef。"
+                    if (not limits.get("noFetch") and not limits.get("previewOnly")
+                            and "adoptOpinion" in fields.get("action", {}).get("enum", ())):
+                        allowed.update(action=dict(type="string", enum=["adoptOpinion"]), opinion=fields["opinion"])
+                        description += "带 taskRef 可提议将 opinion 回填原卡草稿，须本人确认。"
+                    tool = dict(tool, description=description, parameters=dict(tool["parameters"], properties=allowed))
                 tools.append(tool)
     for switch, keys in (("files", FILE_KEYS), ("watches", WATCH_KEYS)):
         if route.get(switch) and any(route.get(domain(k)) for k in keys):
@@ -351,13 +385,16 @@ def definitions(service, subject, token, route, *, limits=None):
             for tool in adapter.definitions(service, subject, token, route):
                 if tool["name"] not in keys or not route.get(domain(tool["name"])):
                     raise PermissionError
+                if switch == "watches":
+                    tool = adapter.limited(tool, limits)
+                    if not tool:
+                        continue
                 tools.append(tool)
     if route.get("autonomy"):
         from . import conversation_tool_analysis, conversation_tool_context
         tools.append(resources.definition(_tool))
         tools.extend(conversation_tool_analysis.definitions())
-        if not limits.get("noHistory"):
-            tools.extend(conversation_tool_context.definitions())
+        tools.extend(conversation_tool_context.definitions(no_history=limits.get("noHistory")))
         if route.get("trustedPrepare"):
             from . import conversation_tool_proposal as proposal
             tools.extend(proposal.definitions(service, subject, token, route,
@@ -492,7 +529,13 @@ def validate(tools, key, args):
         return conversation_tool_analysis.validate(key, args)
     if key in ("search_context", "read_context", "propose_memory", "draft_document"):
         from . import conversation_tool_context
+        if key in ("search_context", "draft_document"):
+            from .conversation_tool_oa import _validate
+            _validate(args, tools[key]["parameters"])
         return conversation_tool_context.validate(key, args)
+    if key in WATCH_KEYS:
+        from .conversation_tool_oa import _validate
+        _validate(args, tools[key]["parameters"])
     if key == "agentbridge_interaction_get":
         fields = tools[key]["parameters"]["properties"]
         if args.keys() - fields.keys() or "action" in args and args["action"] not in fields["action"]["enum"]:
@@ -576,14 +619,14 @@ def _visible(state):
             if not state.get("domain") or domain(k) in ("platform", state["domain"])}
 
 
-def execute(service, host, token, row, state, key, args, call_id, check_current):
+def execute(service, host, token, row, state, key, args, call_id, check_current, *, wire_args=None):
     from . import conversation_history_catalog as history
     start = None
     if state.get("route", {}).get("autonomy") and history.handles(key):
         start = history.begin(service, row, token, key)
     output = _execute(service, host, token, row, state, key, args, call_id, check_current)
     if start:
-        history.remember(service, row, state, token, key, args, output, start)
+        history.remember(service, row, state, token, key, args, output, start, wire_args=wire_args)
     return output
 
 
@@ -624,6 +667,9 @@ def _execute(service, host, token, row, state, key, args, call_id, check_current
     if domain(key) in ASSISTANT_DOMAINS or domain(key) == "operations" or key in conversation_tool_proposal.KEYS:
         return _adapter_for_key(key).execute(service, host, token, row, state, key, args, call_id,
                                              check_current=check_current)
+    if domain(key) == "oa" and args.get("readThrough"):
+        from . import conversation_oa_pages
+        return conversation_oa_pages.read_direct(service, host, token, row, state, key, args, call_id, check_current)
     if domain(key) != "platform":
         return _adapter_for_key(key).execute(service, host, token, row, state, key, args, call_id)
     if key == "resolve_object":

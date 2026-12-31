@@ -145,7 +145,9 @@ def test_two_cards_login_file_and_unrelated_read(route, channel, monkeypatch):
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_risky_first_read_needs_a_real_owner_click(tmp_path, monkeypatch, interrupted):
+def test_legacy_read_offer_still_needs_a_real_owner_click(tmp_path, monkeypatch, interrupted):
+    from tests.support.native_actions import legacy_oa_offers
+    legacy_oa_offers(monkeypatch)
     from unittest.mock import patch
     import time
 

@@ -175,11 +175,15 @@ def test_revoke_between_new_reference_issue_and_use(reads):
 
 
 def test_renewal_drops_oa_watch_and_prepare_targets(reads, monkeypatch):
+    from tests.support.native_display import direct
+
     rules = [dict(r, trustedPrepare=True, watches=True) for r in json.loads(os.environ[catalog.ROUTES])]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
     monkeypatch.setattr(reads.service, "invoke", lambda **kw: dict(status="succeeded", result=dict(
-        collection="sent", items=[dict(title="X-174", affair_id="a123", date="2026-10-15")])))
-    _read(reads, "oa_workflow_sent_list")
+        collection="sent", coverage=dict(status="complete"),
+        items=[dict(title="X-174", affair_id="a123", date="2026-10-15")])))
+    op, reads.reply = reads.start("pi-web", "核对已发流程。")
+    assert "X-174" in direct(reads, op, reads.reply, "oa_workflow_sent_list", {})
     saved = _saved(reads, legacy=True)
     old, = saved["proposals"]
     _change(reads, OTHER)

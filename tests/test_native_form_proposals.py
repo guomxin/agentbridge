@@ -8,6 +8,7 @@ import pytest
 from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_proposal as proposals
 from agentbridge.core import conversation_tool_prepare as forms
 from tests.support.web_items import present, post
+from tests.support.native_display import direct
 from tests.test_native_cross_endpoint import _checked, _step, _finish
 from tests.test_native_trusted_routes import lab, shared_oa, start, make_start, current, OWNER, ephemeral_key
 
@@ -187,7 +188,7 @@ def test_read_and_prepare_from_shown_order(lab, open_proposals, monkeypatch, kin
     if kind == "sent":
         key, name, field = "oa_workflow_sent_list", proposals.REVOKE, "rowRef"
         query, args = "查我刚发起的 OA 流程", {}
-        raw = dict(collection="sent", items=[dict(affair_id="a123", title="出差申请", date="2026-10-15")])
+        raw = dict(collection="sent", coverage=dict(status="complete"), items=[dict(affair_id="a123", title="出差申请", date="2026-10-15")])
         answer = "查询到已发流程 1 项。1. 出差申请，进行中。"
         next_question = "撤回我刚提交的那份出差申请，只准备核对卡，撤回原因是内容有误"
         payload = dict(repeal_comment="内容有误")
@@ -209,9 +210,11 @@ def test_read_and_prepare_from_shown_order(lab, open_proposals, monkeypatch, kin
 
     monkeypatch.setattr(lab.service, "invoke", invoke)
     op, view = open_proposals(query)
-    view, result = _step(op, view, key, args)
-    ref = result["items"][0][field]
-    _finish(op, view, answer)
+    from tests.test_native_actions import _group
+    view, (out,) = _group(op, view, (key, args))
+    ref = out["result"]["items"][0][field]
+    direct(lab, op, view, "read_result", dict(resultRef=out["resultRef"],
+           positions=[1] if kind == "sent" else [2, 1]), shown=False)
     op, view = open_proposals(next_question)
     assert ref in view["toolSession"]["system"] and "a123" not in view["toolSession"]["system"]
     written, task = finish(lab, op, _request(op, view, forms.KEYS[name], mode="prepare", **payload, **{field: ref}))
@@ -495,8 +498,10 @@ def test_prior_pending_list_preview_does_not_open_details_or_create_cards(lab, o
         lab.oa.data["affairs"][f"synthetic-{i}"]["source"]["date"] = f"2026-10-1{i}"
     lab.oa.persist()
     op, view = open_proposals("待办有哪些？")
-    view, source = _step(op, view, "oa_workflow_pending_list", {})
-    _finish(op, view, "\n".join(f"{n}. {item['title']} {item['date']}" for n, item in enumerate(source["items"], 1)))
+    from tests.test_native_actions import _group
+    view, (out,) = _group(op, view, ("oa_workflow_pending_list", {}))
+    source = out["result"]
+    direct(lab, op, view, "read_result", dict(resultRef=out["resultRef"]), shown=False)
     op, view = open_proposals("只看这两份是否符合要求。")
     assert source["listRef"] in view["toolSession"]["system"]
     key = forms.KEYS[forms.BATCH]
@@ -523,8 +528,10 @@ def test_prior_list_batch_requires_one_business_decision_per_item(lab, shared_oa
         lab.oa.data["affairs"][f"weekly-{i}"]["source"]["date"] = f"2026-10-1{i}"
     lab.oa.persist()
     op, view = begin("查询 OA 待办")
-    view, source = _step(op, view, "oa_workflow_pending_list", {})
-    _finish(op, view, "\n".join(f"{n}. {item['title']} {item['date']}" for n, item in enumerate(source["items"], 1)))
+    from tests.test_native_actions import _group
+    view, (out,) = _group(op, view, ("oa_workflow_pending_list", {}))
+    source = out["result"]
+    direct(lab, op, view, "read_result", dict(resultRef=out["resultRef"]), shown=False)
     op, view = begin("办理上面两条周报")
     data = _request(op, view, forms.KEYS[forms.BATCH], mode="prepare", listRef=source["listRef"],
                     rowRefs=[item["rowRef"] for item in source["items"]])
@@ -979,11 +986,12 @@ def test_pending_preview_freezes_identity_before_implicit_prepare(lab, open_prop
         lab.oa.data["affairs"][key]["source"]["date"] = f"2026-10-1{i}"
     lab.oa.persist()
     op, v = open_proposals("列出全部三项")
-    v, result = _step(op, v, lists.PENDING, dict(limit=7))
-    answer = _answer(result["items"])
+    v, (out,) = _group(op, v, (lists.PENDING, dict(limit=7)))
     if recap == "abbreviated":
-        answer = answer.split("\n3.")[0] + "\n3. 周报（略）"
-    _finish(op, v, answer)
+        answer = _answer(out["result"]["items"]).split("\n3.")[0] + "\n3. 周报（略）"
+        _finish(op, v, answer)
+    else:
+        direct(lab, op, v, "read_result", dict(resultRef=out["resultRef"]), shown=False)
     op, v = open_proposals("仅预览第三项、第一项")
     hint = _hint(v)
     if recap == "abbreviated":

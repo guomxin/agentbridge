@@ -196,10 +196,10 @@ def _authority(db, service, row, token, fact, *, text_only=False):
     return sorted(required), digest(evidence)
 
 
-def remember(service, row, state, token, key, args, output, start):
+def remember(service, row, state, token, key, args, output, start, *, wire_args=None):
     """Capture successful reads only. An unprovable call invalidates the full proof."""
     try:
-        fact = dict(start, key=key, input=digest([key, args]), result=digest(output),
+        fact = dict(start, key=key, input=digest([key, args if wire_args is None else wire_args]), result=digest(output),
                     source=_select(state, key, args, output))
         if key == plans.GET and not fact["source"]["counts"]:
             del fact["oa"]

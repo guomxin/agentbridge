@@ -167,13 +167,13 @@ def test_actions_only_chain_the_exact_authorized_revision(tmp_path, monkeypatch)
 
 def test_watch_ordinals_follow_presented_order_not_retrieval_order():
     from agentbridge.core import conversation_tool_resume as resume, conversation_tool_watches as watch
-    rows = {"ref1": {"title": "资产核对"}, "ref2": {"title": "现场核验"}}
-    private = dict(hints={"oa": {"watches": rows}})
-    state = dict(private=private, route={"autonomy": True})
-    resume._positions(private, "1. 《现场核验》\n2. 《资产核对》")
-    assert rows["ref1"]["displayPosition"] == 2
-    for ref in rows:
-        candidate = watch.summary(state, {"watchRef": ref, "action": "stop"})
-        assert candidate["watchRef"] == ref and candidate["action"] == "stop"
-    resume._positions(private, "1. 《现场核验》\n1. 《资产核对》")
-    assert all("displayPosition" not in entry for entry in rows.values())
+
+    rows = {"ref1": {"title": "现场核验", "watch_id": "a"}, "ref2": {"title": "现场核验", "watch_id": "b"}}
+    state = dict(private=dict(resume=dict(oa=dict(watches=rows))), route={"autonomy": True})
+    receipt = dict(positions=[2, 1], rowRefs=["ref2", "ref1"])
+    assert resume._positions(receipt, rows) == {"ref2": 1, "ref1": 2}
+    summaries = [watch.summary(state, dict(watchRef=ref, action="stop")) for ref in rows]
+    assert summaries[0]["关注核对码"] != summaries[1]["关注核对码"]
+    for refs in (["ref1", "ref1"], ["ref1"], ["ref1", "other"]):
+        assert not resume._positions(dict(receipt, rowRefs=refs), rows)
+    assert not resume._positions(dict(answer="1. 《现场核验》"), rows)

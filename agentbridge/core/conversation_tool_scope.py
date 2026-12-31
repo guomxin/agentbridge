@@ -3,7 +3,7 @@ import json
 from uuid import uuid4
 
 from . import conversation_tool_catalog as catalog, conversation_tool_links as links
-from . import conversation_tool_store as store
+from . import conversation_tool_store as store, conversation_tool_display as display
 
 def enabled(state):
     analysis = state.get("analysis") or {}
@@ -46,7 +46,29 @@ def _invalid(state, call):
         text = "按该来源的 input_schema 修正参数。语句若有变化须重新预检。"
     elif call["key"] in ("oa_workflow_done_list", "oa_workflow_sent_list"):
         text = "每次选择一个时间段，传 temporal 或起止日期，两者不能混用。"
-    return dict(status="invalid_arguments", executed=False, canRevise=True, constraint=text)
+    from time import time
+    reason = "invalid_combination"
+    revise = sorted(fields.keys() & args.keys())
+    if missing:
+        reason, revise = "missing_fields", sorted(missing)
+    elif "display" in args or "positions" in args:
+        reason = "invalid_display"
+        text = "单独调用直接展示。重排请用本轮完整结果的 resultRef 和不重复的原行号，不传分页或字段。"
+    elif "listRef" in args:
+        ref = args["listRef"]
+        source = state["private"].get("workflowLists", {}).get(ref) if isinstance(ref, str) else None
+        if not source:
+            reason, text = "row_unavailable", "请使用可核实的同一清单及其已展示原行。"
+        elif source["expires"] <= time() or source.get("until", float("inf")) <= time():
+            reason, text = "source_expired", "本轮来源已过期。保留原选择，获准后再核对。"
+        elif not source["scope"]["complete"]:
+            reason, text = "incomplete_scope", "清单尚未取全，请核对缺口和补查条件。"
+        elif "rowRef" in args or "rowRefs" in args:
+            reason, text = "row_unavailable", "请核对同一清单的有序原行，不能混用其他版本的行。"
+    elif "resultRef" in args:
+        reason, text = "result_unavailable", "核对可用的 resultRef、字段和续读位置。"
+    return dict(status="invalid_arguments", executed=False, canRevise=True, constraint=text,
+                reason=reason, reviseFields=revise)
 
 
 def reserve(db, service, token, row, host, state, calls):
@@ -59,14 +81,19 @@ def reserve(db, service, token, row, host, state, calls):
     # Keep provider call IDs, original arguments and the signed wire group
     # unchanged. Cache policy is not an argument to any downstream adapter.
     normalized = []
-    for c in calls:
+    for i, c in enumerate(calls):
         try:
-            normalized.append(dict(c, args=adapter_args(c)))
-        except ValueError:
-            normalized.append(c)  # the ordinary adapter validator rejects it
+            args = adapter_args(c)
+            display.validate(state, c, len(calls))
+            normalized.append(dict(c, args=args))
+        except (TypeError, ValueError, KeyError):
+            errors[i] = _invalid(state, c)
+            normalized.append(c)
     calls = normalized
     pure = all(independent(c) for c in calls)
     for i, call in enumerate(calls):
+        if i in errors:
+            continue
         key, args = call["key"], call["args"]
         try:
             catalog.validate(visible, key, args)
@@ -75,7 +102,7 @@ def reserve(db, service, token, row, host, state, calls):
             scope = catalog.preflight(service, token, row, state, [call])
         except (TypeError, ValueError):
             errors[i] = (_invalid(state, call) if key in visible else
-                         dict(status="invalid_arguments", executed=False, canRevise=True,
+                         dict(status="invalid_arguments", executed=False, canRevise=True, reason="restricted",
                               constraint="该操作不在本轮可见范围内。请按当前目录重新选择。"))
             continue
         if scope:
@@ -116,19 +143,22 @@ def stamp(db, tid):
 def refresh_schema(tool):
     """Offer a per-call cache control on independent reads only."""
     key = tool["name"]
-    if not independent({"key": key, "args": {}}) and key != "database_execute":
+    fields = display.fields(key)
+    if independent({"key": key, "args": {}}) or key == "database_execute":
+        fields["refresh"] = {"type": "boolean"}
+    if not fields:
         return tool
     spec = tool["parameters"]
-    fields = {**spec["properties"], "refresh": {"type": "boolean"}}
-    return dict(tool, parameters=dict(spec, properties=fields))
+    return dict(tool, parameters=dict(spec, properties={**spec["properties"], **fields}))
 
 
 def adapter_args(call):
-    if "refresh" not in call["args"] or not independent(call):
-        return call["args"]
-    if type(call["args"]["refresh"]) is not bool:
+    args = display.arguments(call)
+    if "refresh" not in args or not independent(call):
+        return args
+    if type(args["refresh"]) is not bool:
         raise ValueError
-    return {k: v for k, v in call["args"].items() if k != "refresh"}
+    return {k: v for k, v in args.items() if k != "refresh"}
 
 
 def _read_key(state, call):
@@ -143,9 +173,10 @@ def _read_key(state, call):
 
 def remember(state, call, output):
     """Expose references only to the already projected, authorized result."""
-    if output.get("status") != "succeeded" or not isinstance(output.get("result"), dict):
+    if (call["key"] != catalog.CATALOG or not isinstance(output.get("items"), list)) and (
+            output.get("status") != "succeeded" or not isinstance(output.get("result"), dict)):
         return
-    if not independent(call) and call["key"] != "analyze_results":
+    if not independent(call) and call["key"] not in display.LAYOUTS and call["key"] != "analyze_results":
         return
     # A refresh can be byte-identical to the cached page but has a new version.
     # Only an actual cache hit retains the previous reference, in either group order.
@@ -158,7 +189,7 @@ def remember(state, call, output):
     return ref
 
 
-def reuse(state, call):
+def cached(state, call):
     if not independent(call) or call["args"].get("refresh"):
         return
     # A preflight receipt can be consumed only once and must be refreshed.
@@ -166,6 +197,11 @@ def reuse(state, call):
         return
     ref = state.get("cachedReads", {}).get(_read_key(state, call))
     if ref and ref in state["refs"]:
+        return ref
+
+
+def reuse(state, call):
+    if ref := cached(state, call):
         if "callId" in call:
             state.setdefault("private", {}).setdefault("reused", {})[call["callId"]] = ref
         return json.loads(state["refs"][ref])

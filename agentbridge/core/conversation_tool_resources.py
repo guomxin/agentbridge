@@ -31,6 +31,8 @@ def restored(state, summary):
         register(state, ref, source, step=0, ordinal=ordinal, historical=True)
         if "version" in item:
             state["resultIndex"][ref]["version"] = item["version"]
+        if "displayedSourcePositions" in item:
+            state["resultIndex"][ref]["displayedSourcePositions"] = item["displayedSourcePositions"]
         if item.get("displayedRows"):
             state["resultIndex"][ref]["displayedRows"] = True
 
@@ -213,15 +215,34 @@ def settle(db, service, row, state, token, call, output):
         refs = [args["resultRef"], *args.get("additionalRefs", []), *args.get("rightAdditionalRefs", [])]
         if "rightRef" in args:
             refs.append(args["rightRef"])
-        inherited = {}
+        inherited, inputs = {}, set()
         for ref in refs:
             pair = state["private"].get("versions", {}).get(ref)
             if not pair or not (deps := _sources(db, pair)):
                 return
-            until, = db.execute("SELECT expires FROM conversation_result_versions WHERE result_id=? AND version=?", pair).fetchone()
-            expires = min(expires, until)
+            source_row = db.execute("SELECT * FROM conversation_result_versions WHERE result_id=? AND version=?",
+                                    pair).fetchone()
+            if not source_row:
+                return
+            if source_row["kind"] == "analyze_results":
+                from .session_secrets import SessionSecretError
+                try:
+                    original = _open(service, dict(row, id=source_row["turn"]), pair, source_row, deps)
+                except (SessionSecretError, ValueError, TypeError):
+                    return
+                if not original.get("inputs"):
+                    return
+                inputs.update(original["inputs"])
+            else:
+                inputs.add(source_row["kind"])
+            expires = min(expires, source_row["expires"])
             for source in deps:
-                inherited[tuple(source[:2])] = source
+                key_pair = tuple(source[:2])
+                previous = inherited.get(key_pair)
+                if previous and previous[4] != source[4]:
+                    return
+                if not previous or previous[2] > source[2]:
+                    inherited[key_pair] = source
         sources = sorted(inherited.values())
     elif key in _SNAPSHOTS:
         subject, domain = row["subject"], catalog.domain(key)
@@ -251,15 +272,40 @@ def settle(db, service, row, state, token, call, output):
     if projected is None:
         return
     value = dict(output=projected, binding=state["binding"])
+    if key == "analyze_results":
+        value["inputs"] = sorted(inputs)
     context = _context(row, pair, call_id, key, stamp, now, expires, sources)
     db.execute("INSERT INTO conversation_result_versions VALUES(?,?,?,?,0,?,?,?,?,?)",
                (*pair, tid, call_id, key, store.seal(service, context, value), stamp, now, expires))
     db.executemany("INSERT INTO conversation_result_sources VALUES(?,?,?,?,?,?,?)", [pair + dep for dep in sources])
 
 
-def projections(db, service, parent, *, allow_same_principal=False):
-    """Verify the stored call, owner, schema, grants and downstream generation before reuse."""
-    from . import conversations as conv, conversation_tool_revalidation as grants
+def _open(service, parent, pair, item, sources):
+    context = _context(parent, pair, item["call_id"], item["kind"], item["digest"],
+                       item["created"], item["expires"], sources)
+    return store.unseal(service, dict(turn=context, sealed=item["sealed"]))
+
+
+def _pins(db, service, parent, token, grant, sources, allow_same_principal):
+    from . import conversation_tool_revalidation as grants
+    subject = parent["subject"]
+    pins = {}
+    for domain, permission, revision, digest, generation in sources:
+        if not grants.continuous(db, subject, grant, revision, digest, {permission}):
+            raise PermissionError
+        if _generation(service, subject, token, domain) != generation:
+            if (not allow_same_principal
+                    or not store._same_principal_generation(service, subject, token, domain, generation)):
+                raise PermissionError
+            pins[domain] = None
+        else:
+            pins[domain] = catalog.pin(service, subject, token, domain, parent["host"])
+    return pins
+
+
+def projections(db, service, parent, *, allow_same_principal=False, audience=None, selected=None):
+    """Whole-answer renewal is all-or-nothing. A result index authorizes each sealed fact separately."""
+    from . import conversations as conv
     from .session_secrets import SessionSecretError
     subject, tid = parent["subject"], parent["id"]
     records = db.execute("""SELECT v.* FROM conversation_result_versions v
@@ -268,36 +314,53 @@ def projections(db, service, parent, *, allow_same_principal=False):
         ORDER BY c.step,c.ordinal""", (tid, time.time())).fetchall()
     if not records:
         return
-    token = conv.endpoints(db, subject)[parent["endpoint"]]["credential"]
+    origin = conv.endpoints(db, subject).get(parent["endpoint"])
     grant = service.user_grants.get(subject)
-    snapshots, pins = [], {}
+    if not origin or not grant:
+        return
+    snapshots, pins, accepted, required, keys = [], {}, [], set(), set()
+    binding, checked, displayed = None, {}, []
+    versions = {tuple(pair) for pair in selected} if selected is not None else None
     for item in records:
         pair = [item["result_id"], item["version"]]
+        if versions is not None and tuple(pair) not in versions:
+            continue
         sources = _sources(db, pair)
-        if not sources:
-            return
-        if item["kind"] == "oa_template_list" and any(not p[1].startswith("any:") for p in sources):
-            return  # Legacy first-permission guesses cannot authorize a renewal.
-        context = _context(parent, pair, item["call_id"], item["kind"], item["digest"],
-                           item["created"], item["expires"], sources)
         try:
-            value = store.unseal(service, dict(turn=context, sealed=item["sealed"]))
-        except (SessionSecretError, ValueError, TypeError):
-            return
-        if "catalog" in value and value["catalog"] != service.skill_catalog_stamps(subject)["catalogVersion"]:
-            return
-        for domain, permission, revision, digest, generation in sources:
-            if not grants.continuous(db, subject, grant, revision, digest, {permission}):
+            if not sources or item["kind"] == "oa_template_list" and any(
+                    not p[1].startswith("any:") for p in sources):
+                raise PermissionError  # Legacy first-permission guesses cannot authorize a renewal.
+            value = _open(service, parent, pair, item, sources)
+            if "catalog" in value and value["catalog"] != service.skill_catalog_stamps(subject)["catalogVersion"]:
+                raise PermissionError
+            needed = {item["kind"], *value.get("inputs", ())}
+            if audience is not None and (not needed <= audience["keys"]
+                    or item["kind"] == "analyze_results" and not value.get("inputs")):
+                continue
+            # A long analysis may contain dozens of pages with exactly the same
+            # authorization evidence. Check it once per transaction, never across turns.
+            authority = tuple(map(tuple, sources))
+            if authority not in checked:
+                checked[authority] = _pins(db, service, parent, origin["credential"], grant,
+                                           sources, allow_same_principal)
+        except (SessionSecretError, PermissionError, KeyError, ValueError, TypeError):
+            if audience is None:
                 return
-            current_gen = _generation(service, subject, token, domain)
-            if current_gen != generation:
-                if (not allow_same_principal
-                        or not store._same_principal_generation(service, subject, token, domain, generation)):
-                    return
-                pins[domain] = None
-            else:
-                pins[domain] = catalog.pin(service, subject, token, domain, parent["host"])
-        snapshots.append((item["kind"], catalog.encode(value["output"]).decode(), pair))
-    return dict(snapshots=snapshots, binding=value["binding"], grant=grant["revision"],
-                observed={(r["kind"], r["digest"]) for r in records},
-                expires=min(r["expires"] for r in records), renewedPins=list(pins.items()))
+            continue
+        if binding and binding != value["binding"]:
+            return
+        binding = value["binding"]
+        pins.update(checked[authority])
+        required.update(authority)
+        keys.update(needed)
+        accepted.append(item)
+        from .conversation_tool_display import with_order
+        output = with_order(db, service, parent, pair, value["output"])
+        if "displayedSourcePositions" in output["result"]:
+            displayed.append([pair, output["result"]["displayedSourcePositions"]])
+        snapshots.append((item["kind"], catalog.encode(output).decode(), pair))
+    if snapshots:
+        return dict(snapshots=snapshots, binding=binding, grant=grant["revision"],
+                    observed={(r["kind"], r["digest"]) for r in accepted},
+                    sources=sorted(required), keys=sorted(keys), displayed=displayed,
+                    expires=min(r["expires"] for r in accepted), renewedPins=list(pins.items()))

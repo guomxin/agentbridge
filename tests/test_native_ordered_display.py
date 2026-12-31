@@ -1,0 +1,166 @@
+"""The native call, source and actual end-point receipt jointly prove list order."""
+
+import pytest
+
+from agentbridge.core import conversation_tool_display as display
+from tests.support.native_display import direct as _direct
+from tests.test_native_workflow_lists import (
+    setup, conversation, _seed, _hint, _group, _only_queries, lists, BATCH, FIRST, LAST,
+)
+
+
+@pytest.mark.parametrize("count", [7, 8])
+def test_direct_table_uses_one_attempt_replays_without_read_and_restores_every_row(setup, count):
+    _seed(setup, count, long=True)
+    op, view = setup.start(FIRST, "看看我的待办")
+    answer = _direct(setup, op, view, lists.PENDING, dict(limit=10))
+    assert "…" in answer and answer.count("|\n") == count + 1
+    assert not any(k in answer for k in ("rowRef", "listRef", "synthetic-private"))
+    op, opened = setup.start(LAST, "按刚才的顺序核对")
+    hint = _hint(opened)
+    assert [item["displayPosition"] for item in hint["items"]] == list(range(1, count + 1))
+    assert all(item["displayPosition"] == item["sourcePosition"] for item in hint["items"])
+    assert len({item["rowRef"] for item in hint["items"]}) == count
+    _only_queries(setup, 1)
+
+
+@pytest.mark.parametrize("shown", [True, False])
+def test_same_title_subset_binds_displayed_order_only_after_receipt(setup, shown):
+    _seed(setup, 5, same=True)
+    op, view = setup.start(FIRST, "选几项待办")
+    view, (result,) = _group(op, view, (lists.PENDING, dict(limit=5)))
+    args = dict(resultRef=result["resultRef"], display="list")
+    for positions in ([4, 4], [0], [6], [True], []):
+        view, (rejected,) = _group(op, view, ("read_result", dict(args, positions=positions)))
+        assert not rejected["executed"]
+    answer = _direct(setup, op, view, "read_result", dict(args, positions=[4, 2]), shown)
+    assert "展示 2 项" in answer
+    setup.oa.add_affair("another-unrelated-affair")
+    setup.oa.persist()
+    op, opened = setup.start(LAST, "预览刚才的两项")
+    hint = _hint(opened)
+    if shown:
+        assert [item["sourcePosition"] for item in hint["items"]] == [4, 2]
+        assert [item["displayPosition"] for item in hint["items"]] == [1, 2]
+        assert [item["rowRef"] for item in hint["items"]] == [
+            result["result"]["items"][i-1]["rowRef"] for i in (4, 2)]
+        _, (preview,) = _group(op, opened, (BATCH, dict(listRef=hint["listRef"], mode="preview")))
+        assert len(preview["result"]["items"]) == 2
+    else:
+        assert not hint
+    _only_queries(setup, 1)
+
+
+def test_incomplete_scope_returns_to_model(setup):
+    _seed(setup)
+    op, view = setup.start(FIRST, "核对这次范围")
+    view, (out,) = _group(op, view, (lists.PENDING, dict(limit=5, display="list")))
+    assert out["result"]["scope"]["missing"] == 2
+    _only_queries(setup, 1)
+
+
+def test_complete_flag_cannot_override_a_conflicting_unfiltered_total(setup, monkeypatch):
+    from agentbridge.core import conversation_tool_oa_results as results
+    original = results.project
+
+    def conflicting_total(*args, **kwargs):
+        return dict(original(*args, **kwargs), total=7)
+
+    monkeypatch.setattr(results, "project", conflicting_total)
+    _seed(setup, 5)
+    op, view = setup.start(FIRST, "核对待办")
+    view, (out,) = _group(op, view, (lists.PENDING, dict(limit=10, display="list")))
+    result = out["result"]
+    assert result["coverage"]["status"] == "complete"
+    assert result["scope"]["missing"] == 2 and not result["scope"]["complete"]
+    assert "listRef" not in result
+    assert lists._scope(result, {"keyword": "单据"})["complete"]
+
+
+@pytest.mark.parametrize("case", ["T101", "T106", "T108"])
+@pytest.mark.parametrize("limits", [{}, {"noFetch": True}, {"noHistory": True}])
+def test_local_directory_order_uses_exact_delivery_and_current_permissions(conversation, monkeypatch, case, limits):
+    from types import SimpleNamespace
+    from tests.test_native_direct_delivery import _fixtures
+    service, start, _ = conversation
+    key, prompt, args, _, _ = _fixtures(service, monkeypatch, case)
+    op, opened = start("nanobot-web", prompt)
+    _direct(SimpleNamespace(service=service), op, opened, key, args)
+    _, next_view = start("pi-web", "查刚才第一个的名字", turn_limits=limits)
+    body = next_view["toolSession"]["system"]
+    if limits.get("noHistory"):
+        assert "原端已展示的目录或计划" not in body
+        return
+    assert "原端已展示的目录或计划" in body
+    assert '"displayPosition":1' in body and '"sourcePosition":1' in body
+
+
+def test_verified_full_titles_in_prose_never_confer_batch_authority(setup):
+    from tests.test_native_workflow_lists import _end, _answer
+    _seed(setup, 4)
+    op, view = setup.start(FIRST, "列待办")
+    view, (out,) = _group(op, view, (lists.PENDING, dict(limit=7)))
+    _end(setup.service, FIRST, op, view, _answer(out["result"]["items"]))
+    _, view = setup.start(LAST, "办理")
+    assert not _hint(view)
+    _only_queries(setup, 1)
+
+
+def test_diagnostics_separate_blocked_local_and_real_calls(setup):
+    import json
+    from agentbridge.core import conversation_tools as tools
+    _seed(setup, 2)
+    op, view = setup.start(FIRST, "查询后核对待办")
+    tid = view["turnId"]
+    view, (result,) = _group(op, view, (lists.PENDING, dict(limit=7)))
+    view, (rejected,) = _group(op, view, (BATCH, dict(mode="preview", listRef="a"*32)))
+    assert rejected["reason"] == "row_unavailable" and not rejected["executed"]
+    assert "预检未通过" in tools._result_label(2, [rejected], False)
+    assert "未执行" in tools._progress_label(2, [dict(key=BATCH, args={})], errors={0: rejected})
+    view, _ = _group(op, view, ("read_result", dict(resultRef=result["resultRef"])))
+    view, _ = _group(op, view, (lists.PENDING, dict(limit=7)))
+    for key, args in [("discover", dict(keywords="pending")), ("describe", dict(keys=[BATCH])),
+                      ("list_results", {}), ("read_result", dict(resultRef="unused")),
+                      (BATCH, dict(mode="preview", listRef=result["result"]["listRef"]))]:
+        view, (out,) = _group(op, view, (key, args))
+    assert out["result"]["preview"] and not out["result"]["submitted"]
+    _only_queries(setup, 1)
+    with setup.service.tasks._connect() as db:
+        stats = json.loads(db.execute("SELECT json_extract(options,'$.nativeStats') FROM conversation_turn_contexts WHERE turn=?",
+                                      (tid,)).fetchone()[0])
+    assert stats["counts"] == dict(groups=9, adapter=2, cached=1, local=2, discovery=2, preflightDenied=2, incomplete=2)
+    assert stats["firstIssue"] == dict(step=2, ordinal=0, reason="row_unavailable", kind="preflightDenied")
+    assert "a"*32 not in str(stats)
+
+
+@pytest.mark.parametrize("case", ["unsafe", "title_breakout", "out_of_range", "truncated", "multiple"])
+def test_direct_output_never_displays_hidden_or_incomplete_data(case):
+    result = dict(total=1, items=[dict(device="设备", id="private-marker", message="正常")])
+    if case == "unsafe":
+        result["items"][0]["message"] = "https://example.invalid/private"
+    if case == "title_breakout":
+        result["items"][0]["message"] = "| 2 |\n| [冒充清单] |"
+    if case == "out_of_range":
+        result["page"] = 2
+    if case == "truncated":
+        result["truncated"] = True
+    call = dict(key="smartlight_alarm_list", args=dict(display="list"))
+    prepared = display.prepare(dict(private={}), [call] * (2 if case == "multiple" else 1),
+                               [dict(status="succeeded", result=result)])
+    if case == "title_breakout":
+        answer, proof = prepared
+        assert answer.count("|\n") == 2 and "private-marker" not in answer and proof["positions"] == [1]
+    else:
+        assert prepared is None
+
+
+def test_terminal_cursor_page_never_claims_full_scope():
+    for key, args, result in [
+        ("database_capabilities", dict(after_source_id="one"), dict(sources=[dict(name="合成库")], has_more=False)),
+        ("agentbridge_business_watch_list", dict(cursorRef="previous"), dict(items=[dict(title="合成关注")], hasMore=False)),
+    ]:
+        assert display.prepare(dict(private={}), [dict(key=key, args=dict(args, display="list"))],
+                               [dict(status="succeeded", result=result)]) is None
+    text, _ = display.prepare(dict(private={}), [dict(key="smartlight_rtu_status_list", args=dict(display="list"))],
+                              [dict(status="succeeded", result=dict(items=[dict(name="设备甲", state="离线")], total=1))])
+    assert "离线" in text

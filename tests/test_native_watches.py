@@ -12,7 +12,7 @@ from agentbridge.core import conversation_tool_catalog as catalog, conversation_
 from agentbridge.core.conversation_tool_watches import CREATE, GET, LIST, UPDATE
 from tests.authorization_fixtures import PERMISSIONS, grant_permissions
 from tests.support.native_actions import confirm, present
-from tests.support.native_tool_scenarios import OWNER, QUESTIONS, workspace
+from tests.support.native_tool_scenarios import OWNER, QUESTIONS, mark_rendered, workspace
 from tests.test_business_watch_service import reference, snapshot, source
 from tests.test_native_tool_protocol import Host
 
@@ -237,21 +237,23 @@ def test_only_a_presented_history_row_can_start_a_watch_and_supply_a_stop_select
         lab, monkeypatch, rendered, channel, suffix):
     client = lab.client
     monkeypatch.setenv(catalog.ROUTES, json.dumps([{**client.rule, **ROUTE}]))
-    client.open("查我上月已办的 OA 流程，我同意本次查询将事项标为已读")
+    client.open("查我上月已办的 OA 流程")
     history = dict(collection="done", query_id="synthetic", has_more=False, items=[lab.selection])
     with patch.object(lab.service, "invoke", return_value=dict(status="succeeded", result=history)):
-        page = confirm(client, ("oa_workflow_history_query", dict(collection="done",
-                            temporal=dict(kind="previous_calendar_month"))), answer=f"已办流程《{TITLE}{suffix}》。")
+        page, = client.call(("oa_workflow_history_query", dict(collection="done",
+                             temporal=dict(kind="previous_calendar_month"))))
+        assert page["status"] == "succeeded" and not client.rows("SELECT 1 FROM conversation_actions")
+        client.finish(f"已办流程《{TITLE}{suffix}》。")
     ref = page["result"]["items"][0]["rowRef"]
     if rendered:
-        present(client.service, OWNER)
+        mark_rendered(client)
     opened = client.open(PROMPT.replace("不推送", channel))["toolSession"]
-    # The displayed action result, not a possible typo in model text, owns this reference.
-    assert (ref in opened["system"]) is rendered
-    if rendered:
+    eligible = rendered and not suffix
+    assert (ref in opened["system"]) is eligible
+    if eligible:
         assert TITLE in opened["system"] and TITLE + "补充" not in opened["system"]
     assert lab.selection["target_ref"] not in str(opened)
-    if not rendered:
+    if not eligible:
         client.check()
         assert not client.op("toolStep", **client.batch((CREATE, dict(rowRef=ref))))["allowed"]
         lab.observe.assert_not_called()

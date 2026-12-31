@@ -414,6 +414,10 @@ def execute(service, host, credential, row, state, key, args, call_id):
         return login
     if code == "AUTHORIZATION_CHANGED":
         raise PermissionError
+    if code == "LOG_DATE_UNVERIFIED" and domain == "taihua":
+        return {"status": "unavailable", "reason": "LOG_DATE_UNVERIFIED", "dateBasis": "logDate"}
+    if code == "SESSION_CHECK_UNAVAILABLE":
+        return {"status": "unavailable"}
     if status in {"failed", "rejected"}:
         return {"status": "unavailable"}
     raise RuntimeError("Read outcome unknown")

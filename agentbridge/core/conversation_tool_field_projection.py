@@ -3,6 +3,7 @@
 from math import isfinite
 import re
 
+from agentbridge.adapters.field_dates import business_day
 from agentbridge.adapters.yuque_content import redact_sensitive_text
 from .conversation_tool_yuque import _HEADER, _URL
 
@@ -198,6 +199,49 @@ _SHAPES = {
 }
 
 
+def _date_coverage(capability, result):
+    semantics = result.get("timeSemantics") or {}
+    dates = result.get("dateRange") or result.get("filters") or result
+    start = dates.get("logDate") or dates.get("startDate")
+    end = dates.get("logDate") or dates.get("endDate")
+    if capability in ("taihua.work_log.my.list", "taihua.work_log.team.list") and start and end:
+        field = "logDate"
+    else:
+        field = semantics.get("filterField") or semantics.get("selectedField")
+        if field not in ("occurredAt", "lastActivityAt", "overhauledAt"):
+            return
+    # Trends cover all analyzed records. The recent examples are only a sample.
+    if "dailyTrend" in result:
+        scanned = result["analyzedCount"]
+        days = ((business_day(row["date"]), row["count"]) for row in result["dailyTrend"])
+        scope = "analyzed_records"
+        partial = result.get("retrievedCount") != result.get("downstreamTotal")
+    elif "items" in result:
+        rows = result["items"]
+        scanned = len(rows)
+        days = ((business_day(row.get(field)), 1) for row in rows)
+        scope = "returned_page"
+        partial = (result.get("total", result.get("downstreamTotal")) != scanned
+                   or result.get("page", 1) != 1 or result.get("offset", 0) != 0)
+    else:
+        return
+    parsed = matched = 0
+    for day, count in days:
+        if day is not None:
+            parsed += count
+            if (not start or day >= start) and (not end or day <= end):
+                matched += count
+    coverage = result.setdefault("coverage", {})
+    if matched != scanned or (result.get("sort") or {}).get("verified") is False:
+        status = "date_incomplete"
+    elif partial or result.get("truncated") or result.get("hasMore") or coverage.get("complete") is False:
+        status = "partial"
+    else:
+        status = "complete" if scanned else "empty"
+    coverage.update(status=status, complete=status in ("complete", "empty"), dateBasis=field,
+                    dateScope=scope, scannedCount=scanned, parseableCount=parsed, matchedCount=matched)
+
+
 def project(capability, raw):
     shape = _SHAPES[capability]
     unresolved = (capability == "smartlight.rtu.survey.records" and isinstance(raw, dict)
@@ -209,6 +253,7 @@ def project(capability, raw):
     result = _select(raw, shape)
     if not result:
         raise PermissionError
+    _date_coverage(capability, result)
     if capability == "smartlight.system.overview":
         counts = raw.get("cabinetStates") or {}
         result["cabinetStates"] = {
@@ -216,7 +261,8 @@ def project(capability, raw):
         }
     if capability == "smartlight.alarm.analysis":
         records = result.get("recentRecords") or []
-        complete = (result.get("truncated") is False and len(records) == result.get("analyzedCount")
+        complete = (result.get("truncated") is False and result.get("coverage", {}).get("complete", True)
+                    and len(records) == result.get("analyzedCount")
                     and all(isinstance(record.get("workArea"), str) and record["workArea"].strip()
                             for record in records))
         result["workAreaCoverage"] = {

@@ -1,0 +1,296 @@
+"""Model-selected delivery of a bounded, public projection of one authenticated result."""
+import json
+import time
+
+from . import conversation_tool_catalog as catalog
+from .conversation_controls import enabled
+
+
+def receipt(db, service, parent):
+    from . import conversation_presentation as presentation, conversation_tool_store as store
+    record = db.execute("SELECT * FROM conversation_tool_resume WHERE turn=?", (parent["id"],)).fetchone()
+    if (not record or record["expires"] <= time.time() or not enabled("presentation-use")
+            or not presentation.origin(db, parent)):
+        return
+    value = store.unseal(service, dict(turn="resume/" + parent["id"], sealed=record["sealed"]))
+    proof = value.get("displayReceipt")
+    if (proof and value["expires"] == record["expires"]
+            and proof["answer"] == value["answer"] == catalog.digest(parent["answer"])):
+        return proof
+
+
+def with_order(db, service, parent, pair, output):
+    """Never attach a position to a regenerated result, or grant a business handle."""
+    proof = receipt(db, service, parent)
+    if proof and proof.get("version") == pair:
+        return dict(output, result=dict(output["result"], displayedSourcePositions=proof["positions"]))
+    return output
+
+
+# Only whitelisted scalar fields of the *already authorized* adapter projection
+# may appear in a direct reply. Never serialize a tool response or a handle.
+WORKFLOWS = {
+    "oa_workflow_pending_list": "OA 待办", "oa_workflow_done_list": "OA 已办",
+    "oa_workflow_sent_list": "OA 已发", "oa_workflow_tracked_list": "OA 关注事项",
+}
+DATABASE = "database_capabilities"
+PLAN = "agentbridge_task_plan_get"
+ROW_REFS = {
+    "agentbridge_business_watch_list": "watchRef",
+    "oa_certificate_search": "candidateRef",
+    "oa_meeting_room_my_applications_list": "applicationRef",
+}
+LAYOUTS = {
+    "agentbridge_business_watch_list": ("我的关注", "title watchCode state version"),
+    "oa_certificate_search": ("OA 证照", "title filename document_type requested_version certificateCode"),
+    "oa_meeting_room_my_applications_list": ("会议室申请", "room_name meeting_name start_time end_time audit_status_label"),
+    **{key: (name, "title sender date read") for key, name in WORKFLOWS.items()},
+    "smartlight_alarm_list": ("照明 RTU 告警", "device deviceCode type occurredAt stateLabel message"),
+    "smartlight_lamp_alarm_list": ("单灯告警", "lampPost lamp alarmType occurredAt stateLabel"),
+    "smartlight_rtu_status_list": ("照明 RTU 状态", "name code model state"),
+    "taihua_project_search": ("泰华项目", "name code status"),
+    "taihua_work_log_my_list": ("泰华本人日志", "logDate projectName hours content"),
+    "taihua_work_log_team_list": ("泰华团队日志", "fullname logDate projectName hours content"),
+    "yuque_document_search": ("语雀文档", "title book.name updatedAt"),
+    "yuque_public_books_list": ("语雀知识库", "name description"),
+    DATABASE: ("可用数据库", "name capabilities"),
+    PLAN: ("任务计划", "kind capabilityName state errorCode"),
+    catalog.CATALOG: ("可用业务助手", "name version profiles"),
+}
+
+
+def fields(key):
+    if key not in LAYOUTS and key != "read_result":
+        return {}
+    spec = {"display": dict(type="string", enum=["list"], description="直接列出清单并结束本轮")}
+    if key == "read_result":
+        spec["positions"] = dict(type="array", items=dict(type="integer", minimum=1),
+                                 uniqueItems=True, minItems=1, maxItems=100,
+                                 description="与 display=list 一起使用，按所给顺序展示源结果行号，从 1 开始")
+    return spec
+
+
+def arguments(call):
+    args = call["args"]
+    key = call["key"]
+    if "display" not in args and not (key == "read_result" and "positions" in args):
+        return args
+    allowed = fields(key)
+    if not allowed or args.get("display") != "list":
+        raise ValueError
+    if key == "read_result":
+        if {"offset", "fields"} & args.keys():
+            raise ValueError
+        positions = args.get("positions", [])
+        if "positions" in args and (not isinstance(positions, list) or not 1 <= len(positions) <= 100
+                or any(type(i) is not int or i < 1 for i in positions) or len(set(positions)) != len(positions)):
+            raise ValueError
+    return {k: v for k, v in args.items() if k not in allowed}
+
+
+def _rows(key, result):
+    if key == DATABASE:
+        return result.get("sources")
+    if key == PLAN:
+        return result.get("plan", {}).get("steps")
+    return result.get("items")
+
+
+def _selection(state, args):
+    ref = args["resultRef"]
+    entry = state.get("resultIndex", {}).get(ref, {})
+    key = entry.get("source")
+    if (key not in LAYOUTS or ref not in state["refs"] or entry.get("continuationPage")
+            or entry.get("historical") and not entry.get("displayedRows")):
+        raise ValueError
+    result = json.loads(state["refs"][ref])
+    rows = _rows(key, result.get("result", result))
+    if not isinstance(rows, list) or any(i > len(rows) for i in args.get("positions", ())):
+        raise ValueError
+    return key, result
+
+
+def continuation_page(args):
+    return bool(args.get("after_source_id") or args.get("cursorRef"))
+
+
+def validate(state, call, count):
+    if "display" in call["args"]:
+        if count != 1 or "display" not in state["index"][call["key"]]["parameters"]["properties"]:
+            raise ValueError
+        if call["key"] == "read_result":
+            _selection(state, call["args"])
+
+
+def _cell(row, key):
+    value = row
+    for name in key.split("."):
+        value = value.get(name) if isinstance(value, dict) else None
+    if key == "read":
+        return ("已读" if value else "未读") if type(value) is bool else ""
+    if key == "capabilities" and isinstance(value, list):
+        return f"{len(value)} 项能力"
+    if key == "profiles" and isinstance(value, list):
+        value = "、".join(p for p in value if isinstance(p, str))
+    if type(value) not in (str, int, float):
+        return ""
+    text = " ".join(str(value).split())
+    if (not text or not catalog.public_mirror_text(text) or "://" in text
+            or any(h in text for h in ("[[AGENTBRIDGE", "rowRef", "resultRef", "listRef"))):
+        if text:
+            raise ValueError
+        return ""
+    # Source content cannot introduce new table rows, links or formatting.
+    text = text.translate(str.maketrans("|<>[]*_`~\\", "｜＜＞［］＊＿｀～＼"))
+    if key in ("title", "content", "message") and len(text) > 36:
+        text = text[:28] + "…" + text[-7:]
+    return text + (" 小时" if key == "hours" else "")
+
+
+def _scope(key, result, rows, *, selected=False):
+    n = len(rows)
+    if result.get("offset") or result.get("page") not in (None, 0, 1):
+        return
+    if key in WORKFLOWS:
+        scope = result.get("scope", {})
+        coverage = result.get("coverage", {})
+        if scope.get("complete", coverage.get("status") == "complete") is not True:
+            if selected and n and scope.get("fetched") and scope.get("missing"):
+                return f"已取 {scope['fetched']} 项，尚缺 {scope['missing']} 项，暂不能办理"
+            return
+        if (coverage.get("hasMore") or coverage.get("matchedCount", n) != n
+                or result.get("truncated") or result.get("has_more")):
+            return
+        dates = scope.get("requestedRange") or coverage.get("requestedRange")
+        if dates:
+            return " 至 ".join(filter(None, (_cell(dates, k) for k in ("start", "end"))))
+    elif key == PLAN:
+        if not result.get("plan", {}).get("state"):
+            return
+        return "计划状态 " + _cell(result["plan"], "state")
+    elif key in {"oa_certificate_search", "oa_meeting_room_my_applications_list"}:
+        if (result.get("ambiguous_queries") or result.get("inaccessible_count") or result.get("unmatched_queries")
+                or result.get("total", n) != n or result.get("coverage", {}).get("status", "complete") != "complete"):
+            return
+    elif key not in {catalog.CATALOG, DATABASE, "taihua_project_search"}:
+        coverage = result.get("coverage") or {}
+        if isinstance(coverage, dict) and coverage.get("complete") is False:
+            return
+        if (result.get("total") != n and (result.get("total") is not None
+                or result.get("hasMore") is not False and not (isinstance(coverage, dict) and coverage.get("complete")))):
+            return
+    if result.get("hasMore") or result.get("has_more") or result.get("truncated"):
+        return
+    if result.get("count", n) != n and key not in WORKFLOWS:
+        return
+    dates = result.get("dateRange") or result
+    return " 至 ".join(filter(None, (_cell(dates, k) for k in ("startDate", "endDate"))))
+
+
+def prepare(state, calls, outputs):
+    """A failed or incomplete read always goes back to the original model."""
+    if (len(calls) != 1 or calls[0]["args"].get("display") != "list" or state.get("analysis")
+            or state.get("pendingReads") or state.get("confirmedItem") or state.get("choice")
+            or state["private"].get("pendingPreview") or not enabled("presentation-use")):
+        return
+    call, output = calls[0], outputs[0]
+    args, key = call["args"], call["key"]
+    if output.get("status", "succeeded") != "succeeded" or continuation_page(args):
+        return
+    try:
+        if key == "read_result":
+            key, output = _selection(state, args)
+        result = output.get("result", output)
+        rows = _rows(key, result)
+        if not isinstance(rows, list) or len(rows) > 100 or not all(isinstance(r, dict) for r in rows):
+            return
+        scope = _scope(key, result, rows, selected=call["key"] == "read_result")
+        if scope is None:
+            return
+        positions = args.get("positions", list(range(1, len(rows) + 1)))
+        name, columns = LAYOUTS[key]
+        heading = f"{name} · 清单 {len(rows)} 项"
+        if scope:
+            heading += " · " + scope
+        if len(positions) != len(rows):
+            heading += f" · 展示 {len(positions)} 项"
+        lines = [heading]
+        if rows:
+            lines.extend(["", "| 序号 | 摘要 |", "| --- | --- |"])
+        for number, i in enumerate(positions, 1):
+            summary = " · ".join(filter(None, (_cell(rows[i-1], field) for field in columns.split())))
+            if not summary:
+                return
+            lines.append(f"| {number} | {summary} |")
+        text = "\n".join(lines)
+        if not catalog.public_mirror_text(text, maximum=12000) or catalog.statement(text):
+            return
+        proof = dict(key=key, positions=positions, answer=catalog.digest(text))
+        if key in DIRECTORY:
+            proof["entries"] = [dict(sourcePosition=i, displayPosition=number,
+                                     **{k: rows[i-1][k] for k in DIRECTORY[key] if k in rows[i-1]})
+                                for number, i in enumerate(positions, 1)]
+            if key == PLAN:
+                proof["plan"] = {k: result["plan"][k] for k in ("planId", "revision") if k in result["plan"]}
+        if key in WORKFLOWS and rows:
+            refs = [row["rowRef"] for row in rows]
+            sources = [ref for ref, view in state["private"].get("workflowLists", {}).items()
+                       if view["key"] == key and [r["rowRef"] for r in view["rows"]] == refs
+                       and view["expires"] > time.time()
+                       and ref not in state["private"].get("supersededLists", {})
+                       and ref not in state["private"].get("refreshingLists", {})]
+            if len(sources) == 1:
+                proof["workflow"] = sources[0]
+            elif (key == "oa_workflow_pending_list" or sources or
+                  not all(ref in state["private"].get("oa", {}) for ref in refs)):
+                return
+            proof["rowRefs"] = [refs[i-1] for i in positions]
+        elif key in ROW_REFS:
+            proof["rowRefs"] = [rows[i-1].get(ROW_REFS[key]) for i in positions]
+        valid_refs = [r for r in proof.get("rowRefs", ()) if r]
+        if len(set(valid_refs)) != len(valid_refs):
+            return
+        return text, proof
+    except (ValueError, KeyError, TypeError, IndexError):
+        return
+
+
+# Local directories have no downstream result version. Bind their identities
+# to the signed turn and its exact current authorization, never to a title.
+DIRECTORY = {
+    catalog.CATALOG: ("id", "name", "version", "profiles"),
+    DATABASE: ("source_id", "name"),
+    PLAN: ("stepKey", "ordinal", "state"),
+}
+
+
+def restore_directory(db, service, row, state, audience):
+    from . import conversation_context as context, conversation_compaction as compact
+    from . import conversation_tool_continuation as prior
+    if not audience or state.get("limits", {}).get("noHistory") or state.get("confirmedItem"):
+        return
+    parent = (context.source(db, row, context.previous_ticket(row))
+              if row["context"].get("selected") else prior.previous(db, row))
+    if (not parent or parent["state"] != "answered" or not db.execute(
+            """SELECT 1 FROM conversation_dependencies d JOIN conversation_tool_calls c ON c.turn=d.source
+            WHERE d.turn=? AND d.source=? AND d.digest=? AND c.name IN (?,?,?)""",
+            (row["id"], parent["id"], compact._hash(parent), *DIRECTORY)).fetchone()):
+        return
+    value = prior.load(db, service, row, parent, audience, historical=True)
+    proof = (value or {}).get("displayReceipt", {})
+    key = proof.get("key")
+    if (not proof.get("entries") or key not in DIRECTORY or key not in audience["keys"]
+            or proof.get("answer") != value["answer"]):
+        return
+    hint = dict(source=key, items=proof["entries"])
+    if key == PLAN:
+        hint.update(proof["plan"])
+    suffix = "\n原端已展示的目录或计划，按 displayPosition 定位，仅代表该次查询。\n" + catalog.encode(hint).decode()
+    if len(suffix.encode()) > min(16384, state["budget"] // 4):
+        return
+    binding = dict(prior.proof(db, parent, value), historical=True)
+    prior.validate(db, service, row, binding)
+    private = state["private"]
+    private.setdefault("historyProofs", {})[parent["id"]] = binding
+    private["resumeExpiry"] = min(value["expires"], private.get("resumeExpiry", float("inf")))
+    state["view"]["system"] += suffix

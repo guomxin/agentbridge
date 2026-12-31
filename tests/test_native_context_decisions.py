@@ -129,10 +129,37 @@ def test_search_obeys_per_turn_memory_skip_and_deletion(client):
     client.finish("本轮可访问偏好。")
     view = client.open("查其他资料", turn_limits=dict(noHistory=True))["toolSession"]
     assert not view["history"] and "自然周" not in str(view)
-    assert "search_context" not in {t["name"] for t in view["tools"]}
+    search = next(t for t in view["tools"] if t["name"] == "search_context")
+    assert search["parameters"]["properties"]["kind"]["enum"] == ["method"]
+    denied, = client.call(("search_context", dict(kind="memory")))
+    assert not denied["executed"]
     client.finish("本次没有使用设置")
     _setting(client, "delete", id=settings["items"][0]["id"])
     assert "偏好为自然周" not in client.view()
+
+
+def test_history_ban_allows_assigned_method_and_only_parentless_document(client):
+    from agentbridge.core import conversation_skills as skills
+
+    _project(client)
+    _new_document(client)
+    entry = next(i for i in skills.shared_catalog(client.service, OWNER)["items"]
+                 if i["profiles"].get("use", {}).get("conversation_mode") == "text")
+    view = client.open("用已分配的方法新写一份。", turn_limits=dict(noHistory=True))["toolSession"]
+    tools = {t["name"]: t["parameters"] for t in view["tools"]}
+    assert not tools["draft_document"]["properties"] and "read_context" not in tools
+    for args in ({}, dict(kind="history"), dict(kind="document"), dict(kind="approval")):
+        denied, = client.call(("search_context", args))
+        assert not denied["executed"]
+    denied, = client.call(("draft_document", {"contextRef": "e" * 32}))
+    assert not denied["executed"]
+    method, = client.call(("search_context", dict(kind="method", query=entry["id"], profile="use")))
+    assert method["result"]["items"][0]["id"] == entry["id"]
+    new, = client.call(("draft_document", {}))
+    assert new["result"]["pendingFinalText"]
+    client.finish("新文稿。")
+    documents = client.rows("SELECT document,parent FROM conversation_documents")
+    assert len({r["document"] for r in documents}) == 2 and not any(r["parent"] for r in documents)
 
 
 def test_unrelated_turn_cannot_open_original_card(client):

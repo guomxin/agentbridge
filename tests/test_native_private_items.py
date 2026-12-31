@@ -177,8 +177,11 @@ def test_weekly_report_direct_telegram_card_checks_original_authority(lab, paire
     for n in range(1, 7):
         lab.oa.add_affair(f"synthetic-{n}", profile="weekly_report" if n == 6 else "leave")
     op, view = web("查询 OA 待办")
-    view, source = _step(op, view, "oa_workflow_pending_list", {})
-    _finish(op, view, "\n".join(f"{n}. {item['title']}" for n, item in enumerate(source["items"], 1)))
+    from tests.support.native_display import direct
+    from tests.test_native_actions import _group
+    view, (out,) = _group(op, view, ("oa_workflow_pending_list", {}))
+    source = out["result"]
+    direct(lab, op, view, "read_result", dict(resultRef=out["resultRef"]), shown=False)
     displayed(lab)
     op, view, ack = telegram("处理上面的第6条")
     assert source["listRef"] in view["toolSession"]["system"]

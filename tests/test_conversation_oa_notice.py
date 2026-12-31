@@ -19,6 +19,8 @@ from tests.test_native_trusted_routes import OWNER, ephemeral_key, lab, shared_o
 
 @pytest.fixture
 def route(lab, paired, monkeypatch, ephemeral_key):
+    from tests.support.native_actions import legacy_oa_offers
+    legacy_oa_offers(monkeypatch)
     service = lab.service
     web = make_start(lab, monkeypatch)
     telegram = _private_session(lab, monkeypatch, include_web=True)

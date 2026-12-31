@@ -98,7 +98,9 @@ def test_history_ban_does_not_prohibit_fresh_business_reads(client, question):
     view = client.open(question, turn_limits={"noHistory": True})["toolSession"]
     names = {tool["name"] for tool in view["tools"]}
     assert "合成项目B36" not in str(view) and "自然周" not in view["system"]
-    assert not view["history"] and not names & {"read_context", "search_context"}
+    assert not view["history"] and not names & {"read_context", "propose_memory"}
+    search = next(tool for tool in view["tools"] if tool["name"] == "search_context")
+    assert search["parameters"]["properties"]["kind"]["enum"] == ["method"]
     assert {"smartlight_alarm_list", "oa_workflow_done_list"} <= names
     client.finish("未使用任何历史记录。")
 

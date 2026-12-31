@@ -226,7 +226,7 @@ def scope_note(source, result):
                 or result.get("selection", {}).get("selection_complete") is False):
             notes.append("OA 尚未证实查询范围已完整核对，不能据此判断全部结果或没有匹配项。")
         if result.get("has_more") or delivery.get("complete") is False:
-            notes.append("OA 还有后续结果未取回，可在原查询下另行请求继续并确认。")
+            notes.append("OA 还有后续结果未取回，可在原查询下继续读取。")
         elif notes:
             notes.append("可在 OA 核对缺项，或缩小范围后另行查询。")
         if type(delivery.get("offset")) is int and delivery["offset"] > 0:
@@ -240,7 +240,7 @@ def scope_note(source, result):
         if start or detail.get("textTruncated") or detail.get("nextTextOffset") is not None or (
                 measured and start + count < total):
             span = f"共 {total} 字，本次从偏移 {start} 取得 {count} 字。" if measured else ""
-            return "本次未取得 OA 完整正文。" + span + "可在原事项下另行请求查看缺少的正文并确认。"
+            return "本次未取得 OA 完整正文。" + span + "可在原事项下继续查看缺少的正文。"
     if source == "oa_workflow_opinions_list":
         count = len(result.get("items", []))
         total = result.get("available_count")

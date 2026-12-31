@@ -8,6 +8,7 @@ import pytest
 
 from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_files as files
 from agentbridge.core.conversation_tool_files import ADDRESS, MANY, ONE, REPORT
+from tests.support.native_display import direct
 from tests.support.native_tool_scenarios import OWNER, grant_permissions, mark_rendered, workspace
 from tests.test_native_tool_protocol import Host
 from tests.support.native_actions import confirm
@@ -54,15 +55,19 @@ def _deny(client, *calls):
     assert not client.op("toolStep", **client.batch(*calls))["allowed"]
 
 
-def _search(client, *titles):
+def _search_result(client, *titles):
     items = [dict(title=title, filename=title + ".pdf", document_type="patent_certificate",
                   _download_reference=dict(resource_id=str(i), filename=title + ".pdf"))
              for i, title in enumerate(titles)]
     raw = client.service._materialize_document_downloads(session=client.sessions["oa"], result=dict(items=items))
     with patch.object(client.service, "invoke", return_value=dict(status="succeeded", result=raw)):
-        result, = client.call((CERT, dict(names=list(titles))))
+        result, = client.call((CERT, dict(names=list(dict.fromkeys(titles)))))
     assert all(item["download_id"] not in str(client.reply) for item in raw["items"])
-    return [i["candidateRef"] for i in result["result"]["items"]]
+    return result
+
+
+def _search(client, *titles):
+    return [i["candidateRef"] for i in _search_result(client, *titles)["result"]["items"]]
 
 
 def _fetch(records):
@@ -279,9 +284,11 @@ def test_download_uses_only_displayed_order(client, monkeypatch, selection, indi
     monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, **SETTINGS, autonomy=True)]))
     titles = [TITLE, "合成设备证书V10.0", "合成专利V3.0"]
     client.open("查询 OA 证照")
-    refs = _search(client, *titles)
-    client.finish(f"可见以下证照\n1. {titles[2]}\n2. {titles[0]}\n3. {titles[1]}")
-    mark_rendered(client)
+    result = _search_result(client, *titles)
+    refs = [item["candidateRef"] for item in result["result"]["items"]]
+    answer = direct(client, client.op, client.reply, "read_result",
+                     dict(resultRef=result["resultRef"], positions=[3, 1, 2]))
+    assert answer.index(titles[2]) < answer.index(titles[0]) < answer.index(titles[1])
     reply = client.open(selection)
     assert "displayPosition" in reply["toolSession"]["system"]
     with patch.object(client.service, "fetch_document_downloads", side_effect=_fetch) as fetch:
@@ -293,12 +300,37 @@ def test_download_uses_only_displayed_order(client, monkeypatch, selection, indi
         assert [r["filename"] for r in fetch.call_args.args[0]] == [titles[i]+".pdf" for i in indices]
 
 
-def test_certificate_ordinals_require_one_unambiguous_list():
-    items = {k: dict(title=TITLE, filename=TITLE + "." + k) for k in ("pdf", "jpg")}
-    assert not files.certificate_positions(f"1. {TITLE}.pdf\n3. {TITLE}.jpg", items)
-    assert not files.certificate_positions(f"1. {TITLE}.pdf\n2. {TITLE}.pdf", items)
-    assert not files.certificate_positions(f"1. {TITLE}.pdf\n2. {TITLE}", items)
-    assert files.certificate_positions(f"1. {TITLE}.jpg\n2. {TITLE}.pdf", items) == dict(jpg=1, pdf=2)
+@pytest.mark.parametrize("mode", ["displayed", "not_displayed", "free_text"])
+def test_same_title_and_filename_are_only_distinguishable_with_receipt(client, monkeypatch, mode):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, **SETTINGS, autonomy=True)]))
+    client.open("查同名证照")
+    result = _search_result(client, TITLE, TITLE)
+    first, second = [item["candidateRef"] for item in result["result"]["items"]]
+    codes = [r["certificateCode"] for r in result["result"]["items"]]
+    assert codes[0] != codes[1]
+    if mode == "free_text":
+        client.finish(f"1. {TITLE}\n2. {TITLE}")
+        mark_rendered(client)
+    else:
+        text = direct(client, client.op, client.reply, "read_result",
+                       dict(resultRef=result["resultRef"], positions=[2, 1]), shown=mode == "displayed")
+        assert text.index(codes[1]) < text.index(codes[0])
+    system = client.open("核对第一份证照")["toolSession"]["system"]
+    if mode != "displayed":
+        assert first not in system and second not in system
+        return
+    assert first in system and second in system and "displayPosition" in system
+    with patch.object(client.service, "fetch_document_downloads") as fetch:
+        for ref in (second, first):
+            offer, = client.call((ONE, dict(candidateRef=ref)))
+            assert offer["status"] == "confirmation_required"
+        client.finish("请逐一核对。")
+        proposals = present(client.service, OWNER)
+        assert len(proposals) == 2
+        for (item, body), code in zip(proposals, reversed(codes), strict=True):
+            assert code in item["summary"]
+            assert post(client.service, OWNER, body, decision="reject")["state"] == "rejected"
+        fetch.assert_not_called()
 
 
 def test_each_export_has_its_own_receipt_and_bound_filters(client, monkeypatch):

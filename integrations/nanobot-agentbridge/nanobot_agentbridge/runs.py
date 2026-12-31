@@ -73,6 +73,12 @@ class RunCoordinator:
                     recorded_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS run_steps_order ON run_steps(run_id, sequence);
+                CREATE TABLE IF NOT EXISTS run_stage_counts (
+                    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                    stage TEXT NOT NULL, occurrences INTEGER NOT NULL,
+                    first_at REAL NOT NULL, last_at REAL NOT NULL, first_category TEXT,
+                    PRIMARY KEY(run_id, stage)
+                );
                 CREATE TABLE IF NOT EXISTS admission_diagnostics (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                     request_key_sha256 TEXT NOT NULL,
@@ -217,6 +223,12 @@ class RunCoordinator:
             ).fetchone()
             if row is None:
                 return
+            # One row per allowlisted stage, even after the detailed sample
+            # fills up. Keep the original category and time across retries.
+            self._db.execute("""INSERT INTO run_stage_counts VALUES(?,?,1,?,?,?)
+                ON CONFLICT(run_id,stage) DO UPDATE SET
+                    occurrences=occurrences+1, last_at=excluded.last_at""",
+                (run_id, safe_stage, now, now, safe_cat))
             count = self._db.execute(
                 "SELECT COUNT(*) FROM run_steps WHERE run_id=?", (run_id,)
             ).fetchone()[0]
@@ -297,7 +309,19 @@ class RunCoordinator:
             ).fetchall()
         ]
         from .turn_transport import lifecycle_state
+        stages = self._db.execute("""SELECT * FROM run_stage_counts WHERE run_id=?
+            ORDER BY first_at, rowid""", (run_id,)).fetchall()
+        metrics = {}
+        if stages:
+            metrics["stageCounts"] = {s["stage"]: s["occurrences"] for s in stages}
+            metrics["elapsedMs"] = round(1000 * (max(s["last_at"] for s in stages) - stages[0]["first_at"]))
+            for stage in stages:
+                if stage["stage"] in {"model_error", "tool_error"}:
+                    metrics["firstError"] = dict(stage=stage["stage"], category=stage["first_category"],
+                                                at=stage["first_at"])
+                    break
         return {
+            **metrics,
             "runId": run_id,
             "requestKeySha256": row["request_key_sha256"],
             "taskId": row["task_id"],

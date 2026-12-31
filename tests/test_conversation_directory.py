@@ -91,18 +91,14 @@ def test_legacy_auto_title_is_not_reclassified(named_chat):
     assert _visible_title(service)["title"] == "旧会话名"
 
 
-def test_history_query_names_chat_after_confirmation_only(named_chat, monkeypatch):
-    from tests.support.web_items import present, post
+def test_history_query_names_chat_after_direct_read(named_chat, monkeypatch):
     service, start = named_chat
     monkeypatch.setattr(service, "invoke", lambda **kw: dict(status="succeeded", result=dict(collection="sent", items=[])))
     op, opened = start("nanobot-web", "查询历史")
     view, (result,) = _group(op, opened, ("oa_workflow_history_query", dict(
         collection="sent", temporal=dict(kind="previous_calendar_month"))))
-    assert result["status"] == "confirmation_required"
-    _finish(op, view, "请先确认。")
-    assert _visible_title(service)["title"].startswith("新对话 · ")
-    _, body = next((item, body) for item, body in present(service, NATIVE_OWNER) if item["kind"] == "confirm")
-    assert post(service, NATIVE_OWNER, body, decision="confirm")["state"] == "completed"
+    assert result["status"] == "succeeded"
+    _finish(op, view, "本次没有可展示的记录。")
     assert _visible_title(service)["title"].startswith("OA 历史 · ")
 
 

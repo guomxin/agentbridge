@@ -83,6 +83,19 @@ _EXTENSIONS = (drafts, preferences, evaluations)
 _BY_KEY = {key: adapter for adapter in _EXTENSIONS for key in adapter.KEYS}
 SINGLE_ONLY = SINGLE_ONLY.union(*(adapter.SINGLE_ONLY for adapter in _EXTENSIONS))
 OPENCLAW_KEYS = frozenset(_BY_KEY)
+# PREVIEW invokes the origin model. INSPECT with a proposed revision is
+# the local comparison. A retry can start the same outbound work as a new job.
+_MODEL_CALLS = {PREVIEW, SAMPLE, EVALUATE, evaluations.GENERATE, evaluations.RETRY}
+
+
+def permitted(key, limits):
+    if limits.get("noHistory") and key in {JOBS, drafts.ADOPT, evaluations.CANCEL, evaluations.RETRY, evaluations.REGRESSION}:
+        return False
+    if (limits.get("previewOnly") or limits.get("noFetch")) and key in SINGLE_ONLY:
+        return False
+    if limits.get("noSend"):
+        return key not in _MODEL_CALLS | {SUBMIT, drafts.EXPORT, drafts.EXPORT_STANDARD}
+    return True
 
 
 def topic(message):
@@ -208,7 +221,8 @@ def _binding(service, subject, credential, host, row):
 
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
-    if (row["subject"] != subject or state["route"].get("authoring") is not True
+    if (not permitted(key, state.get("limits", {}))
+            or row["subject"] != subject or state["route"].get("authoring") is not True
             or state["route"].get("channel") != row["channel"] or state["route"].get("host") != state["binding"]["agentHost"]
             or not state["route"].get("autonomy") and not topic(state["view"]["prompt"]) and state.get("domain") != "authoring"):
         raise PermissionError

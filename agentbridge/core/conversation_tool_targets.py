@@ -1,6 +1,5 @@
 """Carry only the user's displayed OA choices, never raw downstream IDs in the model view."""
 from collections import Counter
-import re
 import time
 
 from . import conversation_compaction as compact, conversation_tool_catalog as catalog
@@ -19,42 +18,6 @@ def _eligible(state):
             and enabled("presentation-use") and enabled("derived-read"))
 
 
-_DAY = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
-
-
-def _day(item):
-    match = _DAY.match(str(item.get("date") or ""))
-    return match[0] if match else None
-
-
-def ordinals(answer):
-    return list(re.finditer(r"(?:^|[。；\n])\s*(?:\*\*)?([1-9][0-9]{0,2})[、.．)）]\s*", answer))
-
-
-def _positioned(rows, answer, *, allow_partial=False):
-    """Ordinal references require a complete ordered presentation, even if the query had another order."""
-    numbers = ordinals(answer)
-    if not numbers or [int(m[1]) for m in numbers] != list(range(1, len(numbers) + 1)):
-        return {}
-    refs = []
-    for start, end in zip(numbers, [m.start() for m in numbers[1:]] + [len(answer)]):
-        line = answer[start.end():end]
-        matches = [ref for ref, row in rows.items() if resume._shown_title(line, row["title"])]
-        if len(matches) > 1 and len({rows[r]["title"] for r in matches}) == 1:
-            # A date disambiguates only if all competing records supply
-            # one, and the numbered line itself displays just that date.
-            dates = _DAY.findall(line)
-            if len(dates) == 1 and all(_day(rows[r]) for r in matches):
-                matches = [r for r in matches if _day(rows[r]) == dates[0]]
-        if len(matches) != 1 and allow_partial:
-            refs.append(None)  # Keep the other ordinals, never shift them to fill gaps.
-            continue
-        if len(matches) != 1 or matches[0] in refs:
-            return {}
-        refs.extend(matches)
-    return {r: i for i, r in enumerate(refs, 1) if r is not None}
-
-
 def _shown(state, answer):
     candidates = {r: entry for r, entry in state["private"].get("oa", {}).items()
                   if entry["kind"] in _ALLOWED and entry.get("title")
@@ -62,14 +25,16 @@ def _shown(state, answer):
                   and entry.get("collection") in ("sent", "my_applications")
                   and set(_ALLOWED[entry["kind"]][:2]) <= state["index"].keys()}
     titles = Counter(v["title"] for v in candidates.values())
-    positions = _positioned(candidates, answer)
+    proof = state["private"].get("displayReceipt")
+    if not proof or proof["answer"] != catalog.digest(answer):
+        return {}
+    candidates = {r: v for r, v in candidates.items() if _ALLOWED[v["kind"]][0] == proof["key"]}
+    positions = {r: i for i, r in enumerate(proof.get("rowRefs", ()), 1) if r in candidates}
     rows = {}
     for ref, entry in candidates.items():
         title, kind = entry["title"], entry["kind"]
         repeated = titles[title] > 1
-        if (answer.count(title) != titles[title]
-                or repeated and any(r not in positions for r, v in candidates.items() if v["title"] == title)
-                or ref not in positions and not resume._shown_title(answer, title)):
+        if ref not in positions:
             continue
         rows[ref] = dict(kind=kind, title=title, repeated=repeated, target=entry[_ALLOWED[kind][2]],
                          date=entry.get("date"), position=positions.get(ref),

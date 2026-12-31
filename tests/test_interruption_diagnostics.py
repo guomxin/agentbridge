@@ -437,3 +437,32 @@ def test_recovery_binding_retry_never_resends_or_switches_recipient(tmp_path, mo
             expected = "binding_changed" if n == 1 else "delivery_unknown"
             assert pilot.trace(501, n)["terminal_state"] == expected
         pilot.db.close()
+
+
+def test_long_native_trace_preserves_counts_and_first_error_outside_sample(tmp_path):
+    binding = dict(subject="alice", endpoint="ep-1", conversation="conv-1")
+
+    async def exercise():
+        owner = RunCoordinator(tmp_path)
+        try:
+            async def execute(run_id, emit):
+                for i in range(72):
+                    owner.record_step(run_id, "model_request")
+                owner.record_step(run_id, "tool_error", reason="timeout")
+                owner.record_step(run_id, "model_error", reason="invalid_data")
+                owner.record_step(run_id, "tool_error", reason="invalid_data")
+                return "完成"
+            row = owner.accept(**binding, request_key="req-long", payload_digest="d", execute=execute)
+            await owner._tasks[row["run_id"]]
+        finally:
+            await owner.close()
+        restored = RunCoordinator(tmp_path)
+        try:
+            diag = restored.diagnostic(row["run_id"], **binding)
+            assert len(diag["steps"]) == 64
+            assert diag["stageCounts"] == dict(model_request=72, tool_error=2, model_error=1)
+            assert diag["firstError"]["stage"] == "tool_error"
+            assert diag["firstError"]["category"] == "timeout" and diag["elapsedMs"] >= 0
+        finally:
+            await restored.close()
+    asyncio.run(exercise())

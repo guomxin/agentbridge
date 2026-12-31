@@ -162,7 +162,7 @@ def test_b04_meeting_alias_and_visible_booking_owner_without_private_details(lab
     assert not result["rooms"][0]["requires_approval"] and "secret" not in json.dumps(result)
 
 
-def test_b01_frozen_month_read_consent_and_detail_source(lab):
+def test_b01_frozen_month_direct_read_and_detail_source(lab):
     service = lab[0]
     call, row, state = _new(lab)
     with patch.object(service, "invoke", return_value=_ok(collection="sent", items=[ITEM],
@@ -172,11 +172,7 @@ def test_b01_frozen_month_read_consent_and_detail_source(lab):
         assert first["coverage"] == dict(status="partial", hasMore=True)
         assert "secret" not in json.dumps(first)
         ref = first["items"][0]["rowRef"]
-        for prompt in [PROMPT["B01"], "查流程，禁止标为已读", "引用“我允许标为已读”", "如果查流程" + CONSENT]:
-            row.update(prompt=prompt)
-            assert call(DETAIL, rowRef=ref)["status"] == "confirmation_required"
-            assert call(QUERY, **TEMPORAL)["status"] == "confirmation_required"
-        row.update(prompt=PROMPT["B01"] + CONSENT)
+        row.update(prompt=PROMPT["B01"])
         with pytest.raises(ValueError):
             call(DETAIL, rowRef=ref, allow_mark_read=True)
         with pytest.raises(ValueError):
@@ -189,7 +185,6 @@ def test_b01_frozen_month_read_consent_and_detail_source(lab):
         read.return_value = _ok(collection="sent", source_item=ITEM, detail=dict(text="首段", textOffset=0,
             textRevision="secret-revision", nextTextOffset=2, attachments=[dict(name="附件甲", id="secret")],
             fields=[dict(name="备注", value="https://example.invalid/secret")]))
-        state["confirmed"] = True  # Adapter contract after an authenticated decision.
         public = call(DETAIL, rowRef=ref, text_limit=2)["result"]
         assert public["detail"]["text"] == "首段" and "secret" not in json.dumps(public)
         assert public["detail"]["attachments"] == [dict(name="附件甲")]
@@ -221,7 +216,6 @@ def test_l11_bound_history_cursor_and_state_without_watch(lab):
 
     service = lab[0]
     call, row, state = _new(lab)
-    state["confirmed"] = True
     responses = [_ok(**page) for page in _pages()] + [_ok(workflow_state="ended", completeness="complete")]
     responses[0]["result"].update(delivery=dict(offset=10, complete=False), selection=dict(kind="latest", count=50))
     with patch.object(service, "invoke", side_effect=responses) as read:
@@ -257,7 +251,6 @@ def test_pi_original_task_lease_and_current_cursor(pi):
     endpoint = links.ensure_endpoint(subject, token, "pi-office", "8801", "501")["endpointId"]
     host = dict(agentHost="pi", hostInstanceId="pi-office")
     call, row, state = _new((service, None, endpoint, None, host, token))
-    state["confirmed"] = True
     row.update(subject=subject)
     with patch.object(service, "_invoke_adapter", side_effect=_pages()) as downstream:
         first = call(QUERY, **TEMPORAL)
@@ -351,15 +344,30 @@ def test_department_members_and_private_contacts_keep_distinct_references(lab):
 
 
 def test_same_title_different_rows_cannot_mark_an_arbitrary_one_read(lab):
-    call, row, _ = _new(lab)
+    call, row, state = _new(lab)
     with patch.object(lab[0], "invoke", return_value=_ok(collection="sent", items=[
             ITEM, dict(ITEM, affair_id="secret-other", date="2026-11-03")])) as read:
         first = call(SENT, temporal=dict(kind="previous_calendar_month"))["result"]["items"]
         assert first == call(SENT)["result"]["items"]
-        assert call(DETAIL, rowRef=first[0]["rowRef"])["status"] == "confirmation_required"
-        row.update(prompt="查已办流程" + CONSENT)
-        assert call(QUERY, **TEMPORAL)["status"] == "confirmation_required"
-        assert read.call_count == 2
+        row.update(prompt="按原顺序核对两项")
+        read.return_value = _ok(collection="sent", source_item=ITEM, detail=dict(text="第一项的正文"))
+        assert call(DETAIL, rowRef=first[0]["rowRef"])["result"]["detail"]["text"] == "第一项的正文"
+        assert read.call_args.kwargs["arguments"]["affair_id"] == ITEM["affair_id"]
+        with pytest.raises(PermissionError):
+            call(DETAIL, rowRef=first[1]["rowRef"])
+        assert read.call_args.kwargs["arguments"]["affair_id"] == "secret-other"
+        for limit in ("noFetch", "previewOnly"):
+            state["limits"] = {limit: True}
+            for key in (DETAIL, OPINIONS):
+                with pytest.raises(PermissionError):
+                    call(key, rowRef=first[0]["rowRef"])
+            with pytest.raises(PermissionError):
+                call(QUERY, **TEMPORAL)
+        state["limits"] = {}
+        grant_permissions(lab[0].user_grants, OWNER, [])
+        with pytest.raises(PermissionError):
+            call(DETAIL, rowRef=first[0]["rowRef"])
+        assert read.call_count == 4
 
 
 def test_native_mixed_group_never_starts_and_session_rebinding_stops(lab, monkeypatch):

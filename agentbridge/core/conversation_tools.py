@@ -12,7 +12,7 @@ from . import conversation_tool_catalog as catalog, conversation_tool_store as r
 from . import conversations as conv
 from . import conversation_tool_resume as resume, conversation_tool_links as links, conversation_tool_delivery as delivery
 from . import conversation_tool_progress as progress
-from . import conversation_tool_scope as reads
+from . import conversation_tool_scope as reads, conversation_tool_display as display_tools
 from . import conversation_tool_resources as resources, conversation_actions as actions
 from .conversation_quality import tool_decision
 from .conversation_compaction import INPUT_BYTES
@@ -40,7 +40,7 @@ _CORE_TOOLS = frozenset({
     "oa_business_trip_prepare", "oa_business_trip_submit_prepare",
     "oa_leave_prepare", "oa_leave_submit_prepare", "oa_missed_punch_prepare",
     "oa_workflow_pending_batch_prepare", "oa_missed_punch_approval_batch_prepare",
-    "oa_certificate_search", "oa_session_status", "oa_session_login",
+    "oa_addressbook_organization_tree", "oa_certificate_search", "oa_session_status", "oa_session_login",
     "smartlight_runtime_overview", "smartlight_system_overview", "smartlight_rtu_status_list",
     "smartlight_alarm_list", "smartlight_alarm_analysis", "smartlight_lamp_status_list",
     "smartlight_lamp_alarm_list", "smartlight_lamp_alarm_analysis", "smartlight_lamppost_list",
@@ -168,6 +168,7 @@ _PROGRESS_EXACT = {
     "list_results": "本轮结果清单",
     "analyze_results": "本地结果分析",
     "search_context": "会话历史",
+    "read_context": "会话历史",
     "discover": "能力目录",
     "describe": "能力说明",
 }
@@ -201,7 +202,23 @@ def _progress_name(key):
     return catalog.LABELS.get(catalog.domain(key), "业务系统")
 
 
-def _progress_label(step, calls):
+def _progress_label(step, calls, *, errors=None, state=None):
+    active = [c for i, c in enumerate(calls) if i not in (errors or {})]
+    if not active:
+        return f"第 {step} 步：预检未通过，未执行"
+    prefix = f"第 {step} 步："
+    if all(c["key"] in {"search_context", "read_context"} for c in active):
+        return prefix + "正在查阅会话历史…"
+    if all(c["key"] in {"discover", "describe", catalog.CATALOG, catalog.DETAIL} for c in active):
+        return prefix + "正在查阅工具目录…"
+    if all(c["key"] in {"read_result", "list_results", "analyze_results"} or
+           state and reads.cached(state, c) for c in active):
+        return prefix + "正在读取已有结果…"
+    if all(c["args"].get("mode") == "preview" for c in active):
+        return prefix + "正在本地预览…"
+    if all(c["key"].endswith("_prepare") for c in active):
+        return prefix + "正在准备核对内容…"
+    calls = active
     names = []
     for call in calls:
         label = _progress_name(call["key"])
@@ -209,7 +226,28 @@ def _progress_label(step, calls):
             names.append(label)
     shown = "、".join(names[:4]) + ("等" if len(names) > 4 else "")
     suffix = f"（{len(calls)} 项）" if len(calls) > 1 else ""
-    return f"第 {step} 步：正在查询 {shown}{suffix}…"
+    verb = "正在查询" if all(reads.independent(c) for c in calls) else "正在处理"
+    return f"第 {step} 步：{verb} {shown}{suffix}…"
+
+
+def _result_label(step, outputs, final):
+    prefix = f"第 {step} 步"
+    if all(o.get("executed") is False and o.get("status") == "invalid_arguments" for o in outputs):
+        return prefix + "预检未通过，未执行，等待宿主调整…"
+    waiting = False
+    for output in outputs:
+        status = output.get("status")
+        result = output.get("result")
+        result = result if isinstance(result, dict) else {}
+        if (status in ("partial", "unavailable", "rejected", "invalid_arguments", "failed", "unknown")
+                or any(isinstance(result.get(k), dict) and result[k].get("complete") is False
+                       for k in ("scope", "coverage"))):
+            return prefix + "有未完成项，正在核对可用结果…"
+        waiting |= bool(status in ("confirmation_required", "login_required")
+                        or output.get("cardPrepared") or result.get("cardPrepared"))
+    if waiting:
+        return prefix + "有事项待本人确认或登录，正在整理说明…"
+    return prefix + ("完成，正在汇总最终回复…" if final else "完成，等待宿主处理…")
 
 
 def _emit_web_progress(db, row, *, kind, phase, label, had_tool=False):
@@ -272,7 +310,6 @@ class NativeEffect:
     reserved_card_hash: str = ""
 
     def live(self, db):
-        from .conversation_decisions import digest
         from .conversation_tool_proposal import _claim
         if self.action_id and not self.reserved_card_hash:
             current, state, token, *_ = actions._check(db, self.service, self.action_id)
@@ -288,7 +325,7 @@ class NativeEffect:
             current, state = _live(db, self.service, self.host, self.credential, self.group)
         return (state["route"].get("autonomy") and not state.get("analysisTools")
                 and current["run"] == self.run and current["prompt"] == self.message
-                and state.get("bodyHash", current["input_hash"]) == digest(self.message.strip())
+                and catalog.bound_input(current, state)
                 and self.row == _claim(db, current).row)
 
 
@@ -402,11 +439,13 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
     autonomy = route.get("autonomy", False)
     domains = (receipts.domains(db, tid) if autonomy else
                {receipts.scope_domain(receipts.scope_of(pin)) for _, pin in receipts.protected(db, tid)})
+    display = claim.message
     if route.get("database"):
         view["system"] += "\n引用数据库结果时注意来源、筛选和分页范围，不能把样本当全量。禁止在回复中复述原始 SQL。"
         if catalog.statement(claim.message):
             domains.add("database")
-            db.execute("UPDATE conversation_turns SET prompt=? WHERE id=?", ("[本轮用户提供的 SQL 已隐藏]", tid))
+            display = "[本轮用户提供的 SQL 已隐藏]"
+            db.execute("UPDATE conversation_turns SET prompt=? WHERE id=?", (display, tid))
     if len(domains) > 1 and not autonomy:
         raise PermissionError
     budget = min(INPUT_BYTES, row["input_budget"])
@@ -428,8 +467,8 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
         state.update(domains=sorted(domains), reference=bool(row.get("tool_context_source")))
         if row["channel"] == "telegram" and route.get("trustedPrepare"):
             view["system"] += ("\n仅当某项返回 cardPrepared=true，才可提示本人核对对应私聊办理卡。"
-                               "准备不等于提交，不声称已送达。confirmation_required 是另一项工作台确认，"
-                               "包括可能标为已读的 OA 阅读。此类只说明待读内容和影响，系统会附唯一入口，"
+                               "准备不等于提交，不声称已送达。confirmation_required 需要在工作台确认。"
+                               "请说明待确认内容和影响，系统会附唯一入口，"
                                "不得引导在私聊点卡或回复确认。两种动作并存时按事项分开说明。")
         # Prior database receipts establish authority, not shared source identity.
         if "database" in domains:
@@ -440,12 +479,13 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
             view["system"] += ("\n可直接从授权内部系统的结果归纳检索词去查另一系统，自行核对关联和证据。"
                                "resultRef 可用于复查和本地分析。用 list_results 找回移出窗口的结果。"
                                "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。")
-            if {"oa_workflow_detail_get", "oa_workflow_opinions_list"} <= state["index"].keys():
-                view["system"] += ("\n本人明确要求同一单的正文和意见时，用同一 rowRef 在本轮分别申请两项读取。"
-                                   "若分别问两单的正文和意见，按各自的 rowRef 分别申请。"
-                                   "先复用已取结果，缺哪项只申请哪项。待确认不等于已查到，不重复申请，不扩大范围。")
+            view["system"] += ("\n只需列清单时可在查询中传 display=list，直接呈现并结束本轮。"
+                               "需要比较、筛选、解释或继续办理时先取结果。可用 read_result 按原行号 positions 排序后直接展示。"
+                               "已展示清单按 displayPosition 定位，复用原引用。仅标已读的授权阅读无需另行确认。")
     if "bodyHash" in options:
         state["bodyHash"] = options["bodyHash"]
+    if autonomy:
+        catalog.bind_input(row, state, display)
     if limits:
         labels = dict(noHistory="禁历史", noFetch="禁回源，仅能使用本地结果", noSend="禁外发", previewOnly="仅预览")
         view["system"] += "\n本人为本轮设置了" + "、".join(labels[k] for k in limits) + "。"
@@ -464,6 +504,8 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
             links.prepare(service, subject, token, state)
         if not limits.get("noHistory"):
             resume.restore(db, service, row, state, audience=audience)
+            if autonomy and route.get("links"):
+                display_tools.restore_directory(db, service, row, state, audience)
         if autonomy and route.get("trustedPrepare"):
             from . import conversation_tool_proposal
             conversation_tool_proposal.restore(db, service, row, state, audience)
@@ -550,7 +592,8 @@ def _active(db, service, row, record, host, token):
         conversation_tool_continuation.validate(db, service, row, state["choice"])
     if state["private"].get("resumeExpiry", float("inf")) <= time.time():
         raise PermissionError
-    if (catalog.digest(state["view"]) != record["payload_hash"]
+    if (state["private"].get("inputBinding") and not catalog.bound_input(row, state)
+            or catalog.digest(state["view"]) != record["payload_hash"]
             or {t["name"]: t for t in tools} != state["index"]):
         raise PermissionError
     return state
@@ -773,7 +816,7 @@ def resolve(store, service, host, token, claim):
                     if proposal:
                         return proposal
             output = catalog.execute(service, host, token, row, state, call["key"], args,
-                                     state.get("actionId") or uuid4().hex, check_current)
+                                     state.get("actionId") or uuid4().hex, check_current, wire_args=call["args"])
         if not state["route"].get("autonomy"):
             links.offer(state, call["key"], call["args"], output)
         return output
@@ -873,7 +916,7 @@ def resolve(store, service, host, token, claim):
                     raise PermissionError
                 if reads.enabled(initial):
                     _emit_web_progress(db, row, kind="tool", phase="tool",
-                                       label=_progress_label(step, claim.calls), had_tool=True)
+                                       label=_progress_label(step, claim.calls, state=initial), had_tool=True)
             copies = [deepcopy(initial) for _ in claim.calls]
             with ThreadPoolExecutor(max_workers=min(4, len(claim.calls))) as pool:
                 jobs = [pool.submit(invoke, i, row, state) for i, state in enumerate(copies)]
@@ -904,7 +947,8 @@ def resolve(store, service, host, token, claim):
                     raise PermissionError
                 if i == 0 and reads.enabled(state):
                     _emit_web_progress(db, row, kind="tool", phase="tool",
-                                       label=_progress_label(step, claim.calls), had_tool=True)
+                                       label=_progress_label(step, claim.calls, errors=claim.errors, state=state),
+                                       had_tool=len(claim.errors or {}) < len(claim.calls))
             if private is not None:
                 state["private"] = deepcopy(private)
             output, change = invoke(i, row, state)
@@ -961,8 +1005,12 @@ def _settle_direct(db, service, state, claim, text):
     tid, step = claim.turn, claim.step
     state["direct"] = text
     snapshot = conv.digest(claim.snapshot, step, text)
-    db.execute("UPDATE conversation_decisions SET reply_hash=? WHERE turn=?",
-               (sha256(text.encode()).hexdigest(), tid))
+    # Display is a model-selected tool answer, eligible for normal (receipt-
+    # checked) history. Only control replies are excluded via reply_hash.
+    # operate() binds both kinds to the exact sealed direct text at finish.
+    if not state["private"].get("displayReceipt"):
+        db.execute("UPDATE conversation_decisions SET reply_hash=? WHERE turn=?",
+                   (sha256(text.encode()).hexdigest(), tid))
     db.execute("UPDATE conversation_turns SET snapshot=? WHERE id=?", (snapshot, tid))
     db.execute("""UPDATE conversation_tool_runs SET step=step+1,phase='direct',sealed=? WHERE turn=?""",
                (receipts.seal(service, tid, state), tid))
@@ -1021,6 +1069,26 @@ def _advance(db, service, state, claim, outputs):
         text = f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"
     else:
         text = progress.pause(db, state, claim, outputs) if state.get("analysis") else None
+    if autonomous and not text and not claim.errors:
+        delivery_result = display_tools.prepare(state, claim.calls, outputs)
+        if delivery_result:
+            text, proof = delivery_result
+            call = claim.calls[0]
+            if call["key"] == "read_result":
+                pair = state["private"].get("versions", {}).get(call["args"]["resultRef"])
+            else:
+                cached = state["private"].get("reused", {}).get(call["callId"])
+                pair = (state["private"].get("versions", {}).get(cached) if cached else
+                        db.execute("""SELECT result_id, version FROM conversation_result_versions
+                            WHERE turn=? AND call_id=? AND slot=0""",
+                                   (tid, catalog.digest(call["callId"]))).fetchone())
+            if pair:
+                proof["version"] = list(pair)
+            state["private"]["displayReceipt"] = proof
+    if autonomous:
+        from .conversation_quality import record_tool_outcomes
+        record_tool_outcomes(db, tid, step, claim.calls, outputs, claim.errors or {},
+                             state["private"].get("reused", {}), direct=bool(text))
     tool_decision(db, tid, view, claim.calls, blocked=len(claim.errors or {}),
                   parallel=claim.concurrent, answer="central" if text else None)
     if text:
@@ -1122,6 +1190,8 @@ def _advance(db, service, state, claim, outputs):
         if ref and autonomous:
             if call["key"] != "read_result":
                 resources.register(state, ref, call["key"], step=step, ordinal=i)
+                if display_tools.continuation_page(call["args"]):
+                    state["resultIndex"][ref]["continuationPage"] = True
                 version = db.execute("""SELECT result_id,version FROM conversation_result_versions
                     WHERE turn=? AND call_id=? AND slot=0""", (tid, catalog.digest(call["callId"]))).fetchone()
                 if version:
@@ -1195,9 +1265,7 @@ def _advance(db, service, state, claim, outputs):
     if autonomous:
         turn_row = db.execute("SELECT subject, channel, dispatch FROM conversation_turns WHERE id=?", (tid,)).fetchone()
         if turn_row:
-            done_label = (f"第 {step} 步完成，正在汇总最终回复…"
-                          if (repeated or force_final)
-                          else f"第 {step} 步完成，正在整理分析…")
+            done_label = _result_label(step, outputs, repeated or force_final)
             _emit_web_progress(db, dict(turn_row), kind="phase", phase="generating", label=done_label)
     return _reply(tid, snapshot, view, "final_only" if (repeated or force_final) else "continue")
 

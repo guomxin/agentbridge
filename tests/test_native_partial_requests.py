@@ -173,13 +173,20 @@ def test_no_fetch_keeps_local_oa_observation_and_never_invokes_a_service(convers
     op, view = start(end, "查 OA 优化观察进度。", turn_limits={"noFetch": True})
     tools = {t["name"]: t["parameters"] for t in view["toolSession"]["tools"]}
     assert {"oa_observation_progress", "read_result", "list_results", "search_context"} <= tools.keys()
-    denied = catalog.FILE_KEYS | watches.SINGLE_ONLY | authoring.SINGLE_ONLY | plans.SINGLE_ONLY
+    denied = catalog.FILE_KEYS | authoring.SINGLE_ONLY | plans.SINGLE_ONLY
     assert tools.keys().isdisjoint(denied)
+    # noFetch permits a local preview or stopping a watch. It must never
+    # grant creation, a background refresh, or permission to resume polling.
+    if watches.CREATE in tools:
+        assert "preview" in tools[watches.CREATE]["required"]
+        assert "proposal" not in tools[watches.CREATE]["properties"]
+    if watches.UPDATE in tools:
+        assert tools[watches.UPDATE]["properties"]["action"]["enum"] == ["pause", "stop"]
     for key, params in tools.items():
         if key in proposal.KEYS:
             assert params["properties"]["mode"]["enum"] == ["preview"]
         elif catalog.domain(key) in {"oa", "yuque", "taihua", "smartlight", "database"}:
-            assert key in {watches.LIST, watches.GET, "oa_observation_progress"}
+            assert key in {watches.LIST, watches.GET, watches.CREATE, watches.UPDATE, "oa_observation_progress"}
     view, (page,) = _group(op, view, ("oa_observation_progress", {}))
     view, (summary,) = _group(op, view, ("read_result", {"resultRef": page["resultRef"], "fields": ["total"]}))
     assert json.loads(summary["text"])["total"] == page["returnedItemCount"] > 0

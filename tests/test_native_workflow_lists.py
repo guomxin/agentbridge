@@ -3,8 +3,11 @@ import json
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
+
+from tests.support.native_display import direct
 
 from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_prepare as forms
 from agentbridge.core import conversation_tool_store as store
@@ -12,7 +15,6 @@ from agentbridge.core import conversation_workflow_lists as lists, conversations
 from tests.support.business_view_acceptance import HTTP_ORIGIN, SeeyonCentralAdapter
 from tests.support.full_business_acceptance import FullOaTransport, FullOaWorker
 from tests.support.native_tool_scenarios import OWNER
-from tests.support.web_items import present
 from tests.test_native_actions import _group
 from tests.test_native_cross_endpoint import _checked, _hash, _step, conversation  # noqa: F401
 from tests.test_native_cross_files import _end
@@ -64,6 +66,7 @@ def _answer(items):
 def _query(setup, *, limit=7, select=None, shown=True):
     op, view = setup.start(FIRST, "请列出我的 OA 待办")
     view, (out,) = _group(op, view, (lists.PENDING, dict(limit=limit)))
+    ref = out.get("resultRef")
     if "text" in out:
         chunks = [out["text"]]
         while out.get("nextOffset"):
@@ -72,7 +75,11 @@ def _query(setup, *, limit=7, select=None, shown=True):
         out = json.loads("".join(chunks))
     source = out["result"]
     items = source["items"] if select is None else [source["items"][i] for i in select]
-    _end(setup.service, FIRST, op, view, _answer(items) if items else "只显示总数。", shown)
+    if items and len({i["title"] for i in items}) == len(items):
+        positions = [i+1 for i in select] if select else list(range(1, len(items)+1))
+        direct(setup, op, view, "read_result", dict(resultRef=ref, positions=positions), shown)
+    else:
+        _end(setup.service, FIRST, op, view, _answer(items) if items else "只显示总数。", shown)
     return source
 
 
@@ -89,6 +96,42 @@ def _only_queries(setup, count):
     with setup.service.tasks._connect() as db:
         assert [r[0] for r in db.execute("SELECT capability_name FROM operations")] == ["oa.workflow.pending.list"] * count
         assert not db.execute("SELECT 1 FROM conversation_actions WHERE kind='card'").fetchone()
+
+
+@pytest.mark.parametrize("case", ["unparsed", "wrong_basis", "empty", "incomplete", "failed"])
+def test_date_filtered_zero_rows_keep_exact_coverage_and_never_widen(setup, case):
+    from agentbridge.adapters.seeyon_central import SeeyonReadContractMismatch
+    rows = [dict(affair_id=f"private-{i}", title=f"结算单{i}", date="2026-12-29",
+                 date_basis="collection_display_date") for i in range(8)]
+    if case == "unparsed":
+        rows[0]["date"] = "今天 08:30"
+    if case == "wrong_basis":
+        rows[0].update(date="2026-12-30", date_basis="unknown")
+    parsed = dict(items=rows, total=9 if case == "incomplete" else 8, page=0)
+    op, view = setup.start(FIRST, "核对 12 月 30 日的结算单")
+    args = dict(start_date="2026-12-30", end_date="2026-12-30", keyword="结算单")
+    with patch.object(setup.service.adapter, "_fetch_workflow_collection", return_value=parsed) as fetch:
+        if case == "failed":
+            fetch.side_effect = SeeyonReadContractMismatch("Unverified source")
+        view, (out,) = _group(op, view, (lists.PENDING, args))
+        fetch.assert_called_once()
+        assert str(fetch.call_args.kwargs["start_date"]) == str(fetch.call_args.kwargs["end_date"]) == "2026-12-30"
+    if case == "failed":
+        assert out["status"] == "unavailable" and "result" not in out
+        return
+    result = out["result"]
+    scope = result["scope"]
+    assert result["items"] == [] and "listRef" not in result
+    assert scope["requestedRange"] == dict(start="2026-12-30", end="2026-12-30")
+    assert scope["complete"] is (case == "empty")
+    assert "missing" not in scope
+    if case in ("unparsed", "wrong_basis"):
+        assert "日期" in scope["notice"] and "不能据此断言" in scope["notice"]
+        assert scope["unparsedDateCount"] == int(case == "unparsed")
+        assert scope["dateBasisProven"] is (case == "unparsed")
+    if case == "incomplete":
+        assert "来源未取全" in scope["notice"] and result["coverage"]["hasMore"]
+    _only_queries(setup, 1)
 
 
 @pytest.mark.parametrize("complete", [False, True])
@@ -117,7 +160,7 @@ def test_reorder_after_summary_then_cross_host_preview(setup, complete, monkeypa
     _end(setup.service, "nanobot-telegram", op, view, "已核对原清单。")
     op, view = setup.start("pi-web", "按原第 4、第 2 项排序")
     assert [r["displayPosition"] for r in _hint(view)["items"]] == list(range(1, len(original)+1))
-    _end(setup.service, "pi-web", op, view, _answer(subset))
+    direct(setup, op, view, "read_result", dict(resultRef=_hint(view)["resultRef"], positions=[4, 2]))
     op, view = setup.start(LAST, "只用已有结果预览上面两项", turn_limits={"noFetch": True})
     hint = _hint(view)
     assert [(r["sourcePosition"], r["displayPosition"]) for r in hint["items"]] == [(4, 1), (2, 2)]
@@ -171,8 +214,10 @@ def test_selection_is_atomic_and_does_not_acquire_unseen_items(setup, mode, faul
 def test_numbered_next_steps_preserve_only_the_displayed_workflows(setup, footer):
     _seed(setup, n=5)
     op, view = setup.start(FIRST, "列出我的待办")
-    view, result = _step(op, view, lists.PENDING, dict(limit=7))
-    selected = [result["items"][i] for i in (3, 0, 2)]
+    view, (out,) = _group(op, view, (lists.PENDING, dict(limit=7)))
+    selected = [out["result"]["items"][i] for i in (3, 0, 2)]
+    direct(setup, op, view, "read_result", dict(resultRef=out["resultRef"], positions=[4, 1, 3]))
+    op, view = setup.start(FIRST, "补充说明")
     _end(setup.service, FIRST, op, view, _answer(selected) + "\n" + footer)
     op, view = setup.start(LAST, "按显示的顺序预览上面三项，不建卡")
     hint = _hint(view)
@@ -284,25 +329,49 @@ def test_no_authority_from_ambiguous_absent_or_expired_displays(setup, fault):
     _only_queries(setup, 1)
 
 
+@pytest.mark.parametrize("limit", ["previewOnly", "noFetch"])
+def test_mark_read_limits_hold_for_valid_original_row_even_with_explicit_words(setup, limit):
+    _seed(setup, 2)
+    source = _query(setup)
+    ref = source["items"][1]["rowRef"]
+    op, view = setup.start(LAST, "查看第二项全文和意见，我同意标为已读", turn_limits={limit: True})
+    names = {entry["name"] for entry in view["toolSession"]["tools"]}
+    assert not names.intersection({"oa_workflow_detail_get", "oa_workflow_opinions_list",
+                                   "oa_workflow_history_query", "oa_workflow_history_next", "oa_workflow_state_get"})
+    with patch.object(setup.service, "invoke") as downstream:
+        calls = [dict(key=key, nativeId=uuid4().hex, callId=uuid4().hex, args=args) for key, args in (
+            ("oa_workflow_detail_get", dict(rowRef=ref, readThrough=True)),
+            ("oa_workflow_opinions_list", dict(rowRef=ref)))]
+        reply = op("toolStep", **_checked(op, view), batchId=uuid4().hex, calls=calls)
+        assert reply["mode"] == "stop" and not reply["allowed"]
+        downstream.assert_not_called()
+    _only_queries(setup, 1)
+
+
 @pytest.mark.parametrize("key", ["oa_workflow_detail_get", "oa_workflow_opinions_list"])
-def test_prior_display_restores_exact_reference_but_still_requires_confirmation(setup, key):
+def test_prior_display_restores_exact_reference_for_direct_read(setup, key):
     _seed(setup)
     source = _query(setup, select=[3, 1])
     op, view = setup.start("pi-telegram", "查看第二条")
     row_ref = _hint(view)["items"][1]["rowRef"]
     assert row_ref == source["items"][1]["rowRef"]
-    view, (result,) = _group(op, view, (key, dict(rowRef=row_ref)))
-    assert result["status"] == "confirmation_required" and not result["executed"]
-    answer = "请核对所选项。"
+    with patch.object(setup.service, "invoke", wraps=setup.service.invoke) as read:
+        view, (result,) = _group(op, view, (key, dict(rowRef=row_ref)))
+        read.assert_called_once()
+        assert read.call_args.kwargs["arguments"]["affair_id"] == "synthetic-private-1"
+    assert result["status"] == "succeeded" and result["result"]["rowRef"] == row_ref
+    assert result["result"]["mayMarkRead"] is True
+    answer = "已查看原第二项。"
     assert op("finish", **_checked(op, view), answer=answer)["allowed"]
     proof = dict(answerHash=_hash(answer), presentationVersion=3)
     receipt = op("deliver", **proof)
     assert receipt["allowed"]
     assert op("present", **proof, displayHash=receipt["displayHash"], messageIds=[setup.start.next_message()],
               complete=True, partCount=1)["allowed"]
-    (item, _), = present(setup.service, OWNER)
-    assert item["kind"] == "confirm" and source["items"][1]["title"] in item["summary"]
-    _only_queries(setup, 1)
+    with setup.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_actions").fetchone()
+        assert [r[0] for r in db.execute("SELECT capability_name FROM operations")] == [
+            "oa.workflow.pending.list", key.replace("_", ".")]
 
 
 @pytest.mark.parametrize("second", [599, 600, 899, 900, 901])
@@ -330,7 +399,7 @@ def test_explicit_older_display_can_be_read_without_merging_the_new_order(setup)
     _seed(setup, 3)
     original = _query(setup, select=[2, 0])
     op, view = setup.start(LAST, "现在只看其中第一条")
-    _end(setup.service, LAST, op, view, _answer([original["items"][2]]))
+    direct(setup, op, view, "read_result", dict(resultRef=_hint(view)["resultRef"], positions=[1]))
     op, view = setup.start(LAST, "单独核对第一份清单")
     latest = _hint(view)
     assert len(latest["items"]) == 1
@@ -355,6 +424,9 @@ def test_read_only_scope_retains_detail_refs_without_preparation(setup, monkeypa
     hint = _hint(view)
     assert "listRef" not in source and "listRef" not in hint
     assert BATCH not in {t["name"] for t in view["toolSession"]["tools"]}
-    view, (proposal,) = _group(op, view, ("oa_workflow_opinions_list", dict(rowRef=hint["items"][1]["rowRef"])))
-    assert proposal["status"] == "confirmation_required"
-    _only_queries(setup, 1)
+    view, (result,) = _group(op, view, ("oa_workflow_opinions_list", dict(rowRef=hint["items"][1]["rowRef"])))
+    assert result["status"] == "succeeded" and result["result"]["mayMarkRead"]
+    with setup.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_actions").fetchone()
+        assert [r[0] for r in db.execute("SELECT capability_name FROM operations")] == [
+            "oa.workflow.pending.list", "oa.workflow.opinions.list"]

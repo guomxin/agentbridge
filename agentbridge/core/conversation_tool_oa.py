@@ -1,4 +1,4 @@
-"""Central OA reads. Only Central may resolve object references or grant consent."""
+"""Central OA reads with authenticated scopes and private object references."""
 
 from copy import deepcopy
 from datetime import date, datetime, timezone
@@ -48,7 +48,7 @@ _HINTS = {
     "oa.meeting_room.availability.list": "查会议室容量、空闲和占用时段内可见的预订人及部门。指定起止时间 YYYY-MM-DD HH:MM，仅查空闲时用 only_available。别名匹配多个候选时请本人选择。",
     "oa.meeting_room.my_applications.list": "按申请日期、使用日期或审核状态查本人会议室申请。",
     "oa.template.list": "查可用 OA 表单模板，只返回本人有创建权限的模板。",
-    "oa.workflow.pending.list": "查本人待办，按 coverage 说明已取及未覆盖范围。部分清单不能办理。",
+    "oa.workflow.pending.list": "查本人待办。按列表展示日期筛选，日期依据不足或未取全时不能断言没有匹配项。部分清单不能办理。",
     "oa.workflow.sent.list": "按发起日期查本人已发流程。按 coverage 说明范围，列表状态不等于已核验当前节点。",
     "oa.workflow.done.list": "按本人处理日期查已办流程，按 coverage 说明范围。",
     "oa.workflow.tracked.list": "查本人跟踪的流程。",
@@ -111,7 +111,7 @@ def _schema(key, group_types=_GROUP_TYPES, *, autonomous=False):
         fields["temporal"] = oa_query_temporal_schema()
     if autonomous and key in {_DETAIL, _HISTORY, _NEXT}:
         fields["readThrough"] = dict(type="boolean", description=(
-            "需要完整正文或跨页历史时传 true，提议本人一次确认有界续读，最多 3 次。"
+            "需要完整正文或跨页历史时传 true，限同一版本或原查询有界续读，最多 3 次。"
             "只看单页时省略。text_limit 和 limit 分别约束每段字数和每页条数。"))
     if autonomous and key == lists.PENDING:
         fields["recheckRef"] = dict(_REF, description="本人允许补查原选择时单独传，沿用原条件查全并比对，禁止按新位置替换。")
@@ -162,7 +162,7 @@ def definitions(service, subject, credential, route):
                     continue
             description = _LOCAL.get(key) or _HINTS[_READS[key]]
             if key in _MAY_MARK_READ:
-                description += " 仅提议读取，可能标为已读，待本人在工作台核对确认后才会查询。"
+                description += " 直接读取，可能标为已读，无需额外确认。不提交或发送回执。"
             if route.get("autonomy") and key in _DATE_LISTS:
                 description += " 可传 temporal 或 start_date/end_date，多周期可并查。"
             tools.append(dict(name=key, description=description,
@@ -269,8 +269,10 @@ def _arguments(row, state, key, args):
 
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
-    if args.get("readThrough") and (not state["route"].get("autonomy")
-            or any(state.get("limits", {}).get(k) for k in ("noFetch", "previewOnly"))):
+    limits = state.get("limits", {})
+    if ((limits.get("noFetch") and key != _PROGRESS)
+            or (limits.get("previewOnly") and key in _MAY_MARK_READ)
+            or (args.get("readThrough") and not state["route"].get("autonomy"))):
         raise PermissionError
     if state["route"].get("oa") is not True or row["subject"] != subject:
         raise PermissionError
@@ -281,7 +283,7 @@ def preflight(service, subject, credential, row, state, key, args):
 
 
 def history_stop(service, row, state, args):
-    """Check execution ownership before offering a decision and again at consumption."""
+    """Check execution ownership before consuming an existing history cursor."""
     obj = results.resolve(state, args["cursorRef"], "cursorRef")
     task, origin = obj.get("task"), obj.get("origin")
     owner = row["subject"]
@@ -300,7 +302,7 @@ def history_stop(service, row, state, args):
                 expected_version=task["expected_lease_version"])
         except (HostLeaseConflict, PermissionError, ValueError, KeyError, TypeError):
             return dict(status="unavailable", executed=False, submitted=False,
-                        message="原历史查询的执行期限已过或入口不可用，未读取。请核对已有结果，重新查询需另行确认。")
+                        message="原历史查询的执行期限已过或入口不可用，未读取。请核对已有结果及原查询范围。")
         if endpoint == row["endpoint"] and row["host"] == "pi":
             return None
     elif row["host"] != "pi":
@@ -351,8 +353,6 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
     login = {"status": "login_required", "nextStep": "登录 OA"}
     if key == _LOGIN:
         return login
-    if key in _MAY_MARK_READ and not state.get("confirmed"):
-        return {"status": "confirmation_required", "executed": False}
     from . import conversation_tool_proposal as proposal
     pending = key == "oa_workflow_pending_list" and bool(proposal.PENDING.keys() & state.get("index", {}).keys())
     if key == lists.PENDING and route.get("autonomy"):

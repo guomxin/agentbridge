@@ -183,9 +183,9 @@ def preflight(service, subject, credential, row, state, key, args):
                 if ref == "groupRef" and source["group_type"] != args.get("group_type", "private"):
                     raise PermissionError
                 data[field_name] = _identifier(source[field_name], field_name)
-    elif key == REPORT:
+    elif key == REPORT and not state["route"].get("autonomy"):
         field.validate_source(state, key, args)
-    else:
+    elif key in (ONE, MANY):
         _certificates(state, key, args)
     _require(service, subject, credential, key, data)
     return data
@@ -221,26 +221,6 @@ def named_certificates(text, candidates):
             return set()
         named.update(choices)
     return named
-
-
-def certificate_positions(answer, candidates):
-    """An ordinal belongs to an actual, contiguous presentation of one list."""
-    numbered = re.compile(r"^\s*(?:\*\*)?([1-9][0-9]{0,2})[、.．)）]\s*(.+)$")
-    positions = {}
-    for line in answer.splitlines():
-        match = numbered.fullmatch(line)
-        if not match:
-            if named_certificates(line, candidates):
-                return {}
-            continue
-        refs = named_certificates(match[2], candidates)
-        if len(refs) != 1 or int(match[1]) != len(positions) + 1:
-            return {}
-        ref, = refs
-        if ref in positions:
-            return {}
-        positions[ref] = int(match[1])
-    return positions if positions.keys() == named_certificates(answer, candidates) else {}
 
 
 def _prepare(service, subject, key, state, args):

@@ -10,7 +10,7 @@ from agentbridge.workspace.stores import WorkspaceConflictError
 from tests import test_conversation_proposals as base
 from tests.support.native_tool_scenarios import OWNER
 from tests.support.web_items import post, present
-from tests.test_conversation_confirmed_oa_read import _local, _read, _unread, client  # noqa: F401
+from tests.test_conversation_confirmed_oa_read import _local, _read, _unread, client, direct_client  # noqa: F401
 from tests.test_native_tool_oa import DETAIL, ITEM, OPINIONS, SENT, STATE, QUERY, TEMPORAL, _ok, _pages
 
 QUESTION = "核对合成流程正文及审批意见，对照说明。"
@@ -18,8 +18,7 @@ OTHER = dict(ITEM, affair_id="secret-other", date="2026-11-04")
 
 
 def _ask(client, *, split=False, extra=False, separate=False):
-    view = client.open(QUESTION)["toolSession"]
-    assert "分别申请" in view["system"]
+    client.open(QUESTION)
     with patch.object(client.service, "invoke", return_value=_ok(collection="sent", items=[ITEM, OTHER])) as oa:
         listing, = client.call((SENT, {}))
         first, second = listing["result"]["items"]

@@ -79,6 +79,8 @@ def test_nanobot_native_turn_reconciles_httpx_timeout_and_preserves_stop_reason(
 
 
 def test_heads_selection_activity_changes_on_action_decide(tmp_path, monkeypatch):
+    from tests.support.native_actions import legacy_oa_offers
+    legacy_oa_offers(monkeypatch)
     with workspace(tmp_path) as lab:
         client = _client(lab, monkeypatch)
         service = client.service

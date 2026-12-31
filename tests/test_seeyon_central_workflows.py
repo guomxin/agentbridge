@@ -277,6 +277,42 @@ class SeeyonCentralWorkflowTests(unittest.TestCase):
             "getSentList",
         )
 
+    def test_pending_display_date_and_unparseable_row_are_distinct_from_no_match(self):
+        from agentbridge.adapters.seeyon_home import parse_pending_projection
+        projection = _projection("target", "合成结算单", pending=True)
+        rows = projection["Data"]["rows"]
+        rows.extend(_projection(f"other-{i}", "其他事项", pending=True)["Data"]["rows"][0] for i in range(7))
+        projection["Data"]["dataCount"] = len(rows)
+        args = {"keyword": "结算单", "start_date": "2026-07-10", "end_date": "2026-07-10"}
+
+        def query(value, arguments):
+            rows[0]["cells"][2]["cellContentHTML"] = value
+            parsed = parse_pending_projection(projection, base_url=BASE_URL)
+            with patch.object(self.adapter, "_fetch_workflow_collection", return_value=parsed) as fetch:
+                result = self.adapter.invoke_capability("oa.workflow.pending.list", self.worker, arguments)
+                fetch.assert_called_once()
+            self.assertEqual(result["source_count"], 8)
+            self.assertTrue(result["coverage"]["dateBasisProven"])
+            self.assertTrue(result["coverage"]["source_exhausted"])
+            return result
+
+        for date_text in ("今天 08:30", "12-31", "2026-02-29", "", "2026-07-10 或 2026-07-11"):
+            partial = query(date_text, args)
+            self.assertEqual(partial["count"], 0)
+            self.assertEqual(partial["unparsed_date_count"], 1)
+            self.assertEqual(partial["coverage"]["completionReason"], "unparsed_dates_in_scanned_rows")
+            self.assertEqual(partial["coverage"]["status"], "partial")
+        empty = query("2026-07-09", args)
+        self.assertEqual(empty["count"], 0)
+        self.assertEqual(empty["coverage"]["status"], "complete")
+        self.assertEqual(query("2026-07-10 12:10", args)["count"], 1)
+        self.assertEqual(query("今天 08:30", {"keyword": "结算单"})["count"], 1)
+
+    def test_malformed_list_is_not_an_empty_collection(self):
+        for parsed in ({"total": 0}, {"total": 0, "items": [None]}, {"total": 0, "items": [], "error": "failed"}):
+            with self.assertRaises(SeeyonReadContractMismatch):
+                self.adapter._workflow_list_result(parsed, "pending", 100)
+
     def test_sent_date_range_proves_coverage_from_server_filtered_total(self):
         result = self.adapter.invoke_capability(
             "oa.workflow.sent.list",
@@ -313,6 +349,8 @@ class SeeyonCentralWorkflowTests(unittest.TestCase):
             )
 
         self.assertEqual(result["coverage"]["status"], "partial")
+        self.assertFalse(result["coverage"]["dateBasisProven"])
+        self.assertEqual(result["items"], [])
         self.assertEqual(
             result["coverage"]["completionReason"], "date_basis_not_proven"
         )
@@ -415,6 +453,7 @@ class SeeyonCentralWorkflowTests(unittest.TestCase):
             result = self.adapter._read_tracked_page_fallback(self.worker)
 
         self.assertEqual(result["total"], 2)
+        self.assertEqual([item["date_basis"] for item in result["items"]], ["unknown", "unknown"])
         self.assertEqual(
             [item["affair_id"] for item in result["items"]],
             ["sent-fallback", "done-fallback"],

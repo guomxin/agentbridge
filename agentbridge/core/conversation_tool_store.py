@@ -132,6 +132,11 @@ def can_receive(db, tid, audience):
                 JOIN conversation_turn_contexts c ON c.turn=p.source WHERE p.turn=?
                 AND json_extract(c.options,'$.toolReceiptVersion')=2""", (tid,)).fetchone():
             return False
+        if any(key not in audience["keys"] for key, in db.execute("""
+                SELECT k.value FROM conversation_provenance p
+                JOIN conversation_turn_contexts c ON c.turn=p.source, json_each(c.options,'$.resultSource.keys') k
+                WHERE p.turn=?""", (tid,))):
+            return False
         for source, stamp in protected(db, tid):
             linked = dependencies(db, source)
             if audience.get("autonomy"):
@@ -207,6 +212,9 @@ def release_plain(db, tid):
     # history and indexing behavior as ordinary shared chat on older clients.
     if db.execute("SELECT 1 FROM conversation_provenance WHERE turn=? AND source<>?", (tid, tid)).fetchone():
         return
+    if db.execute("""SELECT 1 FROM conversation_turn_contexts WHERE turn=?
+                     AND json_type(options,'$.resultSource') IS NOT NULL""", (tid,)).fetchone():
+        return
     db.execute("DELETE FROM conversation_provenance WHERE turn=? AND source=?", (tid, tid))
     db.execute("DELETE FROM conversation_tool_runs WHERE turn=?", (tid,))
     db.execute("UPDATE conversation_decisions SET proof=NULL WHERE turn=?", (tid,))
@@ -268,6 +276,10 @@ def evidence(db, record, answer, *, with_files=True):
     extra = dependencies(db, tid)
     if extra:
         documents.append(("linked", extra))
+    source = db.execute("SELECT json_extract(options,'$.resultSource') FROM conversation_turn_contexts WHERE turn=?",
+                        (tid,)).fetchone()
+    if source and source[0]:
+        documents.append(("resultSource", source[0]))
     files = [tuple(r) for r in db.execute(
         "SELECT id,hex(sealed) FROM conversation_tool_files WHERE turn=? ORDER BY ordinal", (tid,))]
     if with_files and files:
@@ -434,6 +446,10 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
             record["phase"] != "answered" or options.get("toolEvidence") != evidence(db, record, cur["answer"])
         ):
             return False
+        if cur["state"] == "answered" and "resultSource" in options:
+            from .conversation_tool_continuation import result_text_permitted
+            if not result_text_permitted(db, service, cur, options["resultSource"], identity, strict=strict):
+                return False
         stamps = service.skill_catalog_stamps(subject)
         dynamic = multi and cur["state"] == "answered" and "historyGrantRevision" in options
         if (options["toolStamp"] != catalog.digest(stamps)

@@ -1,12 +1,10 @@
 """Bind a displayed OA workflow row to its source, independently of permission to prepare it."""
-import re
 import time
 from uuid import uuid4
 
 from agentbridge.adapters.seeyon_pending_batch import pending_workflow
 from . import actionable_results as actions, conversation_compaction as compact, conversation_pending as pending
 from . import conversation_tool_catalog as catalog, conversation_tool_resume as resume
-from . import conversation_tool_targets as targets
 from .store_transactions import store_transaction
 
 PENDING = "oa_workflow_pending_list"
@@ -75,17 +73,31 @@ def _scope(public, query):
     fetched = len(public["items"])
     matched = coverage.get("matchedCount", public.get("matched_count"))
     total = public.get("total")
-    complete = (coverage.get("status") == "complete" and not coverage.get("hasMore")
-                and (matched is None or matched == fetched))
+    requested = coverage.get("requestedRange") or {}
+    dated = bool(query.get("start_date") or query.get("end_date") or coverage.get("queryApplied")
+                 or requested.get("start") or requested.get("end"))
+    # The source total precedes local date and keyword filtering.
+    expected = matched if dated or query.get("keyword") or type(total) is not int else total
+    date_gap = dated and (coverage.get("dateBasisProven") is False or bool(public.get("unparsed_date_count"))
+                          or coverage.get("completionReason") in {"date_basis_not_proven", "unparsed_dates_in_scanned_rows"})
+    complete = (not date_gap and coverage.get("status") == "complete" and not coverage.get("hasMore")
+                and (matched is None or matched == fetched) and (expected is None or expected == fetched))
     scope = dict(fetched=fetched, complete=complete, matched=matched, total=total,
                  reason=coverage.get("completionReason"), observedAt=coverage.get("observedAt"))
+    if dated:
+        scope.update({k: coverage[k] for k in ("requestedRange", "dateBasis", "dateBasisProven") if k in coverage})
+        if "unparsed_date_count" in public:
+            scope["unparsedDateCount"] = public["unparsed_date_count"]
     if public["collection"] == "pending":
         read = sum(row.get("read") is True for row in public["items"])
         unread = sum(row.get("read") is False for row in public["items"])
         scope["fetchedReadStatus"] = dict(read=read, unread=unread, unknown=fetched-read-unread)
     if not complete:
-        scope["notice"] = "来源未取全，只能核对已有摘要，不能办理预览或建卡。经本人允许可补查。"
-        expected = matched if query.get("keyword") or type(total) is not int else total
+        if date_gap:
+            scope["notice"] = ("部分记录的日期或日期依据无法核实，不能据此断言指定时段没有匹配项。"
+                               "请保留原时间范围，只核对已证实的记录，不能办理预览或建卡。")
+        else:
+            scope["notice"] = "来源未取全，只能核对已有摘要，不能办理预览或建卡。经本人允许可补查。"
         if type(expected) is int and expected > fetched:
             scope["missing"] = expected - fetched
     return scope
@@ -152,7 +164,7 @@ def capture(service, row, state, key, args, query, raw, public, task, operation)
     # An empty or malformed new result must not leave the previous list in focus.
     state["private"].setdefault("queriedWorkflows", {})[key] = True
     scope = _scope(public, query)
-    if key == PENDING:
+    if key == PENDING or not scope["complete"]:
         public["scope"] = scope
     items = raw["items"]
     ids = [r.get("affair_id") for r in items]
@@ -220,35 +232,6 @@ def _preview_display(view, ids):
     return [dict(rows[uid], displayPosition=i) for i, uid in enumerate(ids, 1)]
 
 
-_NEXT_HEADING = re.compile(
-    r"(?:#{1,6}\s*)?(?:接下来(?:可以|可选|可做的操作)?|后续(?:步骤|操作|可以)|"
-    r"下一步(?:可以|操作|建议)?|可选操作|操作建议)\s*[：:]?"
-)
-_NEXT_ACTION = re.compile(
-    r"[1-9]\d{0,2}[、.．)）]\s*(?:(?:查看|看|核对|打开)(?:详情|明细|原单|材料)|"
-    r"(?:继续|逐项|批量)?(?:办理|处理|预览)|(?:准备|生成|打开)核对卡|刷新清单)[。；;]?"
-)
-
-
-def _list_text(answer, rows):
-    """Ignore only an explicit, action-only footer when reconstructing OA row positions."""
-    lines = answer.splitlines(keepends=True)
-    has_steps = False
-    for index in range(len(lines) - 1, 0, -1):
-        text = lines[index].replace("**", "").strip()
-        if not text:
-            continue
-        if _NEXT_ACTION.fullmatch(text):
-            has_steps = True
-            continue
-        if has_steps and _NEXT_HEADING.fullmatch(text):
-            footer = "".join(lines[index:]).replace("**", "")
-            if not any(row["title"].replace("**", "") in footer for row in rows.values()):
-                return "".join(lines[:index])
-        break
-    return answer
-
-
 def freeze(state, answer):
     """Never serialize the full actionable list as a previous-turn capability."""
     private = state["private"]
@@ -260,52 +243,26 @@ def freeze(state, answer):
     fresh = private.get("queriedWorkflows", {})
     candidates = {ref: v for ref, v in lists.items() if ref not in blocked
                   and (not v.get("shown") or v["key"] not in fresh) and v["expires"] > time.time()}
-    # Consider competing titles across all returned lists, not each list in isolation.
-    rows = {(ref, r["rowRef"]): r for ref, v in candidates.items() for r in v["rows"]}
-    answer = _list_text(answer, rows)
-    positions = targets._positioned(rows, answer, allow_partial=True)
-    numbered = targets.ordinals(answer)
-    incomplete = bool(numbered) and len(positions) != len(numbered)
-    preview = private.get("pendingPreview")
-    shown = {}
-    for ref, view in candidates.items():
-        matches = []
-        for item in view["rows"]:
-            position = positions.get((ref, item["rowRef"]))
-            if position or (not positions and resume._shown_title(answer, item["title"])
-                            and sum(r["title"] == item["title"] for r in rows.values()) == 1):
-                matches.append(dict(item, displayPosition=position))
-        if "pendingPreview" in private and view["key"] == PENDING:
-            if not preview or preview[0] != ref:
-                continue
-            # The delivered preview binds the selected identities, never a
-            # newly discovered row. Reject contradictory numbered recaps.
-            ids = preview[1]
-            if view.get("shown") or view.get("fixed"):
-                if positions and any(i > len(ids) or ids[i-1] != r["uid"] for r in matches
-                                     if (i := r.get("displayPosition"))):
-                    continue
-                if any(r["uid"] not in ids for r in matches):
-                    continue
-                matches = _preview_display(view, ids)
-            elif {r["uid"] for r in matches} != set(ids):
-                continue
-        if matches:
-            matches.sort(key=lambda item: item["displayPosition"] or answer.index(item["title"]))
-            if (view.get("shown") and not positions and _ordered(view["rows"])
-                    and [v["rowRef"] for v in matches] == [v["rowRef"] for v in view["rows"]]):
-                # A bullet-list restatement of the *same* known sequence preserves
-                # its order. Neither a subset nor a reorder inherits ordinals.
-                matches = view["rows"]
-            expires = view["expires"] if view.get("shown") else time.time() + resume.LIFETIME
-            shown[ref] = dict(view, rows=matches, expires=expires, shown=True, fixed=False,
-                              unresolved=incomplete or (not numbered and not preview and
-                                  any(answer.count(r["title"]) > 1 for r in view["rows"])))
-    if not shown and not fresh and "pendingPreview" not in private and not numbered and not any(item["title"] in answer for item in rows.values()):
-        # A count or explanation between a displayed list and its reorder is not
-        # a new list. Preserve the previous selection, including its expiry.
-        return candidates
-    return shown
+    if proof := private.get("displayReceipt"):
+        ref = proof.get("workflow")
+        view = candidates.get(ref)
+        if not view or proof["answer"] != catalog.digest(answer):
+            return {}
+        by_ref = {r["rowRef"]: r for r in view["rows"]}
+        selected = [dict(by_ref[r], displayPosition=i) for i, r in enumerate(proof["rowRefs"], 1)]
+        return {ref: dict(view, rows=selected, shown=True, fixed=False, unresolved=False)}
+    # A preview can narrow an already displayed selection. Plain text,
+    # including numbered summaries, never adds, reorders or widens rows.
+    if "pendingPreview" in private:
+        preview = private["pendingPreview"]
+        if not preview or preview[0] not in candidates:
+            return {}
+        ref, ids = preview
+        view = candidates[ref]
+        if not view.get("shown") or not set(ids) <= {r["uid"] for r in view["rows"]}:
+            return {}
+        return {ref: dict(view, rows=_preview_display(view, ids))}
+    return {ref: view for ref, view in candidates.items() if view.get("shown")}
 
 
 def _public(view):
@@ -352,8 +309,7 @@ def _restore_one(db, service, row, state, ref, view):
 def _index(state, key, hint, explicit):
     """Page only this live, displayed subset. Ordinary history snapshots have no handles."""
     from . import conversation_tool_resources as resources
-    if len(catalog.encode(hint)) <= min(4096, state["budget"] // 8):
-        return hint
+    inline = len(catalog.encode(hint)) <= min(4096, state["budget"] // 8)
     ref = uuid4().hex
     raw = catalog.encode(dict(status="succeeded", result=hint)).decode()
     entry = dict(source=key, resultRef=ref, displayedRows=True)
@@ -365,6 +321,8 @@ def _index(state, key, hint, explicit):
     else:
         state["refs"][ref] = raw
         resources.restored(state, [entry])
+    if inline:
+        return dict(hint, resultRef=ref)
     return dict({k: v for k, v in hint.items() if k != "items"}, resultRef=ref,
                 hint="按 read_result 读取已展示项，可选 fields 缩短结果。")
 

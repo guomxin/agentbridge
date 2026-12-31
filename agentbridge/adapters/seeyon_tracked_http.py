@@ -113,7 +113,8 @@ def read_tracked_list_http(worker, *, base_url):
             raise OaPageRequired("Missing OA tracked title")
         seen.add(identifier)
         items.append({"affair_id": identifier, "title": title, "status": _text(row, "currentNodesInfo"),
-                      "date": _text(row, "createDate"), "category": _category(row)})
+                      "date": _text(row, "createDate"), "date_basis": "collection_display_date",
+                      "category": _category(row)})
     check_read_deadline()
     return {"source": "tracked_page_grid", "transport": "central_http_session",
             "total": total, "page": page, "count": len(items), "items": items}
