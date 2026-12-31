@@ -163,6 +163,48 @@ def test_selection_is_atomic_and_does_not_acquire_unseen_items(setup, mode, faul
     _only_queries(setup, 1)
 
 
+@pytest.mark.parametrize("footer", [
+    "接下来可以：\n1. 看详情\n2. 办理",
+    "后续步骤：\n4. 查看详情\n5. 批量预览",
+    "### **下一步建议**\n\n**1.** 查看材料\n**2.** 准备核对卡",
+])
+def test_numbered_next_steps_preserve_only_the_displayed_workflows(setup, footer):
+    _seed(setup, n=5)
+    op, view = setup.start(FIRST, "列出我的待办")
+    view, result = _step(op, view, lists.PENDING, dict(limit=7))
+    selected = [result["items"][i] for i in (3, 0, 2)]
+    _end(setup.service, FIRST, op, view, _answer(selected) + "\n" + footer)
+    op, view = setup.start(LAST, "按显示的顺序预览上面三项，不建卡")
+    hint = _hint(view)
+    assert "recheckRef" in hint
+    assert [r["sourcePosition"] for r in hint["items"]] == [4, 1, 3]
+    view, result = _step(op, view, BATCH, dict(mode="preview", listRef=hint["listRef"]))
+    assert [r["title"] for r in result["items"]] == [r["title"] for r in selected]
+    assert result["preview"] and not result["submitted"]
+    _only_queries(setup, 1)
+
+
+@pytest.mark.parametrize("footer", [
+    "接下来可以：\n1. 看详情\n2. {other}",
+    "后续步骤：\n4. 查看详情\n5. 未核实的事项",
+    "1. 看详情\n2. 办理",
+    "第二组待办：\n1. {other}\n2. 办理",
+])
+def test_ambiguous_second_list_cannot_authorize_a_group_preview(setup, footer):
+    _seed(setup, n=4)
+    op, view = setup.start(FIRST, "列出我的待办")
+    view, result = _step(op, view, lists.PENDING, dict(limit=7))
+    text = _answer(result["items"][:3]) + "\n" + footer.format(other=result["items"][3]["title"])
+    _end(setup.service, FIRST, op, view, text)
+    op, view = setup.start(LAST, "按刚才的清单整组预览")
+    hint = _hint(view)
+    assert "recheckRef" not in hint
+    if "listRef" in hint:
+        view, (result,) = _group(op, view, (BATCH, dict(mode="preview", listRef=hint["listRef"])))
+        assert result["status"] == "invalid_arguments" and not result["executed"]
+    _only_queries(setup, 1)
+
+
 def test_recheck_after_bulleted_explanation_and_repeated_limit(setup):
     _seed(setup)
     source = _query(setup, select=[3, 1], limit=5)

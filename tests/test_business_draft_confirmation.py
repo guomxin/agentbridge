@@ -292,6 +292,32 @@ class BusinessDraftConfirmationTests(unittest.TestCase):
         self.assertEqual(self.query("SELECT COUNT(*) FROM write_authorizations"), [(1,)])
         self.assertEqual(self.query("SELECT COUNT(*) FROM business_draft_decisions"), [(1,)])
 
+    def test_duplicate_queued_before_another_confirmation_recovers_only_its_own_receipt(self):
+        state = self.save(self.open_case())
+        original = self.drafts._prepare
+        queued, release = Event(), Event()
+
+        def delayed(*args, **kwargs):
+            if not queued.is_set():
+                queued.set()
+                self.assertTrue(release.wait(10))
+            return original(*args, **kwargs)
+
+        with patch.object(self.drafts, "_prepare", side_effect=delayed), ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.confirm, state)
+            try:
+                self.assertTrue(queued.wait(10))
+                first = self.confirm(state)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(15)["receipt"], first["receipt"])
+        with self.assertRaises(BusinessDraftError) as conflict:
+            self.confirm(state, request_key="another-confirmation-key")
+        self.assertEqual(conflict.exception.code, "DRAFT_REVISION_CONFLICT")
+        self.assertEqual(self.query("SELECT COUNT(*) FROM business_draft_decisions"), [(1,)])
+        self.assertEqual(self.query("SELECT COUNT(*) FROM write_authorizations"), [(1,)])
+        self.assertEqual(self.fixture.oa.writes, [])
+
     def test_concurrent_same_request_creates_only_one_approval_decision(self):
         state = self.save(self.open_case())
         both_prepared = Barrier(2)

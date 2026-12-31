@@ -180,6 +180,15 @@ def confirm(app, source_id, *, presentation_id, csrf_token, csrf_cookie,
         if not isinstance(fingerprint, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', fingerprint):
             raise BusinessDraftError('DRAFT_MATERIALS_INCOMPLETE', '无法确认完整材料，请从原任务重新准备。', status=409)
         app._require_complete_review(prepared['summary'])
+    except BusinessDraftError as exc:
+        # An identical request can win while this one is queued for the OA
+        # read. Recover only its existing receipt, using all original checks.
+        if exc.code == 'DRAFT_REVISION_CONFLICT':
+            with store_transaction(app.store) as connection:
+                _, _, _, endpoint, current, receipt = checked(connection)
+                if receipt:
+                    return app._view(connection, current, presentation_id, endpoint)
+        raise
     except Exception as exc:
         raise app._read_error(exc) from exc
 

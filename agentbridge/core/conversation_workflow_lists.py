@@ -1,4 +1,5 @@
 """Bind a displayed OA workflow row to its source, independently of permission to prepare it."""
+import re
 import time
 from uuid import uuid4
 
@@ -219,6 +220,35 @@ def _preview_display(view, ids):
     return [dict(rows[uid], displayPosition=i) for i, uid in enumerate(ids, 1)]
 
 
+_NEXT_HEADING = re.compile(
+    r"(?:#{1,6}\s*)?(?:接下来(?:可以|可选|可做的操作)?|后续(?:步骤|操作|可以)|"
+    r"下一步(?:可以|操作|建议)?|可选操作|操作建议)\s*[：:]?"
+)
+_NEXT_ACTION = re.compile(
+    r"[1-9]\d{0,2}[、.．)）]\s*(?:(?:查看|看|核对|打开)(?:详情|明细|原单|材料)|"
+    r"(?:继续|逐项|批量)?(?:办理|处理|预览)|(?:准备|生成|打开)核对卡|刷新清单)[。；;]?"
+)
+
+
+def _list_text(answer, rows):
+    """Ignore only an explicit, action-only footer when reconstructing OA row positions."""
+    lines = answer.splitlines(keepends=True)
+    has_steps = False
+    for index in range(len(lines) - 1, 0, -1):
+        text = lines[index].replace("**", "").strip()
+        if not text:
+            continue
+        if _NEXT_ACTION.fullmatch(text):
+            has_steps = True
+            continue
+        if has_steps and _NEXT_HEADING.fullmatch(text):
+            footer = "".join(lines[index:]).replace("**", "")
+            if not any(row["title"].replace("**", "") in footer for row in rows.values()):
+                return "".join(lines[:index])
+        break
+    return answer
+
+
 def freeze(state, answer):
     """Never serialize the full actionable list as a previous-turn capability."""
     private = state["private"]
@@ -232,6 +262,7 @@ def freeze(state, answer):
                   and (not v.get("shown") or v["key"] not in fresh) and v["expires"] > time.time()}
     # Consider competing titles across all returned lists, not each list in isolation.
     rows = {(ref, r["rowRef"]): r for ref, v in candidates.items() for r in v["rows"]}
+    answer = _list_text(answer, rows)
     positions = targets._positioned(rows, answer, allow_partial=True)
     numbered = targets.ordinals(answer)
     incomplete = bool(numbered) and len(positions) != len(numbered)

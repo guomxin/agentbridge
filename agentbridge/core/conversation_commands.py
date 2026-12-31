@@ -85,7 +85,7 @@ def resolve(store, service, host, token, claim, still_active):
                 if waiting_items:
                     lines = []
                     for idx, a in enumerate(waiting_items[:5], 1):
-                        info = actions.describe(service, a)
+                        info = actions.describe(service, a, db=db)
                         label = info.get("title") or a["kind"]
                         if a["task_id"]:
                             try:
@@ -177,7 +177,7 @@ def _pending_page(db, service, row, result, page):
         source = db.execute("SELECT * FROM conversation_turns WHERE id=?", (a["turn"],)).fetchone()
         if not conversation_decisions.permitted(db, service, source, {"audience": "telegram"}):
             continue
-        label = actions.describe(service, a).get("title") or a["kind"]
+        label = actions.describe(service, a, db=db).get("title") or a["kind"]
         if task:
             try:
                 info = tasks.describe(db, service, source, task_id=task)
