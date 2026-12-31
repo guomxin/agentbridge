@@ -200,7 +200,8 @@ def _extra_sources(db, service, row, state, names):
             continue  # independent grants are checked by the recorded database pin
         if domain not in {"oa", "taihua", "yuque", "smartlight"}:
             return
-        perms = state.get("directPermissions", {}).get(key) or [TOOL_PERMISSIONS.get(key)]
+        perms = (state["private"].get("pendingPermissions", {}).get(key)
+                 or state.get("directPermissions", {}).get(key) or [TOOL_PERMISSIONS.get(key)])
         if not all(perms) or not _covers(grant["permissions"], perms):
             return
         generation = resources._generation(service, subject, token, domain)

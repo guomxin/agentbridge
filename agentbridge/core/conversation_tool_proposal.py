@@ -183,6 +183,15 @@ def _display(selected):
 def _prepare_pending(service, host, token, row, state, key, args, preview):
     from . import conversation_tools as native
     source, selected = _selection(key, args, state)
+    if PENDING[key] in (prepare.BATCH, prepare.MISSED):
+        from .user_grants import CAPABILITY_PERMISSIONS
+        permissions = state["private"].setdefault("pendingPermissions", {})
+        required = set(permissions.get(key, ())) | {"oa.workflow.read"}
+        if not preview:
+            for item in selected:
+                for field in ("prepare_capability", "commit_capability"):
+                    required.add(CAPABILITY_PERMISSIONS[item["display_summary"][field]])
+        permissions[key] = sorted(required)
     if preview:
         from . import conversation_workflow_lists
         conversation_workflow_lists.remember_preview(state, args["listRef"], selected)

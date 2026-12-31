@@ -415,7 +415,10 @@ def _managed(db, subject, owner, row, *, consuming):
             raise PermissionError("Original OA identity changed")
         proof = actions._hash([actions._oa_identity(session), revision[0]])
         source = task_source(db, subject, owner)
-        if not source or source["profile"] != task["kind"] or source["authority"] != proof:
+        from .conversation_task_scope import renewed_decision
+        if (not source or source["profile"] != task["kind"] or
+                (source["authority"] != proof and not renewed_decision(
+                    db, subject, owner, task["interaction_id"], endpoint=endpoint))):
             raise PermissionError("Original OA identity changed")
 
 

@@ -218,6 +218,17 @@ class BusinessDraftService:
                 (secrets.token_urlsafe(24), source_submission_id, interaction["interaction_id"], source["user_subject"],
                  task_id, _json(values), _json(binding), now, now, source["expires_at"]))
             draft = self._draft(connection, source_submission_id)
+        elif source["system_id"] == "oa" and draft["state"] in ("editing", "ready"):
+            from .conversation_task_scope import review_binding
+            renewed = review_binding(connection, source["user_subject"], task_id, interaction["interaction_id"])
+            if renewed and json.loads(draft["binding_json"]).get("oaReview") != renewed["oaReview"]:
+                # Keep saved input, but never offer the old preview or room choices on a fresh presentation.
+                binding = self._authority(connection, source, interaction, task_id)
+                connection.execute("DELETE FROM business_draft_previews WHERE draft_id=?", (draft["draft_id"],))
+                connection.execute("DELETE FROM business_draft_options WHERE draft_id=?", (draft["draft_id"],))
+                connection.execute("""UPDATE business_drafts SET version=version+1,state='editing',preview_id=NULL,
+                    binding_json=? WHERE draft_id=?""", (_json(binding), draft["draft_id"]))
+                draft = self._draft(connection, source_submission_id)
         return draft
 
     def open(self, source_submission_id, *, presentation_id=None, csrf_cookie=""):
@@ -1184,7 +1195,9 @@ class BusinessDraftService:
             recovery = recovery_permit(self.service, subject=subject, task_id=task_id, session=session, connection=connection)
         except OaPendingRecoveryError as exc:
             raise BusinessDraftError(exc.code, str(exc), status=409) from exc
-        return {"taskId": task_id, "sourceInteractionId": interaction["interaction_id"],
+        from .conversation_task_scope import review_binding
+        review = review_binding(connection, subject, task_id, interaction["interaction_id"]) if source["system_id"] == "oa" else {}
+        return {**review, "taskId": task_id, "sourceInteractionId": interaction["interaction_id"],
                 "recoveryPermitHash": recovery_hash(recovery) if recovery else None,
                 "prepareVersion": spec.version, "commitVersion": commit.version,
                 "session": {key: session.get(key) for key in ("session_id", "expected_principal_ref", "downstream_principal_ref", "last_verified_at")},

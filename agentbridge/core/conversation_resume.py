@@ -17,7 +17,7 @@ from .task_state_rules import ACTIVE_TASK_STATUSES
 def _validate(db, service, claim, task, *, allow_expired=False):
     if claim is not None:
         _active(db, claim)
-    _check(db, service, task)
+    _check(db, service, task, dispatch=claim is None)
     _require(
         db.execute(
             """SELECT 1 FROM agent_tasks t JOIN agent_task_coordinator_leases l

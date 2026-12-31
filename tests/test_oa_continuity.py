@@ -160,3 +160,65 @@ def test_only_fresh_receipt_reopens_original_waiting_review(lab, open_proposals,
     assert pid != initial
     assert BusinessDraftService(svc).open(sid, presentation_id=pid)["state"]
     assert not lab.oa.writes
+
+
+def _relogin(svc):
+    session = svc.sessions.find(user_subject=OWNER, system_id="oa")
+    sid = session["session_id"]
+    svc.sessions.mark_expired(sid)
+    svc.sessions.mark_awaiting_login(sid)
+    svc.sessions.activate(sid, observed_principal_ref=session["downstream_principal_ref"])
+
+
+def _editor(svc, sid):
+    (_, button), = present(svc, OWNER)
+    pid = post(svc, OWNER, button, action="openCard")["url"].rsplit("/", 1)[-1]
+    page = BusinessDraftService(svc).open(sid, presentation_id=pid)
+    return page["state"], dict(source_submission_id=sid, presentation_id=pid,
+                               csrf_token=page["csrfToken"], csrf_cookie=page["csrfToken"])
+
+
+@pytest.mark.parametrize("meeting", [False, True])
+@pytest.mark.parametrize("change", ["login", "unrelated", "after_decision"])
+def test_renewed_draft_is_reviewed_and_delivered_once(lab, shared_oa, ephemeral_key, monkeypatch, meeting, change):
+    from agentbridge.core import conversation_execution
+    from tests.authorization_fixtures import grant_permissions
+    from tests.support.latency_action_matrix import MatrixHttpWorkload
+    from tests.test_action_matrix_acceptance import effects
+    from tests.test_native_form_proposals import _autonomy, make_start
+    from tests.test_conversation_controlled_actions import decide
+
+    begin = _autonomy(lab, make_start(lab, monkeypatch), monkeypatch)
+    svc = lab.service
+    tid, sid, _ = _create(lab, begin, monkeypatch, meeting=meeting)
+    app = BusinessDraftService(svc)
+    st, args = _editor(svc, sid)
+    values = MatrixHttpWorkload.values(st)
+    st = app.save(**args, expected_revision=st["revision"], values=values)
+    if not meeting:
+        st = app.preview(**args, expected_revision=st["revision"])
+        assert st["preview"]
+    if change == "unrelated":
+        grant_permissions(svc.user_grants, OWNER, set(svc.user_grants.get(OWNER)["permissions"]) - {"smartlight.energy.read"})
+    else:
+        _relogin(svc)
+    fresh, kw = _editor(svc, sid)
+    assert kw["presentation_id"] != args["presentation_id"]
+    assert not fresh["preview"] and fresh["values"] == st["values"]
+    if meeting:
+        decide(svc, dict(input_id=sid), kw["presentation_id"])
+    else:
+        confirm = dict(**kw, expected_revision=fresh["revision"], review_id=fresh["confirmation"]["reviewId"],
+                       request_key="synthetic-renewed-approval")
+        first = app.confirm(**confirm)
+        assert first["receipt"] == app.confirm(**confirm)["receipt"]
+    assert effects(lab) == 0
+    if change == "after_decision":
+        _relogin(svc)
+    for _ in range(2):
+        conversation_execution.cycle(svc)
+    assert effects(lab) == int(change != "after_decision")
+    if change != "after_decision":
+        (item, _), = present(svc, OWNER)
+        assert item["task"]["taskId"] == tid and item["task"]["status"] == "succeeded"
+        assert not item["task"]["card"]["action"]

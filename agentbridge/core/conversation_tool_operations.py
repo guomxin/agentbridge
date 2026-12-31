@@ -224,25 +224,30 @@ def _oa_text_binding(db, service, task, grant):
     return binding, original
 
 
-def renewed_review(db, service, task):
-    """Revalidate a still-pending input for a fresh review, never an authorization."""
+def renewed_review(db, service, task, *, status_only=False):
+    """Revalidate an input or its decided status. Neither check confers execution authority."""
     from .conversation_history_catalog import capability
     from .conversation_tool_revalidation import continuous
     from .write_catalog import _TRUSTED_WRITE_DEFINITIONS
 
     owner, tid = task["subject"], task["task_id"]
     controlled = task["kind"] == "controlled" and task["request_hash"].startswith("oa.")
-    tasks._require(task["status"] == "waiting_user" and (controlled or task["kind"] in ("single", "batch")))
+    tasks._require(controlled or task["kind"] in ("single", "batch"))
+    if status_only:
+        tasks._require(db.execute("""SELECT 1 FROM business_draft_decisions
+            WHERE task_id=? AND user_subject=? AND json_extract(binding_json,'$.oaReview') IS NOT NULL""",
+            (tid, owner)).fetchone())
+    else:
+        tasks._require(task["status"] == "waiting_user" and db.execute("""SELECT 1
+            FROM conversation_actions a JOIN interactions i ON i.interaction_id=a.interaction_id
+            JOIN conversation_turns o ON o.id=a.turn AND o.subject=i.user_subject AND o.state='answered'
+            WHERE a.task_id=? AND i.user_subject=? AND o.conversation=? AND o.epoch=?
+              AND a.kind='card' AND a.state='waiting' AND a.expires>? AND i.interaction_id=?
+              AND i.interaction_type='business_input' AND julianday(i.expires_at)>julianday('now')""",
+            (tid, owner, task["conversation"], task["epoch"], time.time(), task["current_interaction_id"])).fetchone())
     original = db.execute("""SELECT g.revision,g.after_json FROM agent_tasks t
         JOIN user_business_grant_events g ON g.user_subject=t.user_subject AND g.created_at<=t.created_at
-        JOIN interactions i ON i.interaction_id=t.current_interaction_id AND i.user_subject=t.user_subject
-        JOIN conversation_actions a ON a.task_id=t.task_id AND a.interaction_id=i.interaction_id
-        JOIN conversation_turns o ON o.id=a.turn AND o.subject=t.user_subject AND o.state='answered'
-        WHERE t.task_id=? AND t.user_subject=? AND o.conversation=? AND o.epoch=?
-          AND a.kind='card' AND a.state='waiting' AND a.expires>?
-          AND i.interaction_type='business_input' AND julianday(i.expires_at)>julianday('now')
-        ORDER BY g.revision DESC LIMIT 1""",
-        (tid, owner, task["conversation"], task["epoch"], time.time())).fetchone()
+        WHERE t.task_id=? AND t.user_subject=? ORDER BY g.revision DESC LIMIT 1""", (tid, owner)).fetchone()
     session = service.sessions.find(user_subject=owner, system_id="oa")
     tasks._require(original and session and session["state"] == "active")
     revision, permissions = original[0], digest(json.loads(original[1]))

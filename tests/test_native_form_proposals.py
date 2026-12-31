@@ -510,7 +510,8 @@ def test_prior_pending_list_preview_does_not_open_details_or_create_cards(lab, o
         assert [r[0] for r in db.execute("SELECT kind FROM conversation_business_tasks")] == ["query"]
 
 
-def test_prior_list_batch_requires_one_business_decision_per_item(lab, shared_oa, monkeypatch, ephemeral_key):
+@pytest.mark.parametrize("renew_at", [None, 0, 1])
+def test_prior_list_batch_requires_one_business_decision_per_item(lab, shared_oa, monkeypatch, ephemeral_key, renew_at):
     from agentbridge.core import conversation_execution
     from tests.test_conversation_cards import batch
     from tests.test_conversation_controlled_actions import decide
@@ -529,6 +530,13 @@ def test_prior_list_batch_requires_one_business_decision_per_item(lab, shared_oa
                     rowRefs=[item["rowRef"] for item in source["items"]])
     _, tid = finish(lab, op, data)
     for count in range(2):
+        if count == renew_at:
+            from tests.authorization_fixtures import grant_permissions
+            from tests.test_oa_continuity import _relogin
+            present(lab.service, OWNER)  # The original web card has already been shown.
+            _relogin(lab.service)
+            perms = set(lab.service.user_grants.get(OWNER)["permissions"])
+            grant_permissions(lab.service.user_grants, OWNER, perms - {"smartlight.energy.read"})
         (item, body), = present(lab.service, OWNER)
         assert item["kind"] == "card" and item["task"]["kind"] == "batch"
         pid = post(lab.service, OWNER, body, action="openCard")["url"].rsplit("/", 1)[-1]
@@ -539,6 +547,8 @@ def test_prior_list_batch_requires_one_business_decision_per_item(lab, shared_oa
         conversation_execution.cycle(lab.service)
         assert len(lab.oa.writes) == count + 1
         assert batch(lab, tid)[2:] == (count + 1, 0)
+    (item, _), = present(lab.service, OWNER)
+    assert item["task"]["status"] == "succeeded" and item["task"]["card"]["action"] is None
 
 
 def test_missing_weekly_field_closes_preparation_without_inviting_a_retry(lab, open_proposals):

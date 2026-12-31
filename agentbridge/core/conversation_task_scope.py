@@ -83,6 +83,37 @@ def _review_stamp(db, task):
         (task["task_id"], task["interaction_id"])).fetchone()
 
 
+def review_binding(db, subject, task_id, interaction_id):
+    """Include the web review stamp in this input's preview and immutable decision."""
+    if not managed(db, subject, task_id):
+        return {}
+    stamp = _review_stamp(db, dict(task_id=task_id, interaction_id=interaction_id))
+    return {"oaReview": stamp[0]} if stamp else {}
+
+
+def renewed_decision(db, subject, task_id, interaction_id, *, endpoint=None):
+    """Only the new decision for this exact renewed input, endpoint and identity."""
+    from .conversation_task_import import _identity
+    from .conversations import digest
+
+    decision = db.execute("""SELECT d.endpoint_id, json_extract(d.binding_json,'$.oaReview'),
+            json_extract(d.binding_json,'$.sourceInteractionId')
+        FROM business_draft_decisions d
+        JOIN write_authorizations w ON w.authorization_id=d.authorization_id AND w.user_subject=d.user_subject
+            AND w.system_id='oa' AND w.decided_endpoint_id=d.endpoint_id AND w.plan_hash=d.plan_hash
+        JOIN interactions i ON i.interaction_id=d.interaction_id AND i.user_subject=d.user_subject
+            AND i.interaction_type='execution_authorization' AND i.resource_id=w.authorization_id
+            AND i.operation_id=d.prepare_operation_id AND i.operation_id=w.prepare_operation_id
+        JOIN interactions src ON src.interaction_id=json_extract(d.binding_json,'$.sourceInteractionId')
+            AND src.user_subject=d.user_subject AND src.system_id='oa' AND src.interaction_type='business_input'
+            AND src.resource_id=d.source_submission_id
+        WHERE d.user_subject=? AND d.task_id=? AND d.interaction_id=?""",
+        (subject, task_id, interaction_id)).fetchone()
+    if not decision or not decision[1] or (endpoint is not None and decision[0] != endpoint):
+        return False
+    return decision[1] == digest(_identity(db, subject, task_id, "oa"), decision[0], decision[2])
+
+
 def presentation_allowed(db, subject, endpoint, kind, resource, *, read_result=False):
     """Recheck membership on use, including a link delivered before a revoke."""
     if not _available(db):
@@ -124,7 +155,10 @@ def presentation_allowed(db, subject, endpoint, kind, resource, *, read_result=F
                             or stamp[0] != conv.digest(current, endpoint, task["interaction_id"])):
                         return False
                 elif current != task["content_hash"]:
-                    return False
+                    if not (kind == "execution_authorization" and task["system_id"] == "oa"
+                            and renewed_decision(db, subject, task["task_id"], task["interaction_id"],
+                                                 endpoint=endpoint)):
+                        return False
             except PermissionError:
                 return False
     if routes[endpoint]["channel"] == "telegram":

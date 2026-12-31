@@ -184,14 +184,19 @@ _JOIN = """SELECT b.*,t.title,t.status,t.current_interaction_id FROM conversatio
     AND t.origin_endpoint_id=b.endpoint AND t.agent_host=b.host """
 
 
-def _check(db, service, task):
+def _check(db, service, task, *, dispatch=False):
     from . import conversation_pending
 
     subject, tid = task["subject"], task["task_id"]
     _require(service)
+    from .conversation_task_scope import renewed_decision
+    renewed = dispatch and renewed_decision(db, subject, tid, task["current_interaction_id"])
     if task["kind"] == "controlled":
-        from .conversation_task_import import check
-        check(db, service, task)
+        from .conversation_task_import import check, _check_grants
+        if renewed:
+            _check_grants(db, service, task)
+        else:
+            check(db, service, task)
         return None
     binding = _binding(service, db, subject, tid, task["kind"])
     _require((binding and binding["binding_id"]) == task["binding"])
@@ -200,7 +205,10 @@ def _check(db, service, task):
         from .conversation_login import SYSTEMS
         _require(task["request_hash"] in SYSTEMS)
         service.user_grants.require_tool(subject, task["request_hash"] + "_session_login")
-    if task["kind"] in ("query", "single", "batch"):
+    if renewed and task["kind"] in ("single", "batch"):
+        source = conversation_pending.task_source(db, subject, tid)
+        _require(source and source["profile"] == task["kind"] and conversation_pending._check_source(service, db, source))
+    elif task["kind"] in ("query", "single", "batch"):
         _require(conversation_pending.permitted(service, db, subject, tid))
     return binding
 
@@ -220,15 +228,17 @@ def describe(db, service, row, cache=None, *, task_id=None, review=False):
             (link[0], row["subject"], row["conversation"], row["epoch"]),
         ).fetchone()
         _require(task)
-        reentered = False
+        reentered = status_only = False
         try:
             _check(db, service, task)
         except PermissionError:
             if not review or not task_id:
                 raise
             from .conversation_tool_operations import renewed_review
-            renewed_review(db, service, task)
-            reentered = True
+            from .conversation_cards import describe as card_description
+            reentered = card_description(db, task, task["status"]).get("action") == "open"
+            renewed_review(db, service, task, status_only=not reentered)
+            status_only = not reentered
         from . import conversation_lifecycle
 
         lifecycle = conversation_lifecycle.describe(db, task)
@@ -265,6 +275,9 @@ def describe(db, service, row, cache=None, *, task_id=None, review=False):
         if task["kind"] in ("single", "batch", "fill", "login", "controlled"):
             from . import conversation_cards
             result["card"] = conversation_cards.describe(db, task, status)
+            if status_only:
+                result["card"]["action"] = None
+                result.update(canCancel=False, canRestore=False, canModify=False)
             if reentered:
                 _require(result["card"].get("action") == "open")
                 result.update(canCancel=False, canRestore=False, canModify=False, renewedReview=True)
