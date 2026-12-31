@@ -61,7 +61,7 @@ def projection(db, service, turn, revision, manifest):
 
     result = []
     for a in actions.rows(db, turn["id"]):
-        item = dict(actions.describe(service, a), actionId=a["action_id"], position=a["position"],
+        item = dict(actions.describe(service, a, db=db), actionId=a["action_id"], position=a["position"],
                     revision=a["revision"], kind=a["kind"], state=a["state"], expires=a["expires"],
                     proof=_proof(db, turn, a, revision))
         if a["task_id"] and a["kind"] in ("card", "login", "cancellation"):

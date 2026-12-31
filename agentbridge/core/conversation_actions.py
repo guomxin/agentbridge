@@ -364,13 +364,23 @@ def _format_result(data):
     return text or "已完成。"
 
 
-def _read_preview(data):
-    """Keep the end of the approved text visible on long, locally summarized results."""
-    data = dict(data)
-    data.pop("readThrough", None)  # scope_note already renders the measured coverage.
+def _oa_labels(data):
     labels = {"sent": "已发", "done": "已办", "pending": "待办", "tracked": "跟踪"}
+    data = dict(data)
     if data.get("collection") in labels:
         data["collection"] = labels[data["collection"]]
+    temporal = data.get("temporal")
+    if isinstance(temporal, dict):
+        kinds = {"all": "全部日期", "absolute_range": "指定日期范围"}
+        data["temporal"] = {"类型" if k == "kind" else k: kinds.get(v, v) if k == "kind" else v
+                            for k, v in temporal.items()}
+    return data
+
+
+def _read_preview(data):
+    """Keep the end of the approved text visible on long, locally summarized results."""
+    data = _oa_labels(data)
+    data.pop("readThrough", None)
     if isinstance(data.get("detail"), dict) and isinstance(data["detail"].get("text"), str):
         detail = data.pop("detail")
         text = detail["text"]
@@ -446,7 +456,8 @@ def _summary(row, key, args, state):
         data = {k: v for k, v in data.items() if k not in {"candidateRef", "candidateRefs", "rowRef",
                                                            "cursorRef", "watchRef", "departmentRef", "groupRef"}}
     if key in oa._MAY_MARK_READ:
-        data = {k: v for k, v in data.items() if k != "readThrough"}
+        data = _oa_labels({k: v for k, v in data.items() if k != "readThrough"})
+        public = [_oa_labels(v) for v in public]
     return _format_summary(public, data)
 
 
@@ -507,6 +518,12 @@ def reserve(db, service, row, state, call, args, token):
             raise PermissionError
         private["oaPages"] = pages
         summary += "\n" + pages["notice"]
+    if key in (conversation_oa_pages.oa._HISTORY, conversation_oa_pages.oa._NEXT):
+        limits = service.oa_history_query_service.limits
+        calls = pages["calls"] if pages else 1
+        summary += (f"\n本次最多扫描 {min(limits.total_rows, calls * limits.call_rows)} 条来源记录，"
+                    f"可能打开最多 {min(limits.total_details, calls * limits.call_details)} 条详情核对并标为已读。"
+                    "交付条数仅限制返回结果。")
     snapshot = {k: state[k] for k in ("route", "binding", "limits", "bodyHash", "analysisTools", "domain") if k in state}
     snapshot.update(private=private, view=dict(step=state["view"]["step"]))
     payload = dict(reason=reason, summary=summary, key=key, args=args, state=snapshot,
@@ -539,7 +556,7 @@ def _load(service, action):
     return store.unseal(service, dict(turn="action/" + action["action_id"], sealed=action["sealed"]))
 
 
-def describe(service, action):
+def describe(service, action, *, db=None):
     if action["kind"] == "original":
         status = dict(sent="已送达", unknown="结果未知，请核对私聊，勿重复发送", rejected="未送达",
                       unavailable="原件或配对已失效", pending="待投递")
@@ -557,8 +574,20 @@ def describe(service, action):
             return dict(title=title, summary="已过期，请重新发起。")
         return dict(title=title, summary="")
     if action["expires"] <= time.time():
-        if action["kind"] == "confirm" and action["state"] == "completed":
-            return dict(title="已完成确认", summary="本次确认已完成，临时结果已到期。")
+        # Expiry retires the offer and the temporary content, not the
+        # execution outcome. Partial reads may carry an unknown last effect.
+        if action["kind"] == "confirm":
+            uncertain = action["state"] in ("executing", "unknown")
+            if db is not None and action["state"] == "completed":
+                uncertain = db.execute("""SELECT 1 FROM conversation_effects
+                    WHERE action_id=? AND state IN ('executing','unknown')""", (action["action_id"],)).fetchone()
+            if uncertain:
+                return dict(title=title, summary="结果未知，可能已执行或标为已读，请核验原业务状态，勿重复操作。")
+            if action["state"] == "completed":
+                return dict(title="已完成确认", summary="本次确认已完成，临时结果已到期。")
+            labels = {"rejected": "本人已拒绝", "canceled": "已取消", "failed": "未完成，请核对原任务。"}
+            if action["state"] in labels:
+                return dict(title=title, summary=labels[action["state"]])
         return dict(title=title, summary="已过期，请重新发起。")
     if "output" in action.keys() and action["output"]:
         from .conversation_confirmed_read import scope_note

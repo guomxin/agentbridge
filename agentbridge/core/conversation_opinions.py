@@ -286,10 +286,19 @@ def _protect_owner_text(db, source_turn, value):
         JOIN conversation_turns t ON t.subject=o.subject AND t.conversation=o.conversation
           AND t.epoch=o.epoch AND t.ticket<=o.ticket
         WHERE o.id=? AND (t.id=o.id OR t.ticket IN
-            (SELECT json_extract(value,'$[0]') FROM json_each(c.sources)))""", (source_turn,)).fetchall()
+            (SELECT json_extract(value,'$[0]') FROM json_each(c.sources))) ORDER BY t.ticket""", (source_turn,)).fetchall()
     words = normalized(value)
-    _require(words and supplied and all(p and text_hash(p.strip()) == stamp and words not in normalized(p)
-                                         for p, stamp in supplied))
+    _require(words and supplied)
+    # A tool call alone cannot distinguish a draft from dictated fragments.
+    # Retain the owner's order across intervening instructions and prompts.
+    prompts = []
+    for p, stamp in supplied:
+        _require(p and text_hash(p.strip()) == stamp)
+        prompts.append(normalized(p))
+    owner = iter("".join(prompts))
+    _require(not all(char in owner for char in words))
+    _require(not any(marker in prompts[-1] for marker in
+                     ("原样", "原文填", "照抄", "逐字", "我的原话", "我的意见是", "按我说的")))
 
 
 def _adoptable_value(db, row, card):
@@ -303,14 +312,16 @@ def _adoptable_value(db, row, card):
         current = json.loads(draft["values_json"])
         if draft["revision"] != 1 or draft["version"] != 1:
             # A manual save (including saving identical text) changes the revision.
-            prior = db.execute("""SELECT t.id,json_extract(c.options,'$.adoptedOpinion')
+            prior = db.execute("""SELECT t.id,coalesce(j.value,json_extract(c.options,'$.adoptedOpinion'))
                 FROM conversation_turn_contexts c JOIN conversation_turns t ON t.id=c.turn
-                JOIN conversation_actions a ON a.turn=t.id
+                LEFT JOIN json_each(c.options,'$.adoptedOpinions') j ON j.key=?
                 WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<?
-                  AND t.state='answered' AND a.kind='confirm' AND a.state='completed'
-                  AND json_extract(c.options,'$.adoptedOpinionTask')=?
+                  AND (j.key IS NOT NULL OR json_extract(c.options,'$.adoptedOpinionTask')=?)
+                  AND EXISTS (SELECT 1 FROM conversation_actions a WHERE a.turn=t.id
+                              AND a.kind='confirm' AND a.state='completed')
                 ORDER BY t.ticket DESC LIMIT 1""",
-                (row["subject"], row["conversation"], row["epoch"], row["ticket"], task["task_id"])).fetchone()
+                (task["task_id"], row["subject"], row["conversation"], row["epoch"], row["ticket"],
+                 task["task_id"])).fetchone()
             if prior and prior[1] == _receipt(prior[0], task, source, draft)["opinion"]:
                 _protect_owner_text(db, prior[0], current["opinion"])
             else:
@@ -378,7 +389,7 @@ def adopt(db, service, row, token, task_id, opinion, proposal):
                                           initial=app.initial_values(card.source))
     updated = app._replace_values(db, draft, {"opinion": opinion})
     db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
-        options,'$.adoptedOpinionTask',?,'$.adoptedOpinion',?) WHERE turn=?""",
+        options,'$.adoptedOpinions."' || ? || '"',?) WHERE turn=?""",
         (task_id, _receipt(row["id"], card.task, card.source, updated)["opinion"], row["id"]))
 
     # Keep intake immutable. Only this opinion's observations follow this exact edit.

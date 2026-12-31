@@ -322,6 +322,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
         return {"status": "confirmation_required", "executed": False}
     from . import conversation_tool_proposal as proposal
     pending = key == "oa_workflow_pending_list" and bool(proposal.PENDING.keys() & state.get("index", {}).keys())
+    if key == lists.PENDING and route.get("autonomy"):
+        lists.begin_refresh(state, args)
     task = None
     if key == _STATUS:
         response = service.session_status(user_subject=subject, system_id="oa")

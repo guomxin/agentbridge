@@ -36,12 +36,15 @@ def _create(lab, begin, monkeypatch, *, meeting=False, prefill="", prompt="准�
     return tid, sid, button
 
 
-@pytest.mark.parametrize("prefill", ["", "建议核对假期。", "本人意见，照此办理。"])
+@pytest.mark.parametrize("prefill", ["", "建议核对假期。", "本人意见，照此办理。", "同意。请按规定落实。"])
 @pytest.mark.parametrize("opened", [True, False])
 def test_adopt_native_suggestion_with_or_without_editor(lab, open_proposals, monkeypatch, prefill, opened):
     service = lab.service
     supplied = prefill.startswith("本人")
     prompt = "准备请假审批核对卡" + ("，意见写「本人意见 照此办理」" if supplied else "")
+    if prefill.startswith("同意"):
+        supplied = True
+        prompt += "，我的两句话，第一句同意，第二句请按规定落实。"
     tid, sid, button = _create(lab, open_proposals, monkeypatch, prefill=prefill, prompt=prompt)
     app = BusinessDraftService(service)
     pid = post(service, OWNER, button, action="openCard")["url"].rsplit("/", 1)[-1]

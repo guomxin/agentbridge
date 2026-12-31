@@ -150,12 +150,15 @@ def preflight(service, subject, credential, row, state, key, args):
 def _selection(key, args, state):
     source = state["private"].get("resume", {}).get("oa", {}).get("pending", {}).get(args["listRef"])
     if (not source or source.get("until", float("inf")) <= time.time()
-            or args["listRef"] in state["private"].get("supersededLists", {})):
+            or args["listRef"] in state["private"].get("supersededLists", {})
+            or args["listRef"] in state["private"].get("refreshingLists", {})):
         raise ValueError
     criteria = {k: args[k] for k in ("workflow_types", "keyword", "max_items") if k in args}
     if PENDING[key] == prepare.MISSED:
         criteria["workflow_types"] = ["missed_punch"]
     refs = [args["rowRef"]] if "rowRef" in args else args.get("rowRefs")
+    if source.get("singleOnly") and (not refs or len(refs) != 1 or PENDING[key] not in prepare.SINGLES):
+        raise ValueError
     if refs:
         criteria["affair_ids"] = [source["rows"].get(ref) for ref in refs]
     original = source["original"]
@@ -181,6 +184,8 @@ def _prepare_pending(service, host, token, row, state, key, args, preview):
     from . import conversation_tools as native
     source, selected = _selection(key, args, state)
     if preview:
+        from . import conversation_workflow_lists
+        conversation_workflow_lists.remember_preview(state, args["listRef"], selected)
         preview_result = dict(items=_display(selected), preview=True, submitted=False)
         if source.get("scope"):
             preview_result["scope"] = source["scope"]

@@ -307,3 +307,30 @@ def test_history_row_budget_does_not_consume_unapproved_cursor(client, monkeypat
     assert out["result"]["readThrough"]["stopReason"] == pages.SIZE_LIMIT
     assert "cursorRef" in out["result"]
     assert len(_saved(client)["items"]) == 1
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_expiry_never_recommends_repeating_an_unknown_read(client, partial):
+    import time
+    from tests.support.web_items import _workspace
+    from agentbridge.core import conversation_actions
+
+    button = _offer(client)
+    responses = ([_ok(**_part("首段"))] if partial else []) + [RuntimeError()]
+    with patch.object(client.service, "invoke", side_effect=responses):
+        post(client.service, OWNER, button, decision="confirm")
+    with client.service.tasks._connect() as db:
+        db.execute("UPDATE conversation_actions SET expires=? WHERE kind='confirm'", (time.time() - 1,))
+        conversation_actions.expire(db, time.time())
+        db.commit()
+    item = _workspace(client.service, OWNER)["messages"][-1]["items"][0]
+    assert "勿重复" in item["summary"] and "首段" not in item["summary"]
+    assert not item.get("canSummarize")
+
+
+@pytest.mark.parametrize("through,rows,details", [(False, 1000, 5), (True, 3000, 15)])
+def test_history_discloses_source_access_separately(client, through, rows, details):
+    _offer(client, key=QUERY, limit=1, readThrough=through)
+    (item, _), = present(client.service, OWNER)
+    assert f"扫描 {rows} 条" in item["summary"] and f"最多 {details} 条详情" in item["summary"]
+    assert "已发" in item["summary"] and "sent" not in item["summary"]

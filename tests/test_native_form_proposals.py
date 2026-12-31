@@ -955,3 +955,49 @@ def test_login_local_settlement_race(lab, open_proposals, monkeypatch, race):
         assert tuple(actual) == (("failed", "canceled", 2, 0) if race == "stop" else ("waiting_user", "waiting", 2, 1))
         assert db.execute("SELECT count(*) FROM auth_challenges").fetchone()[0] == 1
         assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+
+
+@pytest.mark.parametrize("recap", ["numbers", "full", "abbreviated", "refresh_failed"])
+def test_pending_preview_freezes_identity_before_implicit_prepare(lab, open_proposals, recap):
+    from unittest.mock import patch
+    from tests.test_native_workflow_lists import _answer, _hint, _group, BATCH, lists
+
+    lab.oa.data["affairs"].clear()
+    for i in range(3):
+        key = f"weekly-{i}"
+        lab.oa.add_affair(key, profile="weekly_report")
+        lab.oa.data["affairs"][key]["source"]["date"] = f"2026-10-1{i}"
+    lab.oa.persist()
+    op, v = open_proposals("列出全部三项")
+    v, result = _step(op, v, lists.PENDING, dict(limit=7))
+    answer = _answer(result["items"])
+    if recap == "abbreviated":
+        answer = answer.split("\n3.")[0] + "\n3. 周报（略）"
+    _finish(op, v, answer)
+    op, v = open_proposals("仅预览第三项、第一项")
+    hint = _hint(v)
+    if recap == "abbreviated":
+        if hint and hint.get("listRef"):
+            assert "recheckRef" not in hint
+            v, (out,) = _group(op, v, (BATCH, dict(mode="prepare", listRef=hint["listRef"])))
+            assert out["status"] == "invalid_arguments" and not out["executed"]
+        return
+    if recap == "refresh_failed":
+        with patch.object(lab.service, "invoke", return_value=dict(status="failed", error=dict(code="TIMEOUT"))):
+            v, _ = _group(op, v, (lists.PENDING, dict(recheckRef=hint["recheckRef"])))
+        v, (out,) = _group(op, v, (BATCH, dict(mode="prepare", listRef=hint["listRef"])))
+        assert out["status"] == "invalid_arguments" and not out["executed"]
+        _finish(op, v, "未取得新结果。")
+        _, v = open_proposals("按原清单准备")
+        assert not _hint(v)
+        return
+    refs = [hint["items"][i]["rowRef"] for i in (2, 0)]
+    v, preview = _step(op, v, BATCH, dict(listRef=hint["listRef"], mode="preview", rowRefs=refs))
+    _finish(op, v, _answer(preview["items"]) if recap == "full" else "已预览原第 3 项、第 1 项。")
+    op, v = open_proposals("这两项按预览顺序办理")
+    data = _request(op, v, BATCH, listRef=_hint(v)["listRef"], mode="prepare")
+    finish(lab, op, data)
+    with lab.service.tasks._connect() as db:
+        dates = [r[0] for r in db.execute(
+            "SELECT json_extract(display_summary_json,'$.date') FROM task_batch_items ORDER BY ordinal")]
+    assert dates == ["2026-10-12", "2026-10-10"] and not lab.oa.writes

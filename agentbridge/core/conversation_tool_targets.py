@@ -27,9 +27,13 @@ def _day(item):
     return match[0] if match else None
 
 
+def ordinals(answer):
+    return list(re.finditer(r"(?:^|[。；\n])\s*(?:\*\*)?([1-9][0-9]{0,2})[、.．)）]\s*", answer))
+
+
 def _positioned(rows, answer, *, allow_partial=False):
     """Ordinal references require a complete ordered presentation, even if the query had another order."""
-    numbers = list(re.finditer(r"(?:^|[。；\n])\s*(?:\*\*)?([1-9][0-9]{0,2})[、.．)）]\s*", answer))
+    numbers = ordinals(answer)
     if not numbers or [int(m[1]) for m in numbers] != list(range(1, len(numbers) + 1)):
         return {}
     refs = []

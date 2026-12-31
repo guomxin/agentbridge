@@ -136,8 +136,11 @@ def _activate(state, ref, view, original):
     entry = dict(rows={v["rowRef"]: v["uid"] for v in rows}, original=original,
                  **{k: view[k] for k in ("authority", "task", "operation", "until", "pin", "scope")})
     if view.get("shown") or view.get("fixed"):
-        entry.update(selection=[v["uid"] for v in rows], ordered=_ordered(rows) or view.get("fixed", False))
+        entry.update(selection=[v["uid"] for v in rows], ordered=not view.get("unresolved") and
+                     (_ordered(rows) or view.get("fixed", False)))
         entry["scope"] = dict(view["scope"], displayed=len(rows))
+        if view.get("unresolved"):
+            entry["singleOnly"] = True
     state["private"].setdefault("resume", {}).setdefault("oa", {}).setdefault("pending", {})[ref] = entry
 
 
@@ -190,6 +193,32 @@ def capture(service, row, state, key, args, query, raw, public, task, operation)
     state["private"].setdefault("workflowLists", {})[ref] = view
 
 
+def begin_refresh(state, args):
+    # A failed read must not restore the previous preparation scope. Keep the
+    # old rows available to the identity comparison until the response arrives.
+    private = state["private"]
+    ref = private.get("recheckRefs", {}).get(args.get("recheckRef"))
+    stale = private.setdefault("refreshingLists", {})
+    for key, view in private.get("workflowLists", {}).items():
+        if view["key"] == PENDING and (key == ref if ref else view.get("shown")):
+            stale[key] = True
+
+
+def remember_preview(state, ref, selected):
+    private = state["private"]
+    view = private.get("workflowLists", {}).get(ref)
+    if not view or not selected:
+        return
+    choice = [ref, [row["resource_ref"] for row in selected]]
+    if private.setdefault("pendingPreview", choice) != choice:
+        private["pendingPreview"] = None  # Competing previews require a fresh choice.
+
+
+def _preview_display(view, ids):
+    rows = {r["uid"]: r for r in view["rows"]}
+    return [dict(rows[uid], displayPosition=i) for i, uid in enumerate(ids, 1)]
+
+
 def freeze(state, answer):
     """Never serialize the full actionable list as a previous-turn capability."""
     private = state["private"]
@@ -197,13 +226,16 @@ def freeze(state, answer):
     lists = private.get("workflowLists", {})
     if not lists:
         return {}
-    blocked = private.get("supersededLists", {})
+    blocked = private.get("supersededLists", {}) | private.get("refreshingLists", {})
     fresh = private.get("queriedWorkflows", {})
     candidates = {ref: v for ref, v in lists.items() if ref not in blocked
                   and (not v.get("shown") or v["key"] not in fresh) and v["expires"] > time.time()}
     # Consider competing titles across all returned lists, not each list in isolation.
     rows = {(ref, r["rowRef"]): r for ref, v in candidates.items() for r in v["rows"]}
     positions = targets._positioned(rows, answer, allow_partial=True)
+    numbered = targets.ordinals(answer)
+    incomplete = bool(numbered) and len(positions) != len(numbered)
+    preview = private.get("pendingPreview")
     shown = {}
     for ref, view in candidates.items():
         matches = []
@@ -212,6 +244,21 @@ def freeze(state, answer):
             if position or (not positions and resume._shown_title(answer, item["title"])
                             and sum(r["title"] == item["title"] for r in rows.values()) == 1):
                 matches.append(dict(item, displayPosition=position))
+        if "pendingPreview" in private and view["key"] == PENDING:
+            if not preview or preview[0] != ref:
+                continue
+            # The delivered preview binds the selected identities, never a
+            # newly discovered row. Reject contradictory numbered recaps.
+            ids = preview[1]
+            if view.get("shown") or view.get("fixed"):
+                if positions and any(i > len(ids) or ids[i-1] != r["uid"] for r in matches
+                                     if (i := r.get("displayPosition"))):
+                    continue
+                if any(r["uid"] not in ids for r in matches):
+                    continue
+                matches = _preview_display(view, ids)
+            elif {r["uid"] for r in matches} != set(ids):
+                continue
         if matches:
             matches.sort(key=lambda item: item["displayPosition"] or answer.index(item["title"]))
             if (view.get("shown") and not positions and _ordered(view["rows"])
@@ -220,8 +267,10 @@ def freeze(state, answer):
                 # its order. Neither a subset nor a reorder inherits ordinals.
                 matches = view["rows"]
             expires = view["expires"] if view.get("shown") else time.time() + resume.LIFETIME
-            shown[ref] = dict(view, rows=matches, expires=expires, shown=True, fixed=False)
-    if not shown and not fresh and not any(item["title"] in answer for item in rows.values()):
+            shown[ref] = dict(view, rows=matches, expires=expires, shown=True, fixed=False,
+                              unresolved=incomplete or (not numbered and not preview and
+                                  any(answer.count(r["title"]) > 1 for r in view["rows"])))
+    if not shown and not fresh and "pendingPreview" not in private and not numbered and not any(item["title"] in answer for item in rows.values()):
         # A count or explanation between a displayed list and its reorder is not
         # a new list. Preserve the previous selection, including its expiry.
         return candidates
@@ -245,7 +294,11 @@ def _restore_one(db, service, row, state, ref, view):
                                         **{k: item[k] for k in ("title", "sender", "date") if k in item})
     if view["key"] != PENDING:
         return hint
-    if PENDING in state["index"]:
+    if view.get("unresolved"):
+        hint["scope"]["notice"] = "有展示项无法唯一核实。只能按明确匹配的原行单项办理，不能按整组准备。"
+        if not all(r.get("displayPosition") for r in view["rows"]):
+            return hint
+    elif PENDING in state["index"]:
         hint["recheckRef"] = catalog.digest(["recheck", ref])[:32]
         private.setdefault("recheckRefs", {})[hint["recheckRef"]] = ref
     if not view.get("task") or not proposal.PENDING.keys() & state["index"].keys():
@@ -322,7 +375,7 @@ def restore(db, service, row, state, audience, *, parent=None):
     current = private.setdefault("workflowLists", {})
     hints = []
     for ref, view in candidates.items():
-        if ref in private.get("supersededLists", {}):
+        if ref in private.get("supersededLists", {}) or ref in private.get("refreshingLists", {}):
             continue
         if ref in current and current[ref] != view:
             # Two displays of a single query may have different ordered scopes.

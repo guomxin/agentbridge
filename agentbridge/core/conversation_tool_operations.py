@@ -1,6 +1,7 @@
 """Owner-only operation receipts. Never load result, error or interaction payloads."""
 from datetime import date, datetime, timezone
 import json
+import sqlite3
 import time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -454,7 +455,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
             from .conversation_opinions import _UNAVAILABLE
             try:
                 return _change(service, host, credential, row, state, args, check_current)
-            except _UNAVAILABLE:
+            except (*_UNAVAILABLE, sqlite3.IntegrityError):
                 # The local editor transaction was rolled back. No OA call was made.
                 return dict(status="stale", message="意见未更新，未提交 OA。请在原卡核对当前草稿。",
                             result=dict(updated=False, submitted=False))
