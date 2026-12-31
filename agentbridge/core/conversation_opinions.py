@@ -273,32 +273,72 @@ def valid_observation(db, service, row, expected):
         return False
 
 
-def _protect_owner_text(db, source_turn, value):
-    """A native tool can copy the owner's wording. Keep such text owner-controlled."""
-    from .conversation_decisions import digest as text_hash
+def _owner_wording(value, prompts):
+    """Do not assemble short opinions from unrelated characters in the conversation."""
     import unicodedata
 
     def normalized(text):
         return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text)).casefold()
 
-    supplied = db.execute("""SELECT t.prompt,t.input_hash FROM conversation_turns o
+    words = normalized(value)
+    phrases = [normalized(text) for text in prompts]
+    if not words or any(words in p for p in phrases):
+        return True
+    # Dictation can be split into individual words or even letters.
+    if any(re.search(r"原样|原文填|照抄|逐字|我的原话|我的意见是|按我说的|接着写|开头写|分两次说|"
+                     r"第[一二三四五六七八九十\d]+个?[句段字]|上半句|下半句", p) for p in phrases):
+        return True
+    # Preserve a sequence of supplied clauses even across turns. A clause must
+    # occur within one prompt, never span the boundary between two prompts.
+    clauses = [normalized(v) for v in re.split(r"[，,。！？；;!?\n]", value)]
+    remaining = "\n".join(phrases)
+    for clause in filter(None, clauses):
+        _, found, remaining = remaining.partition(clause)
+        if not found:
+            break
+    else:
+        return True
+    # Punctuation may have been omitted by the assistant. Protect wording made
+    # up of complete multi-character fragments, even if joined without a comma.
+    if len(words) < 4:
+        return False
+    pairs = {p[i:i + 2] for p in phrases for i in range(len(p) - 1)}
+    covered = [words[i:i + 2] in pairs for i in range(len(words) - 1)]
+    return covered[0] and covered[-1] and all(a or b for a, b in zip(covered, covered[1:]))
+
+
+def _origin(db, turn, task_id, value, kind):
+    """Bind the exact central edit and its user inputs, without retaining another text copy."""
+    from .conversation_decisions import digest as text_hash
+
+    supplied = db.execute("""SELECT t.id,t.prompt,t.input_hash,c.sources FROM conversation_turns o
         JOIN conversation_turn_contexts c ON c.turn=o.id
         JOIN conversation_turns t ON t.subject=o.subject AND t.conversation=o.conversation
           AND t.epoch=o.epoch AND t.ticket<=o.ticket
         WHERE o.id=? AND (t.id=o.id OR t.ticket IN
-            (SELECT json_extract(value,'$[0]') FROM json_each(c.sources))) ORDER BY t.ticket""", (source_turn,)).fetchall()
-    words = normalized(value)
-    _require(words and supplied)
-    # A tool call alone cannot distinguish a draft from dictated fragments.
-    # Retain the owner's order across intervening instructions and prompts.
-    prompts = []
-    for p, stamp in supplied:
-        _require(p and text_hash(p.strip()) == stamp)
-        prompts.append(normalized(p))
-    owner = iter("".join(prompts))
-    _require(not all(char in owner for char in words))
-    _require(not any(marker in prompts[-1] for marker in
-                     ("原样", "原文填", "照抄", "逐字", "我的原话", "我的意见是", "按我说的")))
+            (SELECT json_extract(value,'$[0]') FROM json_each(c.sources))) ORDER BY t.ticket""", (turn,)).fetchall()
+    if (not supplied or len(supplied) != 1 + len(json.loads(supplied[-1]["sources"]))
+            or any(not p or text_hash(p.strip()) != stamp for _, p, stamp, _ in supplied)):
+        return None
+    if _owner_wording(value, [r["prompt"] for r in supplied]):
+        kind = "protected"
+    evidence = [(r["id"], r["input_hash"]) for r in supplied]
+    return dict(kind=kind, stamp=digest(turn, task_id, value, kind, supplied[-1]["sources"], evidence))
+
+
+def record_origin(db, turn, task_id, value, kind):
+    origin = _origin(db, turn, task_id, value, kind)
+    db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
+        options,'$.opinionOrigins."' || ? || '"',json(?)) WHERE turn=?""",
+        (task_id, json.dumps(origin), turn))
+
+
+def _require_suggestion(db, turn, task_id, value, kind):
+    saved = db.execute("""SELECT json_extract(options,'$.opinionOrigins."' || ? || '"')
+        FROM conversation_turn_contexts WHERE turn=?""", (task_id, turn)).fetchone()
+    _require(saved and saved[0])
+    origin = _origin(db, turn, task_id, value, kind)
+    _require(origin and origin["kind"] == kind and json.loads(saved[0]) == origin)
 
 
 def _adoptable_value(db, row, card):
@@ -323,7 +363,7 @@ def _adoptable_value(db, row, card):
                 (task["task_id"], row["subject"], row["conversation"], row["epoch"], row["ticket"],
                  task["task_id"])).fetchone()
             if prior and prior[1] == _receipt(prior[0], task, source, draft)["opinion"]:
-                _protect_owner_text(db, prior[0], current["opinion"])
+                _require_suggestion(db, prior[0], task["task_id"], current["opinion"], "adopted")
             else:
                 _require(_generated(db, row, task, source, draft))
             return current["opinion"]
@@ -340,7 +380,7 @@ def _adoptable_value(db, row, card):
             (task["task_id"], row["subject"], row["conversation"], row["epoch"],
              card.profile.prepare.replace(".", "_"))).fetchone()
         _require(task["kind"] == "single" and origin and turn)
-        _protect_owner_text(db, turn[0], value)
+        _require_suggestion(db, turn[0], task["task_id"], value, "prefill")
         _, command = actions._load_command(db, row["subject"], task["task_id"], origin["command"])
         _require(command["arguments"].get("opinion") == value)
     return value
@@ -388,6 +428,7 @@ def adopt(db, service, row, token, task_id, opinion, proposal):
     draft = card.draft or _initial_editor(db, app, card.source, card.interaction, task_id,
                                           initial=app.initial_values(card.source))
     updated = app._replace_values(db, draft, {"opinion": opinion})
+    record_origin(db, row["id"], task_id, opinion, "adopted")
     db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
         options,'$.adoptedOpinions."' || ? || '"',?) WHERE turn=?""",
         (task_id, _receipt(row["id"], card.task, card.source, updated)["opinion"], row["id"]))

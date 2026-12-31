@@ -260,6 +260,9 @@ def _prepare_pending(service, host, token, row, state, key, args, preview):
         task = tasks.describe(db, service, row, task_id=tid)
         _require(task["status"] == "waiting_user" and task.get("card", {}).get("action") == "open")
         tasks.bind_card(db, aid, tid)
+        if request.get("opinion"):
+            from .conversation_opinions import record_origin
+            record_origin(db, row["id"], tid, request["opinion"], "prefill")
     return dict(status="succeeded", result=dict(cardPrepared=True, submitted=False))
 
 

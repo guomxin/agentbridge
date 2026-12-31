@@ -75,6 +75,73 @@ def test_adopt_native_suggestion_with_or_without_editor(lab, open_proposals, mon
     assert page["state"]["revision"] == 2
 
 
+def _suggest(lab, monkeypatch, prompt="帮我改一下审批建议。", opinion="建议复核起止日期。"):
+    client, _ = _open(lab, monkeypatch, prompt)
+    listing, = client.call((INTERACTION, {}))
+    item, = listing["result"]["items"]
+    seen, = client.call(("search_context", dict(kind="approval", approvalRefs=[item["taskRef"]])))
+    assert seen["status"] == "succeeded"
+    proposal, = client.call((INTERACTION, dict(taskRef=item["taskRef"], action="adoptOpinion",
+                                               opinion=opinion)))
+    if proposal["status"] == "confirmation_required":
+        client.finish("请核对建议。")
+    return proposal
+
+
+@pytest.mark.parametrize("earlier,prompt,word,allowed", [
+    ("", "先看看同部门的处理意见", "同意", True),
+    ("先看同部门的待办", "请拟个意见", "同意", True),
+    ("", "查已办，再阅读待办", "已阅", True),
+    ("", "意见写同意", "同意", False),
+    ("第一句是同意", "第二句请按规定落实", "同意，请按规定落实。", False),
+    ("同意", "请按规定落实", "同意请按规定落实", False),
+    ("", "第一个字同，第二个字意", "同意", False),
+])
+def test_prefill_source_distinguishes_short_words_and_dictation(
+        lab, open_proposals, monkeypatch, earlier, prompt, word, allowed):
+    if earlier:
+        op, view = open_proposals(earlier)
+        _finish(op, view, "请说明要处理的事项。")
+    tid, _, _ = _create(lab, open_proposals, monkeypatch, prefill=word,
+                        prompt=prompt + "，准备请假审批核对卡")
+    with lab.service.tasks._connect() as db:
+        entry, = db.execute("""SELECT j.value FROM conversation_turn_contexts c,
+            json_each(c.options,'$.opinionOrigins') j WHERE j.key=?""", (tid,)).fetchone()
+        assert json.loads(entry)["kind"] == ("prefill" if allowed else "protected")
+        assert word not in entry
+    proposal = _suggest(lab, monkeypatch)
+    assert proposal["status"] == ("confirmation_required" if allowed else "invalid_arguments")
+    assert not proposal["executed"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong_stamp"])
+def test_unverifiable_prefill_cannot_be_replaced(lab, open_proposals, monkeypatch, fault):
+    from agentbridge.core.store_transactions import store_transaction
+    tid, _, _ = _create(lab, open_proposals, monkeypatch, prefill="同意")
+    with store_transaction(lab.service.tasks) as db:
+        path = '$.opinionOrigins."' + tid + '"'
+        if fault == "missing":
+            db.execute("UPDATE conversation_turn_contexts SET options=json_remove(options,?)", (path,))
+        else:
+            db.execute("UPDATE conversation_turn_contexts SET options=json_replace(options,?,'stale')",
+                       (path + '.stamp',))
+    proposal = _suggest(lab, monkeypatch)
+    assert proposal["status"] == "invalid_arguments" and not proposal["executed"]
+
+
+@pytest.mark.parametrize("personal", [True, False])
+def test_second_suggestion_keeps_origin_of_the_adopted_revision(
+        lab, open_proposals, monkeypatch, personal):
+    _create(lab, open_proposals, monkeypatch)
+    prompt = "新意见写同意" if personal else "先看同部门审批，帮我拟个意见"
+    assert _suggest(lab, monkeypatch, prompt, "同意")["status"] == "confirmation_required"
+    body, = [b for i, b in present(lab.service, OWNER) if i["kind"] == "confirm"]
+    assert post(lab.service, OWNER, body, decision="confirm")["state"] == "completed"
+    proposal = _suggest(lab, monkeypatch)
+    assert proposal["status"] == ("invalid_arguments" if personal else "confirmation_required")
+    assert not proposal["executed"]
+
+
 def _visible(service, *turns):
     with service.tasks._connect() as db:
         return [decisions.permitted(db, service, db.execute(
