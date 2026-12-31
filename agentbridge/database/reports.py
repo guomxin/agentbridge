@@ -58,9 +58,10 @@ def result_digest(capability, result):
 
 
 class Reports:
-    def __init__(self, runtime, *, check_query=None):
+    def __init__(self, runtime, *, check_query=None, expected_columns=None):
         self.runtime=runtime
         self.check_query=check_query
+        self.expected_columns=expected_columns
         self.path=runtime.home/'database'/'reports.sqlite3'
         self.payloads=ProtectedJsonStore(runtime.home/'database'/'reports',purpose='agentbridge.database-csv.v1')
         if not is_schema_initialized(self.path, 'database_reports'):
@@ -207,6 +208,10 @@ class Reports:
             local_slot = slot is not None
             if not local_slot: raise DatabaseRejected('DATABASE_BUSY')
             result=self.runtime._execute(owner,cap,query,grant,sid,export=True)
+            columns = result['columns']
+            if (not columns or self.expected_columns is not None and columns != self.expected_columns
+                    or result.get('truncated') or any(set(columns) - row.keys() for row in result['rows'])):
+                raise DatabaseRejected('DATABASE_EXPORT_INCOMPLETE')
             export_bytes=record['active']['export_bytes']
             buf=bytearray(b'\xef\xbb\xbf')
             scratch=io.StringIO(newline='')

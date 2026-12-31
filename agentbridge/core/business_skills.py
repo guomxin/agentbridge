@@ -225,7 +225,12 @@ class SkillStore:
                     accepted_level=None, skill_run=None, connection=None):
         if result.get("status") == "succeeded" and resource != "SKILL.md":
             return  # Loading a reference does not trigger another assistant.
-        item = self.all_items().get(sid) if sid in self.registry.items or sid in self.config("user:" + subject, connection)["value"] else None
+        item = None
+        if sid in self.registry.items or sid in self.config("user:" + subject, connection)["value"]:
+            try:
+                item = self.current(sid, connection)
+            except SkillRejected:
+                pass
         payload = {"skill_id": sid[:80], "name": item["manifest"]["name"] if item else "未知业务助手",
                    "profile": profile[:80], "status": result.get("status"),
                    "version": result.get("version"), "error_code": (result.get("error") or {}).get("code"),

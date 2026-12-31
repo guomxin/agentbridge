@@ -35,6 +35,9 @@ WORKFLOWS = {
 }
 DATABASE = "database_capabilities"
 PLAN = "agentbridge_task_plan_get"
+DRAFTS = "agentbridge_skill_authoring_list"
+SAMPLES = "agentbridge_skill_authoring_get"
+FEEDBACK = "agentbridge_skill_authoring_inspect"
 ROW_REFS = {
     "agentbridge_business_watch_list": "watchRef",
     "oa_certificate_search": "candidateRef",
@@ -56,13 +59,17 @@ LAYOUTS = {
     DATABASE: ("可用数据库", "name capabilities"),
     PLAN: ("任务计划", "kind capabilityName state errorCode"),
     catalog.CATALOG: ("可用业务助手", "name version profiles"),
+    catalog.DETAIL: ("助手可选来源", "name source_id profile"),
+    DRAFTS: ("本人助手草稿", "name revision state"),
+    SAMPLES: ("草稿试用", "profile revision status prompt finished_at"),
+    FEEDBACK: ("试用反馈", "profile version rating prompt comment"),
 }
 
 
 def fields(key):
     from . import conversation_tool_proposal as forms, conversation_tool_plans as plans
     from . import conversation_tool_authoring as authoring
-    if key in forms.KEYS or key in (plans.PREPARE, authoring.SUBMIT, authoring.evaluations.GENERATE):
+    if key in forms.KEYS or key in (plans.PREPARE, plans.SELECTED_PREPARE, authoring.SUBMIT, authoring.evaluations.GENERATE):
         return {"display": dict(type="string", enum=["card"], description="出卡即结束本轮")}
     if key not in LAYOUTS and key != "read_result":
         return {}
@@ -95,10 +102,15 @@ def arguments(call):
 
 
 def _rows(key, result):
+    if key == SAMPLES:
+        return result.get("tests")
+    if key == FEEDBACK:
+        return result.get("feedback")
     if key == DATABASE:
         return result.get("sources")
     if key == PLAN:
-        return result.get("plan", {}).get("steps")
+        plan = result.get("plan", {})
+        return None if "savedResult" in plan else plan.get("steps")
     return result.get("items")
 
 
@@ -178,7 +190,7 @@ def _cell(row, key):
         return ""
     # Source content cannot introduce new table rows, links or formatting.
     text = text.translate(str.maketrans("|<>[]*_`~\\", "｜＜＞［］＊＿｀～＼"))
-    if key in ("title", "content", "message") and len(text) > 36:
+    if key in ("title", "content", "message", "prompt", "comment") and len(text) > 36:
         text = text[:28] + "…" + text[-7:]
     return text + (" 小时" if key == "hours" else "")
 
@@ -200,6 +212,14 @@ def _scope(key, result, rows, *, selected=False):
         dates = scope.get("requestedRange") or coverage.get("requestedRange")
         if dates:
             return " 至 ".join(filter(None, (_cell(dates, k) for k in ("start", "end"))))
+    elif key == catalog.DETAIL:
+        if not rows:
+            return
+        return _cell(result["item"], "name")
+    elif key in {SAMPLES, FEEDBACK}:
+        if not rows:
+            return
+        return _cell(result, "name")
     elif key == PLAN:
         if not result.get("plan", {}).get("state"):
             return
@@ -208,7 +228,7 @@ def _scope(key, result, rows, *, selected=False):
         if (result.get("ambiguous_queries") or result.get("inaccessible_count") or result.get("unmatched_queries")
                 or result.get("total", n) != n or result.get("coverage", {}).get("status", "complete") != "complete"):
             return
-    elif key not in {catalog.CATALOG, DATABASE, "taihua_project_search"}:
+    elif key not in {catalog.CATALOG, DRAFTS, DATABASE, "taihua_project_search"}:
         coverage = result.get("coverage") or {}
         # A complete first page can be ordered and acknowledged independently.
         # Never give unseen pages or the adapter's tie probe a display position.
@@ -279,6 +299,11 @@ def prepare(state, calls, outputs):
                                 for number, i in enumerate(positions, 1)]
             if key == PLAN:
                 proof["plan"] = {k: result["plan"][k] for k in ("planId", "revision") if k in result["plan"]}
+            elif key in {SAMPLES, FEEDBACK}:
+                proof["draft"] = {k: result[k] for k in ("draft_id", "skill_id", "revision") if k in result}
+                if key == FEEDBACK:
+                    verified = state["private"]["feedbackEvidence"]
+                    proof["feedbackEvidence"] = {e["feedback_id"]: verified[e["feedback_id"]] for e in proof["entries"]}
         if key in WORKFLOWS and rows:
             refs = [row["rowRef"] for row in rows]
             sources = [ref for ref, view in state["private"].get("workflowLists", {}).items()
@@ -306,6 +331,10 @@ def prepare(state, calls, outputs):
 # to the signed turn and its exact current authorization, never to a title.
 DIRECTORY = {
     catalog.CATALOG: ("id", "name", "version", "profiles"),
+    catalog.DETAIL: ("skill_id", "version", "profile", "source_id", "name"),
+    DRAFTS: ("draft_id", "skill_id", "revision", "name", "state"),
+    SAMPLES: ("test_id", "profile", "status", "revision", "version"),
+    FEEDBACK: ("feedback_id", "test_id", "profile", "revision", "version"),
     DATABASE: ("source_id", "name"),
     PLAN: ("stepKey", "ordinal", "state"),
 }
@@ -319,8 +348,8 @@ def restore_directory(db, service, row, state, audience):
     parent = (context.source(db, row, context.previous_ticket(row))
               if row["context"].get("selected") else prior.previous(db, row))
     if (not parent or parent["state"] != "answered" or not db.execute(
-            """SELECT 1 FROM conversation_dependencies d JOIN conversation_tool_calls c ON c.turn=d.source
-            WHERE d.turn=? AND d.source=? AND d.digest=? AND c.name IN (?,?,?)""",
+            f"""SELECT 1 FROM conversation_dependencies d JOIN conversation_tool_calls c ON c.turn=d.source
+            WHERE d.turn=? AND d.source=? AND d.digest=? AND c.name IN ({','.join('?' for _ in DIRECTORY)})""",
             (row["id"], parent["id"], compact._hash(parent), *DIRECTORY)).fetchone()):
         return
     value = prior.load(db, service, row, parent, audience, historical=True)
@@ -332,12 +361,28 @@ def restore_directory(db, service, row, state, audience):
     hint = dict(source=key, items=proof["entries"])
     if key == PLAN:
         hint.update(proof["plan"])
+    if key in {SAMPLES, FEEDBACK}:
+        hint.update(proof["draft"])
+    if key == SAMPLES:
+        from . import conversation_tool_skill_choices as choices
+        # Reissue turn-local handles from the signed order. The feedback
+        # operation rechecks the owner's reported test, profile and revision.
+        restored = {}
+        hint["items"] = [choices.sample(restored, proof["draft"], dict(entry)) for entry in hint["items"]]
     suffix = "\n原端已展示的目录或计划，按 displayPosition 定位，仅代表该次查询。\n" + catalog.encode(hint).decode()
     if len(suffix.encode()) > min(16384, state["budget"] // 4):
         return
     binding = dict(prior.proof(db, parent, value), historical=True)
     prior.validate(db, service, row, binding)
     private = state["private"]
+    if key == catalog.DETAIL:
+        private["methodSources"] = hint["items"]
+    elif key == catalog.CATALOG:
+        private["displayedMethods"] = hint["items"]
+    elif key == SAMPLES:
+        private.setdefault("sampleChoices", {}).update(restored.get("sampleChoices", {}))
+    elif key == FEEDBACK:
+        private.setdefault("feedbackEvidence", {}).update(proof["feedbackEvidence"])
     private.setdefault("historyProofs", {})[parent["id"]] = binding
     private["resumeExpiry"] = min(value["expires"], private.get("resumeExpiry", float("inf")))
     state["view"]["system"] += suffix

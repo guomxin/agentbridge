@@ -480,6 +480,11 @@ def view(db, subject, routes, *, service=None, before=None):
             sizes = dict(db.execute("""SELECT turn,count(*) FROM conversation_actions
                 WHERE turn IN (SELECT value FROM json_each(?)) GROUP BY turn""",
                 (json.dumps([t["id"] for t in window]),)))
+            # A source viewer is a separate authenticated web surface. Never
+            # place a URL in the answer, Telegram mirror or model history.
+            database_turns = {r[0] for r in db.execute("""SELECT DISTINCT turn FROM conversation_result_versions
+                WHERE turn IN (SELECT value FROM json_each(?)) AND slot=0 AND kind='database_execute'
+                AND expires>strftime('%s','now')""", (json.dumps([t["id"] for t in window]),))}
             remaining = 384
             for count, turn in enumerate(reversed(window)):
                 remaining -= sizes.get(turn["id"], 0)
@@ -562,6 +567,10 @@ def view(db, subject, routes, *, service=None, before=None):
                 actions = (conversation_web_items.projection(db, service, turn, status["revision"], manifest)
                            if turn["id"] in sizes else [])
                 prepared = {"items": actions} if actions else conversation_tool_delivery.buttons(db, service, turn)
+                if service and turn["id"] in database_turns:
+                    from .conversation_database_results import original_rows
+                    if originals := original_rows(db, service, turn):
+                        prepared["databaseOriginals"] = originals
                 visible.append((turn, task))
                 for idx, (role, column) in enumerate((("user", "prompt"), ("assistant", "answer"))):
                     messages.append(

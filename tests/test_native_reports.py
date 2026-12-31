@@ -78,7 +78,7 @@ def test_only_authorized_query_and_export_pair_enable_both_actions(csv_lab):
     assert _names(case) == {FREE, EXPORT, DOWNLOAD}
     for cap, arg in ((EXPORT, "queryRef"), (DOWNLOAD, "reportRef")):
         schema = case.call(CATALOG, {"capability": cap, "source_id": SID})["result"]["capability"]["input_schema"]
-        assert schema["required"] == [arg] and set(schema["properties"]) == ({arg, "mode"} if cap == EXPORT else {arg})
+        assert schema["required"] == [arg] and set(schema["properties"]) == ({arg, "mode", "scope"} if cap == EXPORT else {arg})
         with pytest.raises(ValueError):
             case.run(cap, {arg: "0"*32, "report_id": "1"*32})
         assert case.run(cap, {arg: "0"*32})["code"] == "DATABASE_REPORT_REFERENCE_REQUIRED"

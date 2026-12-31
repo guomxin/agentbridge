@@ -428,7 +428,20 @@ def _source_evidence(service, subject, step):
     return op["result"]
 
 
-def _checked_rows(result, collection, day):
+def log_signature(day, collections, hours, project, reads, selection=None):
+    """Keep single-day identity compatible while distinguishing different source sets."""
+    from .conversations import digest
+
+    values = [day, collections, hours, project]
+    windows = [(args.get("start_date"), args.get("end_date"), args.get("keyword") or "") for args in reads]
+    if any(window != (day, day, "") for window in windows):
+        values.append(windows)
+    if selection:
+        values.append(sorted(selection["ids"]))
+    return digest(*values)
+
+
+def _checked_rows(result, collection, window):
     coverage = result["coverage"]
     _require(
         result["collection"] == collection
@@ -436,7 +449,7 @@ def _checked_rows(result, collection, day):
         and coverage["queryApplied"] is True
         and coverage["hasMore"] is False
         and coverage["dateBasis"] == ("processed_at" if collection == "done" else "initiated_at")
-        and coverage["requestedRange"] == {"start": day, "end": day}
+        and coverage["requestedRange"] == window
         and coverage["matchedCount"] == len(result["items"])
         and isinstance(result["items"], list)
     )
@@ -492,13 +505,16 @@ def refresh_fields(service, subject, task, submission, *, hours=None):
         fields["hours"]["value"] = float(hours)
     with service.tasks._connect() as db:
         original = dict(db.execute("SELECT step_key,arguments_json FROM task_plan_steps WHERE plan_id=?", (plan["plan_id"],)))
+    selection = json.loads(original[draft["step_key"]]).get("confirmedSelection")
+    selected = {key.split(":", 1)[1] for key in selection["ids"]} if selection else None
     for step in reads:
         capability = step["capability_name"]
         _require(capability in {"oa.workflow.done.list", "oa.workflow.sent.list"})
         collection = capability.split(".")[2]
         arguments = json.loads(original[step["step_key"]])
-        _require(arguments.get("start_date") == arguments.get("end_date") == day)
-        previous = _checked_rows(_source_evidence(service, subject, step), collection, day)
+        window = {"start": arguments.get("start_date"), "end": arguments.get("end_date")}
+        _require(window == plan["temporal_context"]["absoluteRange"])
+        previous = _checked_rows(_source_evidence(service, subject, step), collection, window)
         service.validate_skill_task(subject, tid, capability=capability)
         # Separate read operations must not overwrite a pending task's interaction.
         result = service.invoke(
@@ -509,7 +525,13 @@ def refresh_fields(service, subject, task, submission, *, hours=None):
             host_run_id=plan["plan_id"],
         )
         _require(result["status"] == "succeeded")
-        if _checked_rows(result["result"], collection, day) != previous:
+        now = _checked_rows(result["result"], collection, window)
+        if selected:
+            # A re-sort or unrelated addition cannot widen or invalidate the original selection.
+            def picked(rows):
+                return sorted((r for r in rows if r.get("affair_id") in selected), key=lambda r: r["affair_id"])
+            now, previous = picked(now), picked(previous)
+        if now != previous:
             raise WorkLogRequestError("OA 来源已变化，未换卡。请核对原任务和最新材料。", outcome="reselect", reason="worklog_source_changed")
     return schema
 
@@ -529,8 +551,6 @@ def apply_refresh(db, task, submission, form_schema, *, hours=None):
     """Move only the duplicate-request guard. The original plan and evidence stay immutable."""
     import json
 
-    from .conversations import digest
-
     context = submission["form_schema"]["_agentbridge_business_draft_context"]
     tid, subject, day = task["task_id"], task["subject"], task["log_date"]
     _require(form_schema["_agentbridge_business_draft_context"] == context)
@@ -546,7 +566,9 @@ def apply_refresh(db, task, submission, form_schema, *, hours=None):
     _require(arguments["log_date"] == day)
     signature = task["request_hash"]
     if hours is not None:
-        signature = digest(day, [s[2].split(".")[2] for s in rows[:-3]], float(hours), arguments.get("project"))
+        signature = log_signature(day, [s[2].split(".")[2] for s in rows[:-3]], float(hours),
+                                  arguments.get("project"), [json.loads(s[1]) for s in rows[:-3]],
+                                  json.loads(rows[-2][1]).get("confirmedSelection"))
     check_refresh(db, task)
     conflict = db.execute(
         """SELECT 1 FROM conversation_business_tasks b JOIN agent_tasks t ON t.task_id=b.task_id

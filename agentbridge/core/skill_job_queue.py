@@ -165,11 +165,13 @@ class SkillJobQueue:
                 raise KeyError('后台任务不存在或不可访问')
             if check_job is not None:
                 check_job(db, row)
-            if row['request_key'].startswith('unified:generation:') and not self.rejected_generation(row):
+            payload = json.loads(row['payload_json'])
+            bound_generation = row['kind'] == 'generation' and (
+                row['request_key'].startswith('unified:generation:') or 'telegram_origin' in (payload.get('model_route') or {}))
+            if bound_generation and not self.rejected_generation(row):
                 raise ValueError('原生成结果未证实失败，不能重试')
             if row['state'] != 'failed' or row['attempts'] >= 3:
                 raise ValueError('仅可重试失败任务，最多尝试三次')
-            payload = json.loads(row['payload_json'])
             if validate_target is not None:
                 validate_target(db, owner, payload)
             if self._validate_source:
@@ -215,12 +217,14 @@ class SkillJobQueue:
     def claim(self):
         with closing(self._connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            # A shared generation may already have reached its original model.
+            # A bound generation (including a pre-unification original endpoint)
+            # may already have reached its model.
             # An expired lease is not proof of failure and cannot be replayed.
             db.execute(
                 "UPDATE skill_jobs SET state='failed',error='原生成结果待核实，不能重试',claim_token=NULL "
-                "WHERE kind='generation' AND request_key GLOB 'unified:generation:*' "
-                "AND state='running' AND lease_until<?", (self._timestamp(),),
+                "WHERE kind='generation' AND state='running' AND lease_until<? "
+                "AND (request_key GLOB 'unified:generation:*' "
+                "OR json_type(payload_json,'$.model_route.telegram_origin') IS NOT NULL)", (self._timestamp(),),
             )
             db.execute(
                 "UPDATE skill_jobs SET state='failed',error='工作进程中断，已达重试上限',claim_token=NULL "

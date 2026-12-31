@@ -59,7 +59,9 @@ def enqueue_web(db, subject, cid, dispatch, message, choice=None, context=None, 
     if not public_mirror_text(message, maximum=20000):
         raise ValueError("共享会话仅支持普通文字，请勿发送敏感信息。")
     limits = context_store.turn_limits({} if turn_limits is None else turn_limits)
-    if limits and (files or digest_selection or not conv.approved_tool_route(db, subject, route, "autonomy")):
+    if limits and (digest_selection or not conv.approved_tool_route(db, subject, route, "autonomy")
+                   or files and (not conv.approved_tool_route(db, subject, route, "autonomy", "files")
+                                 or (context or {}).get("confirmedItem"))):
         raise ValueError("当前入口或附件不支持本轮限制。")
     turn = _enqueue(
         db,

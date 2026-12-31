@@ -1943,9 +1943,10 @@ test("stopped confirmation only restores a verified unread offer, " + phase, asy
   assert.equal(f.posts.some(p => p.action === "decideAction"), false);
 });
 
-for (const phase of ["stale", "missing", "presented", "repaint", "invalidation-burst", "same-view", "host-changed", "draft"])
+for (const phase of ["stale", "missing", "presented", "repaint", "invalidation-burst", "same-view", "host-changed", "draft", "internal"])
 test("autoContinue requires the presented completion revision, " + phase, async () => {
   const items = [{
+    internalRead:phase === "internal",
     actionId: "a-detail", kind: "confirm", proof: "p-detail", position: 0, revision: 1,
     expires: Date.now() / 1000 + 120, state: "waiting", title: "查看详情", summary: "读取正文",
   }];
@@ -2014,7 +2015,7 @@ test("autoContinue requires the presented completion revision, " + phase, async 
     return {};
   };
   f.ui.render();
-  await taskButton(f, "确认执行").events.click();
+  await taskButton(f, phase === "internal" ? "确认材料并只读联查" : "确认执行").events.click();
   assert.equal(f.posts.filter(p => p.action === "decideAction").length, 1);
   if (["stale","missing","host-changed"].includes(phase)) return assert.equal(f.sends.length, 0);
   if (phase === "draft") {
@@ -2028,7 +2029,13 @@ test("autoContinue requires the presented completion revision, " + phase, async 
   assert.deepEqual(f.sends[0]?.[8]?.confirmedItem, ["a-detail", 3]);
   assert.deepEqual(presentedViewIds, ["signed-v1", "signed-v3", ...(phase === "repaint" ? ["repainted-v3"] : [])]);
   assert.equal(f.sends.length, 1);
-  assert.match(f.sends[0][0], /已完成确认.*逐项完成原问题.*后续内容.*不要重复发起/);
+  if (phase === "internal") {
+    assert.equal(f.sends[0][10], true);
+    assert.match(f.sends[0][0], /内部只读联查.*不外发、不写入/);
+  } else {
+    assert.notEqual(f.sends[0][10], true);
+    assert.match(f.sends[0][0], /已完成确认.*逐项完成原问题.*后续内容.*不要重复发起/);
+  }
   assert.equal(f.sends[0][8].reply, 1);
   assert.equal(f.sends[0][8].viewId, phase === "repaint" ? "repainted-v3" : "signed-v3");
 });
@@ -2167,4 +2174,57 @@ for (const mode of ["resume","draft","old"]) test("OA page reopened with a deliv
   assert.equal(f.sends.length,mode==="resume" ? 1 : 0);
   if (mode==="resume") assert.deepEqual(f.sends[0][8].confirmedItem, ["oa-reader",3]);
   if (mode==="draft") assert.equal(f.input.value, "先不要动我的输入");
+});
+
+test("database evidence links use the authenticated original and disappear on revocation", async () => {
+  const item = {source:"work_log", sourceRevision:3, log:"42", revision:"a".repeat(64), comment:"201",
+    commentRevision:"b".repeat(64), label:"<img> 日志"};
+  const messages = active.messages.map(m => ({...m, databaseOriginals:[item, {...item, source:"../other"}]}));
+  const f = await fixture({...active, messages});
+  f.ui.render();
+  const links = () => descendants(f.$("#chat-messages")).filter(el => el.tag === "a" && el.href?.startsWith("/database/"));
+  assert.equal(links().length, 1);
+  const [link] = links();
+  assert.equal(link.href, `/database/logs/work_log/42?revision=${item.revision}&source_revision=3&comment_revision=${item.commentRevision}#comment-201`);
+  assert.equal(link.rel, "noopener noreferrer");
+  assert.equal(link.textContent, "work_log · <img> 日志 · 评论 201");
+  f.data = {...active, revision:8};
+  await f.ui.refresh();
+  assert.equal(links().length, 0);
+});
+
+test("database viewer pins the source and scrolls only to an unchanged comment", async () => {
+  const {runInNewContext} = await import("node:vm");
+  const source = readFileSync(new URL("../agentbridge/workspace/static/original.js", import.meta.url), "utf8");
+  for (const changed of [false, true]) {
+    const document = createDocument(), elements = new Map(), scrolls = [];
+    const create = document.createElement;
+    document.createElement = tag => {
+      const el = create(tag), append = el.append.bind(el);
+      el.scrollIntoView = () => scrolls.push(el.id);
+      el.append = (...nodes) => append(...nodes.map(n => typeof n === "string" ? create("text") : n));
+      return el;
+    };
+    const get = document.querySelector = selector => {
+      if (!elements.has(selector)) elements.set(selector, document.createElement("div"));
+      return elements.get(selector);
+    };
+    document.getElementById = id => descendants(get("#comments")).find(el => el.id === id);
+    const location = new URL("https://local.invalid/database/logs/work_log/42?revision=log&source_revision=3&comment_revision=expected#comment-201");
+    const fetch = async (path, opts) => {
+      assert.equal(path, "/api/database/logs/work_log/42?comment_anchor=201&source_revision=3");
+      assert.equal(opts.cache, "no-store");
+      return {ok:true, status:200, json:async () => ({
+        revision:"log", paragraphs:[], comment_offset:200, comments_visible:true,
+        comments:[{id:"201", revision:changed ? "new" : "expected", text:"末条评论"}]
+      })};
+    };
+    await runInNewContext(source, {document, location, URL, URLSearchParams, fetch});
+    assert.equal(get("#record").hidden, false);
+    assert.equal(get("#changed").hidden, !changed);
+    assert.deepEqual(scrolls, changed ? [] : ["comment-201"]);
+    const previous = descendants(get("#comments")).find(el => el.tag === "a");
+    assert.equal(new URL(previous.href).searchParams.get("source_revision"), "3");
+    assert.equal(new URL(previous.href).searchParams.get("comment_offset"), "0");
+  }
 });

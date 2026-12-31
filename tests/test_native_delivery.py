@@ -221,3 +221,71 @@ def test_telegram_summary_requires_current_single_file_and_no_followup(conversat
     _check_file(claim["file"])
     # No predicted delivery or second file may be inferred from prompt wording.
     assert not op("fileClaim", **proof)["allowed"]
+
+
+@pytest.mark.parametrize("address", [True, False])
+@pytest.mark.parametrize("count", [0, 500])
+def test_frozen_csv_row_limit_content_and_receipt(conversation, monkeypatch, address, count):
+    """Exercise both non-database CSV recipes through original owner delivery."""
+    import csv
+    from io import StringIO
+    from agentbridge.core import conversation_tool_files as files
+    from agentbridge.core.report_exports import render_addressbook_report_csv, render_smartlight_report_csv
+
+    service, start, _ = conversation
+    rules = [dict(r, oa=True, smartlight=True, files=True, autonomy=True)
+             for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
+    domain, key, query, render = (("oa", ADDRESS, PERSON, render_addressbook_report_csv)
+                                  if address else ("smartlight", REPORT, ALARM, render_smartlight_report_csv))
+    auth = service.sessions.get_or_create(user_subject=OWNER, system_id=domain, expected_principal_ref=OWNER)
+    session = service.sessions.activate(auth["session_id"], observed_principal_ref=OWNER)
+    # OA accepts a client limit. Lighting always uses its own 500-row ceiling.
+    args = dict(query, limit=500) if address else dict(report_type="maintenance_records")
+    with pytest.raises(ValueError):
+        files.validate(key, dict(query, limit=501))
+    values = [f"样本,{i}" for i in range(count)]
+    data = dict(reportType=args["source" if address else "report_type"],
+                columns=[dict(key="name", label="名称")], rows=[dict(name=v) for v in values])
+    with pytest.raises(ValueError):
+        render(dict(data, rows=[dict(name="超限")] * 501))
+    called = []
+
+    def produce(**kwargs):
+        assert kwargs["arguments"] == args
+        called.append(kwargs["capability_name"])
+        build = service._materialize_addressbook_report if address else service._materialize_smartlight_report
+        return dict(status="succeeded", result=build(session=session, arguments=args, report=data, task_id=None))
+
+    monkeypatch.setattr(service, "invoke", produce)
+    op, view = start("pi-web", "按明确条件导出文件。")
+    view = _propose(op, view, key, args)
+    assert not called
+    result, = _authorize(service, op, view, ANSWER)
+    assert result["rowCount"] == count and result["delivery"] == "pending"
+    body = _file_control(service)
+    with store_transaction(service.workspace) as db:
+        routes = conv.endpoints(db, OWNER)
+        payload = delivery.workspace(db, service, OWNER, routes, body)
+        raw = base64.b64decode(payload["contentBase64"], validate=True)
+        assert sha256(raw).hexdigest() == payload["sha256"]
+        assert list(csv.reader(StringIO(raw.decode("utf-8-sig")))) == [["名称"], *[[v] for v in values]]
+        assert delivery.workspace(db, service, OWNER, routes,
+                                  dict(body, action="toolFileAck", sha256=payload["sha256"]))["received"]
+    assert len(called) == 1
+
+
+@pytest.mark.parametrize("count", [0, 500, 501])
+def test_lighting_export_reads_only_bounded_range(count):
+    from agentbridge.adapters.smartlight import SmartlightCentralAdapter
+    pages = []
+
+    def read(_, args):
+        pages.append(args["page"])
+        first = (args["page"] - 1) * args["size"]
+        return dict(downstreamTotal=count, items=[dict(index=n) for n in range(first, min(first+100, count))])
+
+    rows, meta = SmartlightCentralAdapter._collect_report_rows(None, read, None, {})
+    assert [r["index"] for r in rows] == list(range(min(count, 500)))
+    assert pages == (list(range(1, 6)) if count else [1])
+    assert meta["downstreamTotal"] == count and meta["truncated"] is (count > 500)

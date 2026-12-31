@@ -24,7 +24,7 @@ def _query(app, account):
 def day(workspace):
     service, account, data, calls = workspace
     data["done"].append(_entry("done", "2468", "合成项目验收"))
-    data["sent"].append(dict(_entry("sent", "1357", "自动公告"), category="系统通知"))
+    data["sent"].append(dict(_entry("sent", "1357", "自动公告"), category="系统通知", is_automatic=True))
     app = WorkspaceApplication(service=service)
     try:
         yield app, account, _query(app, account), data, calls

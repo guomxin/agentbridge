@@ -107,9 +107,9 @@ def preview(service, bundle, profiles=None):
     return items
 
 
-def _catalog(service, subject, *, entries=None):
+def _catalog(service, subject, *, entries=None, source_names=False):
     methods = {}
-    catalog = skill_catalog(service, subject, source_names=entries is None, methods=methods, _entries=entries)
+    catalog = skill_catalog(service, subject, source_names=entries is None or source_names, methods=methods, _entries=entries)
     items = []
     for item in catalog["items"]:
         if not item["assigned"] or item["status"] == "disabled":
@@ -150,9 +150,14 @@ def _catalog(service, subject, *, entries=None):
     return {**catalog, "items": items}, methods
 
 
-def shared_catalog(service, subject, *, usage=False):
+def shared_catalog(service, subject, skill_id=None, *, usage=False):
     """Use the same publication, audience, profile and dependency checks on every surface."""
-    catalog, _ = _catalog(service, subject)
+    entries = None
+    if skill_id is not None:
+        if skill_id not in service.skills.config("user:" + subject)["value"]:
+            raise ValueError
+        entries = {skill_id: service.skills.current(skill_id)}
+    catalog, _ = _catalog(service, subject, entries=entries, source_names=True)
     exposed = {
         source
         for item in catalog["items"]
@@ -206,6 +211,8 @@ def preferred_method(service, claim):
     hint = f"需要遵循该助手方法时，可调用 search_context(kind='method', query='{choice['skill_id']}'"
     if choice.get("profile"):
         hint += f", profile='{choice['profile']}'"
+    if choice.get("source_id"):
+        hint += f", source_id='{choice['source_id']}'"
     hint += f", version='{choice['version']}') 读取其规范说明。"
     return f"{label} {name}{suffix}。{hint}仅在相关且授权时参考该版本，偏好本身不提供权限或业务依据。"
 
@@ -221,7 +228,7 @@ def explicit_method_reference(db, service, claim, *, max_bytes=4096):
     try:
         proof, guide = method_reference(
             service, subject, row["host"], row["id"], choice["skill_id"],
-            profile=choice.get("profile"), version=choice.get("version"), db=db,
+            profile=choice.get("profile"), version=choice.get("version"), source_id=choice.get("source_id"), db=db,
         )
     except (ValueError, KeyError, PermissionError, SkillRejected):
         return ""
@@ -379,8 +386,12 @@ def revalidate(service, subject, proof, *, db):
         binding = service.skills.binding(subject, proof["binding_id"], connection=db)
         if binding["version"] != proof["version"] or binding["profile"] != proof["profile"]:
             return False
+        # The two reviewed task assistants use the task compatibility contract.
+        # Reading their guidance does not create a task or authorize its use.
+        task_reference = (proof.get("reference_only") and binding["profile"] in
+                          skill_continuity.WRITE_PROFILES.get(binding["skill_id"], ()))
         if binding["snapshot"]["content_hash"] != proof["content_hash"] or not skill_continuity.compatible(
-            service.skills, db, binding, "history"
+            service.skills, db, binding, "resume" if task_reference else "history"
         ):
             return False
         if binding["settings"]["source_id"] != proof["source_id"]:
@@ -390,7 +401,11 @@ def revalidate(service, subject, proof, *, db):
             settings["source_id"] and settings["source_id"] != proof["source_id"]
         ):
             return False
-        if proof["source_id"] and not proof.get("reference_only"):
+        if proof.get("reference_only") and proof["source_id"]:
+            validate_binding(service, subject, binding, capability=proof["capability"])
+            return proof["source_revision"] == source_revision(
+                service.home, subject, proof["source_id"], proof["capability"])
+        if proof["source_id"]:
             conversation_log_evidence.require_verified_read(db, service, subject, proof)
             if "weekly" in proof or "empty_read" in proof:
                 log_followups._window(db, {"subject": subject}, proof)
@@ -465,38 +480,59 @@ def _load(service, subject, host, item, profile, source, read_path, *, db=None):
         )
 
 
-def method_reference(service, subject, agent, turn, sid, *, profile=None, version=None, db=None):
+def method_sources(item, names, *, source_id=None):
+    """Return the same eligible source identities exposed by the assigned method picker."""
+    return [dict(skill_id=item["id"], version=item["version"], profile=profile,
+                 source_id=source, name=public_mirror_text(names.get(source)) or source)
+            for profile, mode in item["profiles"].items() if mode["conversation_mode"] == "logs"
+            for source in mode["sources"] if source_id is None or source_id == source]
+
+
+def method_reference(service, subject, agent, turn, sid, *, profile=None, version=None, source_id=None, db=None):
     """Read published text or read-only analysis guidance as data. No special tools or delegated execution."""
     from . import conversation_tool_catalog as tools
 
     service.user_grants.require_tool(subject, tools.DETAIL, dict(skill_id=sid))
-    entries = shared_catalog(service, subject)["items"]
+    # A selected method needs a fresh check of its own assignment only.
+    entries = shared_catalog(service, subject, sid)["items"]
     item = next((i for i in entries if i["id"] == sid), None)
     if not item or version is not None and item["version"] != version:
         raise ValueError
     eligible = [p for p, mode in item["profiles"].items()
-                if (not profile or p == profile) and mode.get("available")
+                if (not profile or p == profile) and (mode.get("available") or mode.get("needs_source"))
                 and mode["conversation_mode"] in ("text", "logs", "task")]
-    if len(eligible) > 1 and profile is None and "use" in eligible:
-        eligible = ["use"]
     if len(eligible) != 1:
         raise ValueError
     profile, = eligible
-    mode_name = item["profiles"][profile]["conversation_mode"]
+    mode = item["profiles"][profile]
+    mode_name = mode["conversation_mode"]
     assigned = item["settings"]["source_id"] or ""
     if mode_name == "text" and (item["profiles"][profile].get("sources") or assigned):
         raise ValueError
-    source = assigned if mode_name == "logs" else ""
-    binding, bundle = _load(service, subject, dict(agentHost=agent), item, profile, source, None, db=db)
+    source = source_id or assigned
+    path = None
+    if mode_name == "logs":
+        if not source and mode.get("needs_source"):
+            raise SkillRejected("SKILL_LOG_SOURCE", "请从该助手的可用来源中选择一个。")
+        if source not in mode["read_paths"] or assigned and assigned != source:
+            raise ValueError
+        path = mode["read_paths"][source][0]
+        revision = source_revision(service.home, subject, source, path)
+    elif source or not mode["available"]:
+        raise ValueError
+    binding, bundle = _load(service, subject, dict(agentHost=agent), item, profile, source, path, db=db)
     content = public_mirror_text(bundle["content"], maximum=48000)
     if not content or _mode(service, binding["snapshot"], profile) not in ("text", "logs", "task"):
         raise ValueError
     proof = dict(binding_id=binding["binding_id"], turn_id=turn, version=item["version"],
                  profile=profile, content_hash=item["content_hash"], source_id=source,
                  assigned_source=assigned, reference_only=True)
-    return proof, dict(id=sid, version=item["version"], profile=profile,
-                       scope="只参考已分配的方法及必读资料，不改变本轮业务权限。",
-                       content=content)
+    guide = dict(id=sid, version=item["version"], profile=profile,
+                 scope="只参考已分配的方法及必读资料，不改变本轮业务权限。", content=content)
+    if source:
+        proof.update(capability=path, source_revision=revision)
+        guide.update(source_id=source, read_paths=mode["read_paths"][source])
+    return proof, guide
 
 
 def resolve(

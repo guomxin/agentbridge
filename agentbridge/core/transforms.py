@@ -145,6 +145,7 @@ WORK_ITEMS_TO_LOG_DRAFT_INPUT_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "affair_id": {"type": "string"},
+                    "is_automatic": {"type": "boolean"},
                     "title": {"type": "string"},
                     "date": {"type": "string"},
                     "category": {"type": "string"},
@@ -163,11 +164,15 @@ WORK_ITEMS_TO_LOG_DRAFT_OUTPUT_SCHEMA = {
     "properties": {
         "draft": {"type": "string"},
         "empty": {"type": "boolean"},
+        "source_incomplete": {"type": "boolean"},
+        "automatic_basis": {"type": "string"},
         "source_count": {"type": "integer"},
         "included_count": {"type": "integer"},
         "excluded_count": {"type": "integer"},
         "excluded_automatic_count": {"type": "integer"},
         "excluded_duplicate_count": {"type": "integer"},
+        "excluded_unavailable_count": {"type": "integer"},
+        "excluded_overflow_count": {"type": "integer"},
         "included_items": {
             "type": "array",
             "items": {
@@ -371,24 +376,29 @@ def _work_items_to_log_draft(arguments: dict[str, Any]) -> dict[str, Any]:
     seen: set[str] = set()
     automatic_count = 0
     duplicate_count = 0
+    incomplete = False
 
     for raw in source_items:
         if not isinstance(raw, dict):
+            incomplete = True
             continue
         title = _clean_text(raw.get("title"), maximum=240)
         if not title:
+            incomplete = True
             continue
+        if len(" ".join(raw["title"].split())) > 240:
+            incomplete = True
         category = _clean_text(raw.get("category"), maximum=120)
         date = _clean_text(raw.get("date"), maximum=40)
-        if _is_automatic_item(title=title, category=category):
+        if _is_automatic_item(raw):
             automatic_count += 1
             continue
         affair_id = _clean_text(raw.get("affair_id"), maximum=256)
-        dedupe_key = affair_id or f"{title.casefold()}\n{date}"
-        if dedupe_key in seen:
+        if affair_id and affair_id in seen:
             duplicate_count += 1
             continue
-        seen.add(dedupe_key)
+        if affair_id:
+            seen.add(affair_id)
         included.append(
             {
                 "title": title,
@@ -409,32 +419,30 @@ def _work_items_to_log_draft(arguments: dict[str, Any]) -> dict[str, Any]:
             break
         lines.append(candidate)
 
+    overflow_count = len(included) - len(lines)
     if len(lines) < len(included):
         included = included[: len(lines)]
     excluded_count = max(0, len(source_items) - len(included))
     draft = "\n".join(lines)
     return {
         "draft": draft,
-        "empty": not bool(draft),
+        "empty": not bool(draft) and not incomplete,
+        "source_incomplete": incomplete or bool(overflow_count),
+        "automatic_basis": "is_automatic",
         "source_count": len(source_items),
         "included_count": len(included),
         "excluded_count": excluded_count,
         "excluded_automatic_count": automatic_count,
         "excluded_duplicate_count": duplicate_count,
+        "excluded_overflow_count": overflow_count,
+        "excluded_unavailable_count": excluded_count - automatic_count - duplicate_count - overflow_count,
         "included_items": included,
     }
 
 
-def _is_automatic_item(*, title: str, category: str) -> bool:
-    text = f"{title} {category}".casefold()
-    return any(
-        marker in text
-        for marker in (
-            "自动发起",
-            "系统通知",
-            "自动触发",
-        )
-    )
+def _is_automatic_item(item: dict[str, Any]) -> bool:
+    """Titles and category names carry no authority over a user's work."""
+    return item.get("is_automatic") is True
 
 
 def _clean_text(value: Any, *, maximum: int) -> str:
@@ -498,6 +506,7 @@ def _merged_item_schema() -> dict[str, Any]:
         "properties": {
             "source_collection": {"type": "string"},
             "source_affair_id": {"type": "string"},
+            "is_automatic": {"type": "boolean"},
             "title": {"type": "string"},
             "date": {"type": "string"},
             "category": {"type": "string"},
@@ -562,6 +571,7 @@ def _merged_work_items_output_schema() -> dict[str, Any]:
             "source_count": {"type": "integer"},
             "item_count": {"type": "integer"},
             "duplicate_count": {"type": "integer"},
+            "unavailable_count": {"type": "integer"},
         },
         "required": [
             "items",
@@ -606,6 +616,10 @@ def _work_items_to_log_draft_v2_output_schema() -> dict[str, Any]:
             "excluded_count": {"type": "integer"},
             "excluded_automatic_count": {"type": "integer"},
             "excluded_duplicate_count": {"type": "integer"},
+            "excluded_overflow_count": {"type": "integer"},
+            "excluded_unselected_count": {"type": "integer"},
+            "excluded_unavailable_count": {"type": "integer"},
+            "automatic_basis": {"type": "string"},
             "source_summaries": {"type": "array", "items": _source_summary_schema()},
             "coverage": _coverage_schema(),
             "included_items": {"type": "array", "items": _merged_item_schema()},
@@ -629,10 +643,11 @@ def _work_items_to_log_draft_v2_output_schema() -> dict[str, Any]:
 
 def _merge_work_items(arguments: dict[str, Any]) -> dict[str, Any]:
     sources = arguments["sources"]
-    merged: list[dict[str, str]] = []
+    merged: list[dict[str, Any]] = []
     summaries: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen = {}
     duplicate_count = 0
+    unavailable_count = 0
     statuses: list[str] = []
     total_scanned = 0
     total_matched = 0
@@ -644,9 +659,11 @@ def _merge_work_items(arguments: dict[str, Any]) -> dict[str, Any]:
         collection = _clean_text(source.get("collection"), maximum=80)
         coverage = source["coverage"]
         status = str(coverage["status"])
-        statuses.append(status)
         scanned = int(coverage["scannedCount"])
         matched = int(coverage["matchedCount"])
+        if (coverage["queryApplied"] is not True or coverage.get("hasMore")
+                or matched != len(source["items"]) or scanned < matched):
+            status = "partial"
         total_scanned += scanned
         total_matched += matched
         query_hashes.append(str(coverage["queryHash"]))
@@ -657,23 +674,32 @@ def _merge_work_items(arguments: dict[str, Any]) -> dict[str, Any]:
             affair_id = _clean_text(raw.get("affair_id"), maximum=256)
             title = _clean_text(raw.get("title"), maximum=240)
             if not title:
+                status = "partial"
+                unavailable_count += 1
                 continue
+            if any(len(" ".join(str(raw.get(k) or "").split())) > limit
+                   for k, limit in (("title", 240), ("category", 120), ("date", 40), ("affair_id", 256))):
+                status = "partial"
             stable_key = f"{collection}:{affair_id}" if affair_id else ""
             if stable_key and stable_key in seen:
+                if seen[stable_key] != raw:
+                    status = "partial"
                 duplicate_count += 1
                 continue
             if stable_key:
-                seen.add(stable_key)
+                seen[stable_key] = raw
             merged.append(
                 {
                     "source_collection": collection,
                     "source_affair_id": affair_id,
+                    **({"is_automatic": raw["is_automatic"]} if type(raw.get("is_automatic")) is bool else {}),
                     "title": title,
                     "date": _clean_text(raw.get("date"), maximum=40),
                     "category": _clean_text(raw.get("category"), maximum=120),
                     "status": _clean_text(raw.get("status"), maximum=120),
                 }
             )
+        statuses.append(status)
         summaries.append(
             {
                 "collection": collection,
@@ -718,10 +744,11 @@ def _merge_work_items(arguments: dict[str, Any]) -> dict[str, Any]:
         "source_summaries": summaries,
         "coverage": coverage,
         "source_incomplete": aggregate_status != "complete",
-        "empty": not bool(merged),
+        "empty": aggregate_status == "complete" and not merged,
         "source_count": len(sources),
         "item_count": len(merged),
         "duplicate_count": duplicate_count,
+        "unavailable_count": unavailable_count,
     }
 
 
@@ -745,7 +772,8 @@ def _selected_log_result(bundle, ids):
         reject()
     descriptions = {r["source_affair_id"]: (r["title"], r["category"]) for r in indexed.values()}
     if any(r["source_affair_id"] in descriptions and
-           (r["title"], r["category"]) != descriptions[r["source_affair_id"]] for r in bundle["items"]):
+           (_is_automatic_item(r) or (r["title"], r["category"]) != descriptions[r["source_affair_id"]])
+           for r in bundle["items"]):
         reject()
     result = _work_items_to_log_draft_v2({"bundle": {**bundle, "items": [indexed[key] for key in ids]}})
     lines = result["draft"].splitlines()
@@ -754,8 +782,12 @@ def _selected_log_result(bundle, ids):
     draft = "\n".join(f"{line}〔OA 事项编号：{indexed[key]['source_affair_id']}〕" for line, key in zip(lines, ids))
     if len(draft.encode("utf-16-le")) > 5600 or public_mirror_text(draft) != draft:
         raise TransformRejected("LOG_SELECTION_TOO_LARGE", "草稿过长或含不可展示的内容，请减少选择。")
-    return {**result, "draft": draft, "source_count": len(bundle["items"]),
-            "excluded_count": len(bundle["items"]) - len(ids)}
+    count = len(bundle["items"]) + bundle.get("duplicate_count", 0)
+    automatic = sum(_is_automatic_item(r) for r in bundle["items"])
+    return {**result, "draft": draft, "source_count": count,
+            "excluded_automatic_count": automatic,
+            "excluded_unselected_count": len(bundle["items"]) - len(ids) - automatic,
+            "excluded_count": count - len(ids)}
 
 
 def selected_work_log_draft(rows):
@@ -781,25 +813,23 @@ def _work_items_to_log_draft_v2(arguments: dict[str, Any]) -> dict[str, Any]:
     bundle = arguments["bundle"]
     source_items = bundle["items"]
     included: list[dict[str, str]] = []
-    seen: set[str] = set()
+    seen = set()
     automatic_count = 0
-    duplicate_count = 0
+    duplicate_count = bundle.get("duplicate_count", 0)
+    overflow_count = 0
     lines: list[str] = []
     for item in source_items:
         title = _clean_text(item.get("title"), maximum=240)
         category = _clean_text(item.get("category"), maximum=120)
-        if _is_automatic_item(title=title, category=category):
+        if _is_automatic_item(item):
             automatic_count += 1
             continue
-        stable_key = (
-            f"{item.get('source_collection')}:{item.get('source_affair_id')}"
-            if item.get("source_affair_id")
-            else f"{item.get('source_collection')}:{title}:{item.get('date')}"
-        )
-        if stable_key in seen:
+        stable_key = (item.get("source_collection"), item.get("source_affair_id"))
+        if stable_key[1] and stable_key in seen:
             duplicate_count += 1
             continue
-        seen.add(stable_key)
+        if stable_key[1]:
+            seen.add(stable_key)
         normalized = {key: str(item.get(key) or "") for key in (
             "source_collection", "source_affair_id", "title", "date", "category", "status"
         )}
@@ -811,19 +841,26 @@ def _work_items_to_log_draft_v2(arguments: dict[str, Any]) -> dict[str, Any]:
         )
         suffix = f"（{context}）" if context else ""
         candidate = f"{len(lines) + 1}. {action}《{title}》{suffix}。"
-        if len("\n".join([*lines, candidate])) > 4_000:
-            break
+        if overflow_count or len("\n".join([*lines, candidate])) > 4_000:
+            overflow_count += 1
+            continue
         lines.append(candidate)
         included.append(normalized)
     draft = "\n".join(lines)
+    unavailable_count = bundle.get("unavailable_count", 0)
+    source_count = len(source_items) + bundle.get("duplicate_count", 0) + unavailable_count
+    incomplete = bundle["coverage"]["status"] != "complete" or bool(overflow_count)
     return {
         "draft": draft,
-        "empty": not bool(draft),
-        "source_incomplete": bundle["coverage"]["status"] != "complete",
-        "source_count": len(source_items),
+        "empty": not draft and not incomplete,
+        "source_incomplete": incomplete,
+        "source_count": source_count,
         "included_count": len(included),
-        "excluded_count": max(0, len(source_items) - len(included)),
+        "excluded_count": source_count - len(included),
         "excluded_automatic_count": automatic_count,
+        "automatic_basis": "is_automatic",
+        "excluded_overflow_count": overflow_count,
+        "excluded_unavailable_count": unavailable_count,
         "excluded_duplicate_count": duplicate_count,
         "source_summaries": bundle["source_summaries"],
         "coverage": bundle["coverage"],

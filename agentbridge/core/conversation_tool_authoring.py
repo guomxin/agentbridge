@@ -1,5 +1,6 @@
 """Personal drafts for a current, verified shared endpoint. No publishing or business execution."""
 import re
+from contextlib import closing
 from copy import deepcopy
 
 from agentbridge.workspace.skill_model_route import checked_binding, request_evaluation_origin, snapshot
@@ -65,7 +66,11 @@ for _key in (GET, INSPECT, JOBS):
 # Preserve the original non-autonomous contract, including the old descriptions
 # and $defs. Never mutate a shared schema while constructing a user's catalog.
 _LEGACY_TOOLS = {key: spec for key, spec in _TOOLS.items() if key != PREVIEW}
+_LEGACY_TOOLS[resources.COMPOSITION] = resources.LEGACY_COMPOSITION
 _TOOLS = deepcopy(_TOOLS)
+_TOOLS[EVALUATE]["parameters"]["properties"]["cases"]["items"]["properties"]["feedback_id"] = evaluations.FEEDBACK
+_TOOLS[INSPECT]["description"] += "可核对本人已报告的试用及反馈编号，再关联待评测题。"
+_TOOLS[GET]["description"] += "display=list 展示试用记录，按原序号选择。"
 for _key, _extras, _description in (
     (LIST, dict(taskCode=choices.CODE, includeSources=dict(type="boolean")),
      "可传 includeSources=true 列出本人已展示、已完成的来源任务及 taskRef，也可传一个 taskCode。"),
@@ -115,7 +120,9 @@ def definitions(service, subject, credential, route):
             tools.update(adapter.TOOLS)
         if not route.get("autonomy"):
             tools[preferences.FEEDBACK] = preferences.LEGACY_FEEDBACK
+            tools[evaluations.SAVE] = evaluations.LEGACY_SAVE
             tools[evaluations.GENERATE] = evaluations.LEGACY_GENERATE
+            tools[drafts.IMPORT_STANDARD] = drafts.LEGACY_IMPORT
     return [spec for key, spec in tools.items()
             if (key not in SINGLE_ONLY or route.get("authoringManage") is True)
             and (key not in (drafts.EXPORT, drafts.EXPORT_STANDARD) or route.get("files") is True)]
@@ -189,9 +196,9 @@ def validate(key, args):
         if not 1 <= args.get("repeats", 1) <= 3:
             raise ValueError
         for case in validate_cases(args["cases"]):
-            if case.get("feedback_id") or not isinstance(case["profile"], str):
+            if not isinstance(case["profile"], str):
                 raise ValueError
-        if any("profile" not in c or "feedback_id" in c for c in args["cases"]):
+        if any("profile" not in c or c.get("feedback_id", "") is None for c in args["cases"]):
             raise ValueError
 
 
@@ -249,8 +256,20 @@ def preflight(service, subject, credential, row, state, key, args):
                 raise ValueError
         if key == SAVE and {"taskRef", "taskRefs"} & args.keys():
             choices.provenance(service, row, state, args)
+        if key == EVALUATE and any("feedback_id" in c for c in args["cases"]):
+            with closing(service.skill_authoring.store.connect()) as db:
+                evaluations.check_links(db, subject, state, args["draft_id"], args["cases"])
         if key == SUBMIT:
             choices.audience(service, subject, state, args)
+            modes = list(draft["bundle"]["manifest"]["profiles"])
+            if not set(args.get("profiles", modes)) <= set(modes):
+                raise ValueError
+            with closing(service.skill_authoring.store.connect()) as db:
+                current = service.skill_authoring.workbench.latest_report(
+                    db, subject, args["draft_id"], args["expected_revision"])
+            if args["expected_report_job_id"] != (current or {}).get("job_id"):
+                raise ValueError
+            state["private"]["reviewProfiles"] = args.get("profiles", modes)
         if key == SAVE and "draft_id" in args and choices.proof_for(state["private"], "editing", args["draft_id"]) != [
                 args["draft_id"], args["expected_revision"]]:
             raise ValueError
@@ -266,6 +285,10 @@ def summary(state, key, args):
     if key == SUBMIT:
         people = data.pop("audienceRefs", [])
         data["共享范围"] = ["本人"] + [private["reviewChoices"][r]["name"] for r in people]
+        if "reviewProfiles" in private:
+            data["profiles"] = private["reviewProfiles"]
+            if args.get("expected_report_job_id") is None:
+                data["本修订评测"] = "无报告"
     if task := data.pop("taskRef", None):
         data["taskRefs"] = [task]
     if refs := data.pop("taskRefs", []):
@@ -273,8 +296,11 @@ def summary(state, key, args):
     if ref := data.pop("sampleRef", None):
         data["来源试用"] = private["sampleChoices"][ref]
     if key == drafts.IMPORT_STANDARD:
-        package = drafts._package(state["view"]["prompt"], args["package_name"])
-        data.update(文件=sorted(package["files"]), 摘要=digest(package))
+        if "draft_id" in args:
+            data.update(private["importSource"])
+        else:
+            package = args["package"] if "package" in args else drafts._package(state["view"]["prompt"], args["package_name"])
+            data.update(文件=sorted(package["files"]), 摘要=digest(package))
     return data
 
 
@@ -342,12 +368,15 @@ def _read(authoring, owner, key, args, state):
                 **_pick(bundle["manifest"], "required_resources", "standard_metadata"),
                 "references": {k: v for k, v in bundle["resources"].items() if k != "SKILL.md"},
                 "revisions": [_pick(r, "revision", "created_at", "published") for r in draft["revisions"]],
-                "tests": [choices.sample(private, draft, item) if state["route"].get("autonomy") else item
+                "tests": [choices.sample(private, draft, {**item, **_pick(t, "prompt")})
+                          if state["route"].get("autonomy") and not state.get("limits", {}).get("noHistory") else item
                           for t in draft["tests"]
                           if (item := _pick(t, "test_id", "revision", "profile", "status", "finished_at"))]}
     if "proposal" in args:
         result["candidate"] = choices.compare(authoring, draft, bundle, args)
     inspection = authoring.dispatch(owner, "inspect", {"draft_id": args["draft_id"]})
+    if feedback := evaluations.reviewed_feedback(authoring, owner, state, draft, inspection):
+        result["feedback"] = feedback
     report = inspection["evaluation"] or {}
     if authoring.get(owner, draft["draft_id"])["revision"] != draft["revision"]:
         raise ValueError

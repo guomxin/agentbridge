@@ -144,6 +144,9 @@ def refresh_schema(tool):
     """Offer a per-call cache control on independent reads only."""
     key = tool["name"]
     fields = display.fields(key)
+    if key == "yuque_document_read":
+        fields["resultRef"] = dict(type="string", minLength=1, maxLength=256,
+            description="核对原版时传原目录、搜索或正文的 resultRef，document 填原文档 id。已有正文优先用 read_result 续读。")
     if independent({"key": key, "args": {}}) or key == "database_execute":
         fields["refresh"] = {"type": "boolean"}
     if not fields:
@@ -173,7 +176,7 @@ def _read_key(state, call):
 
 def remember(state, call, output):
     """Expose references only to the already projected, authorized result."""
-    if (call["key"] != catalog.CATALOG or not isinstance(output.get("items"), list)) and (
+    if (call["key"] not in (catalog.CATALOG, catalog.DETAIL) or not isinstance(output.get("items"), list)) and (
             output.get("status") != "succeeded" or not isinstance(output.get("result"), dict)):
         return
     if not independent(call) and call["key"] not in display.LAYOUTS and call["key"] != "analyze_results":

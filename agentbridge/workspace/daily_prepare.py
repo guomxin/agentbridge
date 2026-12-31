@@ -1,11 +1,12 @@
 """A confirmed, source-bound daily selection may only open a trusted input form."""
 from datetime import timedelta
 from hashlib import sha256
+from unicodedata import normalize
 
 from agentbridge.core import actionable_results as actions, work_log_guard
 from agentbridge.core.endpoint_instances import instance_key, endpoint_instances
 from agentbridge.core.store_transactions import store_transaction
-from .daily_comparison import _hash
+from .daily_comparison import _hash, _read_source, _session, _REFERENCE
 from .daily_projection import selected_rows
 from .stores import WorkspaceConflictError
 from . import work_log_recovery
@@ -52,22 +53,23 @@ def _in_progress(db, subject, day):
     return work_log_guard.conflict(db, subject, day)
 
 
-def available(service, host, report):
-    if report.get("originalTaskId"):
+def available(service, host, report, log_date=None):
+    day = log_date or report["date"]
+    if day == report["date"] and report.get("originalTaskId"):
         return False, "请在当天原任务中核对。"
     if sum(s["count"] for s in report["sources"] if s["key"] != "logs") > 100:
         return False, "当日 OA 记录超过计划上限，仅供预览。"
     try:
         _authority(service, host)
         with service.tasks._connect() as db:
-            if conflict := _in_progress(db, host["user_subject"], report["date"]):
+            if conflict := _in_progress(db, host["user_subject"], day):
                 return False, conflict.message
     except (KeyError, PermissionError, RuntimeError, ValueError):
         return False, "当前宿主或权限暂不支持填写，仅供预览。"
     return True, ""
 
 
-def _proposal(day, rows, draft):
+def _proposal(day, rows, draft, log_date=None):
     selection = {"ids": [r["collection"] + ":" + r["id"] for r in rows],
                  "draftHash": sha256(draft.encode()).hexdigest()}
     return {"schemaVersion": "agentbridge.task-plan.proposal.v2", "goal": "核对选定的本人工作日志草稿",
@@ -82,13 +84,27 @@ def _proposal(day, rows, draft):
              "dependsOn": ["merge"], "arguments": {"confirmedSelection": selection},
              "bindings": {"bundle": {"mode": "single", "step": "merge", "pointer": ""}}},
             {"stepKey": "write", "kind": "capability", "capabilityName": _PREPARE,
-             "dependsOn": ["draft"], "arguments": {"log_date": day},
+             "dependsOn": ["draft"], "arguments": {"log_date": log_date or day},
              "bindings": {"content": {"mode": "single", "step": "draft", "pointer": "/draft"}}}]}
 
 
-def prepare_card(service, verify, host, report, refs, draft, snapshot, expires, refresh, *, telegram):
-    from .daily_work import _facts
-    subject, day = host["user_subject"], report["date"]
+def check_logs(service, host, verify, rows, source_day, log_date):
+    """Recheck existing references. The plan itself rechecks OA by identity and draft hash."""
+    subject = host["user_subject"]
+    ids = {r["id"] for r in rows}
+    session = _session(service, subject, "taihua")
+    revision = (service.user_grants.get(subject) or {}).get("revision")
+    for day in dict.fromkeys((source_day, log_date)):
+        status, logs = _read_source(service, None, host, day, "logs", session, revision, True, verify=verify)
+        if status["status"] != "complete" or any(
+                ids.intersection(_REFERENCE.findall(normalize("NFKC", log["content"]))) for log in logs):
+            raise WorkspaceConflictError("已有日志关联选中事项或日志未查全，请重新核对。")
+    if verify() != host or session != _session(service, subject, "taihua"):
+        raise PermissionError
+
+
+def prepare_card(service, verify, host, report, refs, draft, snapshot, expires, *, telegram, log_date=None):
+    subject, day = host["user_subject"], log_date or report["date"]
     rows = selected_rows(report, refs)
     key = "daily-work:" + _hash([host, day, snapshot, refs, draft])
     identity, registration = _authority(service, host)
@@ -96,12 +112,10 @@ def prepare_card(service, verify, host, report, refs, draft, snapshot, expires, 
         prior = db.execute("SELECT task_id FROM agent_tasks WHERE user_subject=? AND agent_host=? AND host_task_key=?",
                            (subject, host["host_type"], key)).fetchone()
     if not prior:
-        allowed, hint = available(service, host, report)
+        allowed, hint = available(service, host, report, day)
         if not allowed:
             raise WorkspaceConflictError(hint)
-        if _facts(refresh()) != _facts(report):
-            raise WorkspaceConflictError("当日工作或原任务已变化，请重新汇总。")
-        verify()
+        check_logs(service, host, verify, rows, report["date"], day)
         if expires <= actions._now().isoformat() or _authority(service, host)[0]["token_id"] != identity["token_id"]:
             raise WorkspaceConflictError("请重新汇总当日工作。")
         with store_transaction(service.tasks, None) as db:
@@ -114,7 +128,8 @@ def prepare_card(service, verify, host, report, refs, draft, snapshot, expires, 
             lease = service.host_contract.acquire_coordinator_lease(user_subject=subject, task_id=task_id,
                 host_instance_id=registration["hostInstanceId"], agent_host=host["host_type"], connection=db)
         if not reused:
-            service.prepare_task_plan(user_subject=subject, task_id=task_id, proposal=_proposal(day, rows, draft),
+            service.prepare_task_plan(user_subject=subject, task_id=task_id,
+                proposal=_proposal(report["date"], rows, draft, day),
                 granted_scopes=identity["scopes"], authority_identity=identity, proposal_source="central_planner",
                 idempotency_key=key, coordinator_lease_version=lease["version"])
     else:

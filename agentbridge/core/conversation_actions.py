@@ -183,7 +183,7 @@ def _confirmation_hash(payload):
     from . import conversation_tool_authoring as authoring, conversation_tool_plans as plans
     key = payload["key"]
     if key in (plans.PREPARE, authoring.SUBMIT, authoring.evaluations.GENERATE,
-               authoring.evaluations.RETRY, "database_execute"):
+               authoring.evaluations.RETRY, "database_execute", "inspect_material"):
         return catalog.digest(payload)
     return catalog.digest([key, payload["args"]])
 
@@ -192,6 +192,8 @@ def _risk(key, args, state):
     if key == "send_original":
         return "发送完整原件，收件人仅限本人已配对私聊"
     if key == "inspect_material" and state["private"].get("materials"):
+        if args.get("purpose") == "internal_read":
+            return "允许原模型使用选定材料进行一次内部只读联查"
         return "允许本会话已授权的宿主模型使用指定材料整理本次结果，限一次"
     from . import conversation_tool_proposal as proposal
     from . import conversation_tool_authoring as authoring, conversation_tool_plans as plans
@@ -207,6 +209,8 @@ def _risk(key, args, state):
         return "login"
     if key == "agentbridge_task_cancel":
         return "cancellation"
+    if key == plans.SELECTED_PREPARE:
+        return "card"
     if key in plans.SINGLE_ONLY:
         return "立即启动持久计划，查询可能标为已读" if key == plans.PREPARE else "取消计划，已执行的步骤无法撤回"
     if key in watches.SINGLE_ONLY and "preview" not in args:
@@ -657,7 +661,10 @@ def describe(service, action, *, db=None):
         if value.get("source", "").startswith("oa_workflow_") and isinstance(projected, dict):
             projected = _read_preview(projected)
         summary = _format_result(projected)
-        return dict(title="已确认的结果", summary=note + "\n" + summary if note else summary)
+        card = dict(title="已确认的结果", summary=note + "\n" + summary if note else summary)
+        if value.get("materialReads") and action["sealed"]:
+            card["internalRead"] = True
+        return card
     if action["sealed"]:
         detail = _load(service, action)
         if action["state"] == "failed" and "failure" in detail:
@@ -667,6 +674,8 @@ def describe(service, action, *, db=None):
         if "key" in detail:
             title = detail["reason"] + " · " + _tool_label(detail["key"], detail.get("args"))
         card = dict(title=title, summary=detail["summary"])
+        if detail.get("key") == "inspect_material" and detail["args"].get("purpose") == "internal_read":
+            card["internalRead"] = True
         if detail.get("overview"):
             card["overview"] = detail["overview"]
         return card
@@ -897,6 +906,8 @@ def _publish(db, service, row, state, token, action, key, result):
     aid, version = action["action_id"], action["revision"] + 1
     grant = service.user_grants.get(row["subject"])
     value = dict(result=result, source=key, grant=grant["revision"], expires=action["expires"])
+    if key == "inspect_material" and private.get("materialReads"):
+        value["materialReads"] = private["materialReads"]
     for name in ("priorRead", "historyOrigin"):
         if name in private:
             value[name] = private[name]
@@ -906,6 +917,11 @@ def _publish(db, service, row, state, token, action, key, result):
         value["oaNotice"] = state["oaNotice"]
     if ref := result.get("reportRef"):
         report = private["resume"]["database"]["reports"][ref]
+        # After completion only the retained file can be claimed. Do not
+        # extend the old query, the decision, or the download entry.
+        value["expires"] = report["expires"]
+        db.execute("""UPDATE conversation_actions SET expires=? WHERE action_id=? AND state='completed'
+            AND revision=?""", (value["expires"], aid, version))
         value.update(resume={"database": {"reports": {ref: report}}}, hints={"database": {"reports": [report["public"]]}},
                      reportOrigins={**private.get("reportOrigins", {}), row["id"]: dict(grant=value["grant"], binding=state["binding"])})
     if catalog.domain(key) == "oa":
@@ -916,7 +932,7 @@ def _publish(db, service, row, state, token, action, key, result):
             value["objects"] = refs
     blob = store.seal(service, f"item/{aid}/{version}", value)
     db.execute("""INSERT INTO conversation_result_versions VALUES(?,?,?,?,1,?,?,?,?,?)""",
-               (aid, version, row["id"], action["call_id"], key, blob, catalog.digest(result), time.time(), action["expires"]))
+               (aid, version, row["id"], action["call_id"], key, blob, catalog.digest(result), time.time(), value["expires"]))
     if permission := TOOL_PERMISSIONS.get(key):
         domain = catalog.domain(key)
         generation = catalog.pin(service, row["subject"], token, domain, row["host"])

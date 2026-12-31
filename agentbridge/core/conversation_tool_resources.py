@@ -29,6 +29,9 @@ def restored(state, summary):
     for ordinal, item in enumerate(summary):
         ref, source = item["resultRef"], item["source"]
         register(state, ref, source, step=0, ordinal=ordinal, historical=True)
+        if source == "database_execute":
+            from .conversation_database_results import hint
+            state["resultIndex"][ref].update(hint(item))
         if "version" in item:
             state["resultIndex"][ref]["version"] = item["version"]
         if "displayedSourcePositions" in item:
@@ -131,6 +134,9 @@ def _snapshot_permissions(key, args, grant, templates=None):
 
 def _bounded_projection(key, output):
     from . import conversation_tool_resume as resume
+    if key == "database_execute":
+        from .conversation_database_results import project
+        return project(output)
     projected = resume.projection(output)
     if key != "yuque_document_read" or not isinstance(projected, dict):
         return projected
@@ -173,6 +179,10 @@ def _bounded_projection(key, output):
             res[key] = text[:lo]
         else:
             res.pop(key, None)
+    length = len(res.get("content", "").splitlines())
+    for heading in res.get("structure", {}).get("outline", []):
+        if heading.get("line", 0) >= length:
+            heading.pop("line", None)
     return bounded if len(catalog.encode(bounded)) <= _YUQUE_DOC_MAX_BYTES else None
 
 
@@ -198,6 +208,20 @@ def settle(db, service, row, state, token, call, output):
         WHERE turn=? AND call_id=? AND name=? AND state='running'""", (stamp, tid, call_id, key))
     if changed.rowcount != 1:
         raise PermissionError
+    if key == "read_result" and output.get("text"):
+        # A local column review has no session pin of its own. Preserve only
+        # the exact source of the read, never a fresh export authorization.
+        ref = call["args"]["resultRef"]
+        entry = state.get("resultIndex", {}).get(ref, {})
+        if entry.get("historical") and entry.get("source") == "database_execute":
+            pair = state["private"].get("versions", {}).get(ref)
+            if pair:
+                source = db.execute("""SELECT turn FROM conversation_result_versions WHERE result_id=?
+                    AND version=? AND slot=0 AND kind='database_execute'""", pair).fetchone()
+                if source:
+                    reviewed = state["private"].setdefault("databaseReviewed", {}).setdefault(source["turn"], [])
+                    if pair not in reviewed:
+                        reviewed.append(pair)
     if (not state["route"].get("autonomy")
             or call["callId"] in state["private"].get("reused", {})
             or output.get("status") != "succeeded" or not isinstance(output.get("result"), dict)
@@ -244,6 +268,11 @@ def settle(db, service, row, state, token, call, output):
                 if not previous or previous[2] > source[2]:
                     inherited[key_pair] = source
         sources = sorted(inherited.values())
+    elif key == "database_execute":
+        from . import conversation_database_results
+        sources = conversation_database_results.dependencies(service, row, state, token, args, output["result"])
+        if not sources:
+            return
     elif key in _SNAPSHOTS:
         subject, domain = row["subject"], catalog.domain(key)
         grant = service.user_grants.get(subject)
@@ -278,6 +307,9 @@ def settle(db, service, row, state, token, call, output):
     db.execute("INSERT INTO conversation_result_versions VALUES(?,?,?,?,0,?,?,?,?,?)",
                (*pair, tid, call_id, key, store.seal(service, context, value), stamp, now, expires))
     db.executemany("INSERT INTO conversation_result_sources VALUES(?,?,?,?,?,?,?)", [pair + dep for dep in sources])
+    if key == "database_execute" and (ref := output["result"].get("queryRef")):
+        # Keep the binding on the private export receipt, never in the data snapshot.
+        state["private"]["resume"]["database"]["queries"][ref].setdefault("sourceVersions", []).append(pair)
 
 
 def _open(service, parent, pair, item, sources):
@@ -291,6 +323,12 @@ def _pins(db, service, parent, token, grant, sources, allow_same_principal):
     subject = parent["subject"]
     pins = {}
     for domain, permission, revision, digest, generation in sources:
+        if domain.startswith("database:"):
+            from .conversation_database_results import recheck
+            scope = recheck(service, subject, token, (domain, permission, revision, digest, generation))
+            if scope not in pins:
+                pins[scope] = catalog.pin(service, subject, token, scope, parent["host"])
+            continue
         if not grants.continuous(db, subject, grant, revision, digest, {permission}):
             raise PermissionError
         if _generation(service, subject, token, domain) != generation:
@@ -335,6 +373,7 @@ def projections(db, service, parent, *, allow_same_principal=False, audience=Non
                 raise PermissionError
             needed = {item["kind"], *value.get("inputs", ())}
             if audience is not None and (not needed <= audience["keys"]
+                    or any(s[1] == "database.free.read" for s in sources) and not audience.get("freeSql")
                     or item["kind"] == "analyze_results" and not value.get("inputs")):
                 continue
             # A long analysis may contain dozens of pages with exactly the same

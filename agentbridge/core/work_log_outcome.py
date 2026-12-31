@@ -36,7 +36,8 @@ def empty_work_log_outcome(plan):
         duplicate = result.get("excluded_duplicate_count")
         included = result.get("included_count")
         if (result.get("draft") != "" or any(type(v) is not int or v < 0 for v in (source, omitted, automatic, duplicate, included))
-                or included != 0 or omitted != source or automatic + duplicate > omitted):
+                or included != 0 or omitted != source or automatic + duplicate != omitted
+                or automatic and result.get("automatic_basis") != "is_automatic"):
             return None
         reason = f"来源共 {source} 条，可写入工作日志的事项为 0 条。"
         if automatic:

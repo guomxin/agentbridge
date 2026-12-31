@@ -547,6 +547,7 @@ _WORKFLOW_LIST_OUTPUT_SCHEMA = {
                     "category": {"type": "string"},
                     "sender": {"type": "string"},
                     "read": {"type": "boolean"},
+                    "is_automatic": {"type": "boolean"},
                 },
                 "required": [
                     "affair_id",
@@ -2340,6 +2341,10 @@ def _public_workflow_item(item: dict, collection: str) -> dict:
                 "category": _public_text(item.get("category")),
             }
         )
+    # Only a typed fact supplied by an authoritative collection may exclude
+    # a work item. Legacy OA pages do not always carry such a fact.
+    if collection in {"done", "sent"} and type(item.get("is_automatic")) is bool:
+        public["is_automatic"] = item["is_automatic"]
     return public
 
 

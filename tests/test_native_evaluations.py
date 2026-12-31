@@ -180,8 +180,12 @@ def test_cancel_requires_exact_fresh_job_snapshot(client, monkeypatch, fault):
     assert not client.rows("SELECT * FROM skill_jobs WHERE state='canceled'")
 
 
-def test_retry_requires_verifiable_response_on_this_attempt_and_original_route(client, monkeypatch):
+@pytest.mark.parametrize("prior_origin", [True, False])
+def test_retry_requires_verifiable_response_on_this_attempt_and_original_route(client, monkeypatch, prior_origin):
     jid = generate(client, monkeypatch)
+    if prior_origin:
+        with store_transaction(client.store) as db:
+            db.execute("UPDATE skill_jobs SET request_key=? WHERE job_id=?", ("old-bound:" + jid, jid))
     bench = client.service.skill_authoring.workbench
     assert bench.run_once(None, bound_completion=lambda *_: {"text": "malformed"})
     client.open("请重试助手后台任务 " + jid)
@@ -199,8 +203,12 @@ def test_retry_requires_verifiable_response_on_this_attempt_and_original_route(c
     assert not bench.run_once(None, bound_completion=lambda *_: pytest.fail("unknown result replayed"))
 
 
-def test_expired_generation_lease_does_not_automatically_replay(client, monkeypatch):
+@pytest.mark.parametrize("prior_origin", [True, False])
+def test_expired_generation_lease_does_not_automatically_replay(client, monkeypatch, prior_origin):
     jid = generate(client, monkeypatch)
+    if prior_origin:
+        with store_transaction(client.store) as db:
+            db.execute("UPDATE skill_jobs SET request_key=? WHERE job_id=?", ("old-bound:" + jid, jid))
     queue = client.service.skill_authoring.workbench._job_queue()
     assert queue.claim()["job_id"] == jid
     with store_transaction(client.store) as db:

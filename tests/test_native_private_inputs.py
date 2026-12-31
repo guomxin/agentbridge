@@ -360,7 +360,8 @@ def test_inert_document_allowlist_and_bounded_decoding():
     sample = ("甲" * 3999 + "\n第二页").encode()
     assert media._run(sample, "text/plain", 1, "inspect")["pages"] == 2
     assert media._run(sample, "text/plain", 2, "text")["text"] == "第二页"
-    for raw in (b"\x00binary", b"\xff", b"%PDF-abc", b"a" * 4001, b"\t \n"):
+    assert media._run(b"a" * 4001, "text/plain", 1, "text")["text"] == "a" * 4001
+    for raw in (b"\x00binary", b"\xff", b"%PDF-abc", b"a" * 24001, b"\t \n"):
         with pytest.raises(media.Refused):
             media._run(raw, "application/json", 1, "inspect")
     with pytest.raises(media.Refused):

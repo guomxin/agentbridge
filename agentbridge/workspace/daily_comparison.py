@@ -184,7 +184,8 @@ def _item(key, day, row, principal):
         category = public_mirror_text(row.get("category"), maximum=255)
         if row.get("category") and not category:
             return None
-        return {"id": raw_id, "title": title, "time": row["date"], "collection": key, "category": category or ""}
+        return {"id": raw_id, "title": title, "time": row["date"], "collection": key, "category": category or "",
+                **({"is_automatic": row["is_automatic"]} if type(row.get("is_automatic")) is bool else {})}
     content = public_mirror_text(row.get("content"), maximum=8000)
     hours = row.get("hours")
     owner = row.get("fullname") or row.get("username")

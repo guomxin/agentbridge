@@ -18,6 +18,8 @@ HOST_QUALIFICATION_TESTS = (
 
 
 SHARED_TOOL_TESTS = (
+    'tests/test_material_internal_reads.py', 'tests/test_native_method_sources.py', 'tests/test_native_daily_selection.py',
+    'tests/test_native_database_continuity.py', 'tests/test_native_trial_continuity.py',
     'tests/test_native_tool_protocol.py', 'tests/test_native_tool_baseline.py',
     'tests/test_native_six_endpoints.py', 'tests/test_native_cross_endpoint.py',
     'tests/test_native_tool_yuque.py', 'tests/test_native_read_routes.py',
@@ -59,6 +61,7 @@ PI_TOOL_TESTS = (
 
 
 DATABASE_READ_TESTS = (
+    'tests/test_native_database_continuity.py',
     'tests/test_native_database_windows.py',
     'tests/test_native_database_history.py', 'tests/test_native_read_groups.py',
     'tests/test_native_database_tools.py', 'tests/test_native_database_exploration.py',
@@ -79,6 +82,23 @@ SHARED_FILE_TESTS = (
 )
 
 NATIVE_TESTS = {
+    'agentbridge/adapters/seeyon_central.py': (
+        'tests/test_seeyon_central_workflows.py', 'tests/test_task_plan_transforms.py',
+        'tests/test_native_read_contracts.py', 'tests/test_oa_history_selection_plan.py'),
+    'agentbridge/core/conversation_database_results.py': DATABASE_READ_TESTS,
+    'agentbridge/core/conversation_plan_results.py': (
+        'tests/test_native_plans.py', 'tests/test_native_effect_plans.py', 'tests/test_task_plan_runtime.py'),
+    'agentbridge/workspace/daily_projection.py': (
+        'tests/test_daily_projection.py', 'tests/test_native_daily_selection.py', 'tests/test_workspace_daily_work.py'),
+    'agentbridge/workspace/daily_prepare.py': (
+        'tests/test_daily_prepare.py', 'tests/test_native_daily_selection.py', 'tests/test_workspace_daily_work.py'),
+    'agentbridge/core/task_projections.py': ('tests/test_task_plan_runtime.py', 'tests/test_native_plans.py'),
+    'agentbridge/core/transforms.py': (
+        'tests/test_task_plan_transforms.py', 'tests/test_daily_projection.py', 'tests/test_oa_history_selection_plan.py'),
+    'agentbridge/core/work_log_outcome.py': (
+        'tests/test_work_log_guard.py', 'tests/test_native_plans.py', 'tests/test_workspace_daily_work.py'),
+    'tests/support/skill_three_host_scenarios.py': (
+        'tests/test_skill_three_host_matrix.py', 'tests/test_skill_three_host_telegram.py'),
     'agentbridge/admin/stores.py': ('tests/test_admin_control_plane.py', 'tests/test_central_storage.py'),
     'agentbridge/workspace/stores.py': ('tests/test_workspace.py', 'tests/test_conversation_heads.py',
                                        'tests/test_native_turn_limits.py', 'tests/test_central_storage.py'),

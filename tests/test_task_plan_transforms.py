@@ -33,6 +33,7 @@ class TaskPlanTransformTests(unittest.TestCase):
                     {
                         "affair_id": "2",
                         "title": "（自动发起）周报发送流程",
+                        "is_automatic": True,
                         "date": "2026-08-30 10:00",
                         "category": "通知",
                     },
@@ -147,3 +148,37 @@ class TaskPlanTransformTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_exclusions_require_structured_origin_and_dedupe_requires_identity():
+    transforms = build_transform_registry()
+    rows = [{"title": "修复系统通知重复发送", "category": "自动触发", "affair_id": "a"},
+            {"title": "修复系统通知重复发送", "category": "自动触发", "affair_id": "b", "is_automatic": False},
+            {"title": "自动发起流程的调试"}, {"title": "自动发起流程的调试"},
+            {"title": "例行任务", "affair_id": "c", "is_automatic": True}]
+    rows.append(dict(rows[0]))
+    source = TaskPlanTransformTests.source("done", rows)
+    bundle = transforms.invoke(MERGE_WORK_ITEMS, {"sources": [source]})
+    for name, values in ((WORK_ITEMS_TO_LOG_DRAFT, {"items": rows}),
+                         (WORK_ITEMS_TO_LOG_DRAFT_V2, {"bundle": bundle})):
+        result = transforms.invoke(name, values)
+        assert result["source_count"] == 6 and result["included_count"] == 4
+        assert result["excluded_duplicate_count"] == result["excluded_automatic_count"] == 1
+        assert result["draft"].count("修复系统通知重复发送") == result["draft"].count("自动发起流程的调试") == 2
+        assert "例行任务" not in result["draft"]
+
+
+def test_missing_rows_conflicts_and_overflow_are_not_a_complete_empty_day():
+    transforms = build_transform_registry()
+    sources = [
+        TaskPlanTransformTests.source("done", [{"title": " "}]),
+        TaskPlanTransformTests.source("done", [], has_more=True),
+        TaskPlanTransformTests.source("sent", [{"title": "同名", "affair_id": "1", "is_automatic": True},
+                                              {"title": "同名", "affair_id": "1"}]),
+        TaskPlanTransformTests.source("done", [{"title": "工作" * 115} for _ in range(20)]),
+    ]
+    for source in sources:
+        bundle = transforms.invoke(MERGE_WORK_ITEMS, {"sources": [source]})
+        result = transforms.invoke(WORK_ITEMS_TO_LOG_DRAFT_V2, {"bundle": bundle})
+        assert not result["empty"] and result["source_incomplete"]
+    assert result["excluded_overflow_count"] > 0 and result["excluded_count"] == result["excluded_overflow_count"]

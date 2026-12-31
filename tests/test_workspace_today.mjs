@@ -83,8 +83,10 @@ test("daily report follows Beijing dates and does not call downstream on ordinar
   assert.match(h.$("#today-groups").textContent,/原任务/);
   assert.match(h.$("#compare-results").textContent,/项目甲.*<img>.*事项编号 16.*L1/);
   assert.equal(h.matching("img").length,0);
-  assert.equal(h.matching("input").length,2);
-  assert.ok(h.matching("input").every(i=>i.checked===false));
+  const choices=h.matching("input").filter(i=>i.type==="checkbox");
+  assert.equal(choices.length,2);
+  assert.ok(choices.every(i=>i.checked===false));
+  assert.equal(h.matching("input").find(i=>i.type==="date").value,read.body.date);
   assert.equal(h.action("生成日志草稿").disabled,true);
   assert.equal(h.action("进入填写卡"),undefined);
   await h.controller.refresh();
@@ -94,6 +96,24 @@ test("daily report follows Beijing dates and does not call downstream on ordinar
   assert.equal(h.requests.at(-1).body.date,"2026-12-11");
   await h.controller.activate(dayIntent("今日工作日志草稿"));
   assert.equal(h.requests.at(-1).body.date,data.today);
+});
+test("handoff preserves selection order and separates the target from the source day",async t=>{
+  const h=setup(opt=>opt.body.refs?{...preview,sharedSelection:true,logDate:opt.body.logDate}:sample());
+  t.after(()=>h.root.dispose());
+  await h.controller.activate(dayIntent("今日工作汇总"));
+  select(h,1);
+  select(h,0);
+  const day=h.matching("input").find(i=>i.type==="date");
+  day.value="2026-12-11";
+  day.events.change();
+  await h.action("带到统一会话").events.click();
+  assert.deepEqual(h.requests.at(-1).body,{date:data.today,logDate:day.value,snapshot,refs:["A2","A1"],
+    handoff:true,expectedRevision:4,instanceId:"pi"});
+  assert.match(h.$("#compare-results").textContent,/已保留这次勾选.*2026-12-11/);
+  day.value="2026-12-10";
+  day.events.change();
+  assert.equal(h.action("进入填写卡"),undefined);
+  assert.equal(h.action("带到统一会话").disabled,false);
 });
 test("focus refresh preserves the opening intent, current read and selected draft without another downstream query",async t=>{
   let release, finish;

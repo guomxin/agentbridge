@@ -348,6 +348,10 @@ def build_plan_result_projection(
                 "coverage",
             )
         }
+        for key in ("automatic_basis", "excluded_overflow_count", "excluded_unavailable_count",
+                    "excluded_unselected_count"):
+            if key in result:
+                projection["result"][key] = result[key]
     else:
         projection["result"] = {
             key: result.get(key)

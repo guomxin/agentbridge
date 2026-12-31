@@ -31,13 +31,13 @@ _PROTECTED = re.compile(
 )
 
 
-def screened_text(value):
-    plain = public_mirror_text(value, maximum=4000)
+def screened_text(value, *, maximum=4000):
+    plain = public_mirror_text(value, maximum=maximum)
     if not plain:
         return None
     normalized = unicodedata.normalize("NFKC", plain)
     if (
-        not public_mirror_text(" ".join(normalized.split()), maximum=4000)
+        not public_mirror_text(" ".join(normalized.split()), maximum=maximum)
         or _PROTECTED.search(normalized)
         or _PROTECTED.search("".join(normalized.split()))
         or any(unicodedata.category(c) in {"Cf", "Cs"} for c in normalized)

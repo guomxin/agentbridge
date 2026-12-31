@@ -1,4 +1,4 @@
-"""One signed selection of presented results, one local-only continuation."""
+"""One signed selection, one continuation limited to the purpose the owner accepted."""
 import json
 import time
 from uuid import uuid4
@@ -14,7 +14,8 @@ SOURCES = OA_SOURCES | {"inspect_material"}
 def capture(db, row, view, selected, selection, options):
     target = view["confirmedItem"]
     if (row["channel"] != "web" or not view.get("page") or view.get("window")
-            or selection != "reply" or options["turnLimits"] != {"noFetch": True, "noSend": True}
+            or selection != "reply" or options["turnLimits"] not in (
+                {"noFetch": True, "noSend": True}, {"noSend": True})
             or not isinstance(target, list) or len(target) != 2 or not isinstance(target[0], str)
             or type(target[1]) is not int or not 0 < target[1] < 2**53):
         conv.changed()
@@ -78,8 +79,16 @@ def bind(db, service, row, audience):
     compaction.inherit(db, row["id"], parent, exact=True)
 
 
-def local(tools):
-    return [t for t in tools if t["name"] in ("list_results", "read_result")]
+def permitted_tools(tools, value, limits):
+    # The client can narrow a release, but cannot enable reads on its own.
+    allowed = {"list_results", "read_result"}
+    if not limits.get("noFetch"):
+        from . import conversation_tool_analysis as analysis, conversation_tool_materials as materials
+        if value["source"] != materials.INSPECT or not value.get("materialReads") or not limits.get("noSend"):
+            raise PermissionError
+        allowed |= catalog.NAVIGATION | {analysis.KEY}
+        allowed.update(set(materials._reads(tools)).intersection(value["materialReads"]))
+    return [t for t in tools if t["name"] in allowed]
 
 
 def check(db, service, row, target, token, route, options):
@@ -315,6 +324,10 @@ def load(db, service, row, state, value):
     )
     if value["source"] == "inspect_material":
         state["view"]["system"] += "\n仅第一份已确认材料的" + answer_requirements
+        if not state["limits"].get("noFetch"):
+            state["view"]["system"] += (
+                "\n本人允许本轮按原题只读联查。可从所选材料归纳检索词、换词或来源、读取原文核对。"
+                "请区分材料、目录摘要与原文证据，注明原件位置与缺口。不得外发、写入或扩大材料范围。")
         if "materials" not in state["private"] or not materials.present(db, service, row, state):
             raise PermissionError
         return

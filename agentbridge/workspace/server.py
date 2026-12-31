@@ -360,7 +360,13 @@ def create_workspace_http_server(
                         offset = _query_value(query, "comment_offset") or "0"
                         if not re.fullmatch(r"[0-9]{1,10}", offset):
                             raise DatabaseRejected("INVALID_DATABASE_ARGUMENTS")
-                        result = application.database_original(account, *original_match.groups(), comment_offset=int(offset))
+                        anchor = _query_value(query, "comment_anchor")
+                        revision = _query_value(query, "source_revision")
+                        if revision is not None and not re.fullmatch(r"[1-9][0-9]{0,15}", revision):
+                            raise DatabaseRejected("INVALID_DATABASE_ARGUMENTS")
+                        result = application.database_original(account, *original_match.groups(),
+                                                               source_revision=int(revision) if revision else None,
+                                                               comment_offset=int(offset), comment_anchor=anchor)
                         if application.session(self._cookie(SESSION_COOKIE)) is None:
                             self._json(401, {'error': {'code': 'AUTH_REQUIRED'}})
                             return

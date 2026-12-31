@@ -25,6 +25,7 @@ MAX_PAGES = 60
 MAX_EDGE = 1600
 MAX_RENDER = 1_048_576
 MAX_CHARS = 4000
+MAX_TEXT_LINE = 24_000
 MAX_REGIONS = 250
 FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "application/pdf": "PDF"}
 VERSION = "local-page/3:pdfium-5.15.2:pillow-13.0.0:rapidocr-3.10.1:ort-1.32.0"
@@ -342,7 +343,8 @@ def _text(value, method, lines, size):
     value = value.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not value:
         raise Refuse("empty")
-    if len(value) > MAX_CHARS or len(value.encode()) > 12000:
+    limit = MAX_TEXT_LINE if method == "utf8" else MAX_CHARS
+    if len(value) > limit or len(value.encode()) > 3 * limit:
         raise Refuse("length")
     if any(ord(c) < 32 and c not in "\n\t" for c in value) or "\ufffd" in value:
         raise Refuse("unclear")
@@ -366,14 +368,18 @@ def _plain(raw, page, operation):
             or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]", value)):
         raise Refuse("invalid")
     # Never split a field, number or credential across page boundaries.
+    # A long physical line occupies its own page. Preserve the old total
+    # resource ceiling even if every line is longer than a normal page.
+    if len(value) > MAX_CHARS * MAX_PAGES or len(value.encode()) > 12000 * MAX_PAGES:
+        raise Refuse("text_length")
     pages = []
     lines = []
     length = size = 0
     for line in io.StringIO(value):
         count = len(line.encode())
-        if len(line) > MAX_CHARS or count > 12000:
+        if len(line.rstrip("\n")) > MAX_TEXT_LINE or count - int(line.endswith("\n")) > 3 * MAX_TEXT_LINE:
             raise Refuse("text_length")
-        if length + len(line) > MAX_CHARS or size + count > 12000:
+        if lines and (length + len(line) > MAX_CHARS or size + count > 12000):
             pages.append("".join(lines))
             if len(pages) >= MAX_PAGES:
                 raise Refuse("text_length")

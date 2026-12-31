@@ -314,7 +314,8 @@ def _available(key, limits):
     local, preview, no_send = (limits.get(k) for k in ("noFetch", "previewOnly", "noSend"))
     if limits.get("noHistory") and key in {"read_context", "propose_memory", "agentbridge_interaction_get",
                                           "agentbridge_task_cancel", "agentbridge_task_plan_get",
-                                          "agentbridge_task_plan_cancel"}:
+                                          "agentbridge_task_plan_cancel", "agentbridge_task_plan_selection_preview",
+                                          "agentbridge_task_plan_selection_prepare"}:
         return False
     if key in ("draft_document", "propose_memory"):
         return not preview
@@ -325,7 +326,7 @@ def _available(key, limits):
     if local or preview or no_send:
         if key in FILE_KEYS or key.endswith("_session_login"):
             return False
-        if key == "agentbridge_task_plan_prepare":
+        if key in {"agentbridge_task_plan_prepare", "agentbridge_task_plan_selection_prepare"}:
             return False
         if local or preview:
             if key in {"agentbridge_task_cancel", "agentbridge_task_plan_cancel"}:
@@ -351,6 +352,12 @@ def definitions(service, subject, token, route, *, limits=None):
         entry = tools[position] = deepcopy(tools[position])
         entry["parameters"]["properties"]["offset"] = dict(type="integer", minimum=0)
         entry["description"] += "保持筛选条件，使用 nextOffset 翻页。"
+        for i, tool in enumerate(tools):
+            if tool["name"] in (CATALOG, DETAIL):
+                spec = tools[i] = deepcopy(tool)
+                spec["parameters"]["properties"]["source_id"] = _TEXT
+                spec["description"] += ("可按有权来源筛选。" if tool["name"] == CATALOG else
+                                        "用 display=list 列出该助手可选来源，按原题继续时用 search_context 的 source_id 或 displayPosition。")
     if route.get("yuque") and not limits.get("noFetch"):
         from . import conversation_tool_yuque
         tools.extend(conversation_tool_yuque.definitions(service, subject, token))
@@ -463,6 +470,9 @@ def preflight(service, token, row, state, calls):
             links.mapping(state, args)
             if state.get("choice"):
                 return state["choice"]["scope"]
+        if key == "yuque_document_read" and "resultRef" in args:
+            from . import conversation_tool_yuque
+            conversation_tool_yuque.origin(state, args)
         if name in ("platform", "yuque"):
             continue
         adapter = _adapter_for_key(key)
@@ -516,12 +526,18 @@ def validate(tools, key, args):
         raise ValueError
     if key == "send_original" or key == "inspect_material" and "selections" in tools[key]["parameters"]["properties"]:
         from . import conversation_tool_materials
+        if args.keys() - tools[key]["parameters"]["properties"].keys():
+            raise ValueError
         return conversation_tool_materials.validate(key, args)
     if key == "inspect_material":
         from . import conversation_media_lookup
         return conversation_media_lookup.validate_inspect(args)
     if key.startswith("yuque_"):
         from . import conversation_tool_yuque
+        if key == "yuque_document_read" and "resultRef" in args:
+            if "resultRef" not in tools[key]["parameters"]["properties"] or not isinstance(args["resultRef"], str):
+                raise ValueError
+            args = {k: v for k, v in args.items() if k != "resultRef"}
         conversation_tool_yuque.validate(key, args)
         return
     if key == "analyze_results":
@@ -659,6 +675,8 @@ def _execute(service, host, token, row, state, key, args, call_id, check_current
         )
     if key.startswith("yuque_"):
         from . import conversation_tool_yuque
+        if key == "yuque_document_read" and "resultRef" in args:
+            return conversation_tool_yuque.read_original(service, host, token, row, state, args, call_id)
         return conversation_tool_yuque.execute(service, host, token, row, key, args, call_id)
     if domain(key) == "database":
         return _adapter("database").execute(service, host, token, row, state, key, args, call_id,
@@ -698,19 +716,34 @@ def _execute(service, host, token, row, state, key, args, call_id, check_current
                                           if any(domain(k) == name for k in tools)]}
     if key not in (CATALOG, DETAIL):
         raise PermissionError
-    entries = skills.shared_catalog(service, subject)["items"]
+    directory = skills.shared_catalog(service, subject, args["skill_id"] if key == DETAIL else None)
+    entries = directory["items"]
+    if source := args.get("source_id"):
+        entries = [i for i in entries if any(source in m["sources"] for m in i["profiles"].values())]
     projected = [dict(id=i["id"], name=public_mirror_text(i["name"]) or i["id"],
                       version=i["version"], profiles=sorted(i["profiles"]))
                  for i in entries]
+    if state["route"].get("autonomy"):
+        for entry, item in zip(entries, projected, strict=True):
+            candidates = skills.method_sources(entry, directory["source_names"], source_id=source)
+            if candidates:
+                item["sources"] = candidates
     if key == CATALOG:
         return {"items": projected}
     for entry, item in zip(entries, projected, strict=True):
         if (item["id"] == args["skill_id"] and args.get("version", item["version"]) == item["version"]
                 and ("profile" not in args or args["profile"] in item["profiles"])):
-            return dict(item=item, description=public_mirror_text(entry["description"]) or "",
-                        modes=[dict(profile=name, description=public_mirror_text(mode.get("description")) or "",
-                                    needsSource=bool(mode.get("needs_source")), sourceCount=len(mode.get("sources") or []))
-                               for name, mode in entry["profiles"].items() if args.get("profile", name) == name])
+            modes = [dict(profile=name, description=public_mirror_text(mode.get("description")) or "",
+                          needsSource=bool(mode.get("needs_source") and not source),
+                          sourceCount=len(mode.get("sources") or []))
+                     for name, mode in entry["profiles"].items() if args.get("profile", name) == name
+                     and (not source or source in mode["sources"])]
+            if not modes:
+                raise ValueError
+            detail = dict(item=item, description=public_mirror_text(entry["description"]) or "", modes=modes)
+            if "sources" in item:
+                detail["items"] = [s for s in item["sources"] if s["profile"] == args.get("profile", s["profile"])]
+            return detail
     raise ValueError
 
 

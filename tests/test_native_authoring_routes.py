@@ -42,7 +42,7 @@ def _origin(route, channel):
     return dict(subject=OWNER, id=uuid4().hex, channel=channel, endpoint=endpoint)
 
 
-def _start(route, channel, monkeypatch, text, **options):
+def _start(route, channel, monkeypatch, text, *, sequence=None, **options):
     service = route.service
     host, token = route.context, route.state["identity"]["token_id"]
     web, tg = _origin(route, "web")["endpoint"], route.state["endpoint_id"]
@@ -64,7 +64,7 @@ def _start(route, channel, monkeypatch, text, **options):
         if channel == "web":
             turns._enqueue(db, OWNER, cid, routes, web, request, turns._hash(text), text)
         else:
-            request = f"tg:{endpoint['key'][9:]}:{100+2*len(route.calls)}"
+            request = f"tg:{endpoint['key'][9:]}:{sequence or 100+2*len(route.calls)}"
     rule = dict(host=route.host, instance=host["hostInstanceId"], version=host["hostVersion"],
                 channel=channel, **options, **ROUTE)
     monkeypatch.setenv(catalog.ROUTES, json.dumps(dict(version=2, subjects=[OWNER], routes=[rule])))
@@ -128,6 +128,100 @@ def test_revocation_during_bound_trial_discards_output(route, monkeypatch):
     assert rejected["state"] == "unknown" and not rejected["result"]
     draft = route.service.skill_authoring.get(OWNER, route.data["draft_id"])
     assert len(route.calls) == 1 and draft["tests"][0]["output"] is None
+
+
+def _personal_action(route, monkeypatch, sequence, prompt, action, args, *, reads=(), confirm=False,
+                     channel="telegram"):
+    op, view = _start(route, channel, monkeypatch, prompt, sequence=sequence,
+                      authoring=True, authoringManage=True, autonomy=True)
+    for key, params in [*reads, (action, args)]:
+        call = dict(key=key, args=params, nativeId=uuid4().hex, callId=uuid4().hex)
+        request = dict(**_checked(op, view), batchId=uuid4().hex, calls=[call])
+        view = op("toolStep", **request)
+        assert view["mode"] == "continue" and view == op("toolStatus", **request)
+        result = json.loads(view["toolSession"]["groups"][-1]["results"][0]["content"])
+        if key != action or not confirm:
+            assert result["status"] == "succeeded"
+    answer = "请核对本次提议。" if confirm else "已核对当前结果。"
+    assert op("finish", **_checked(op, view), answer=answer)["allowed"]
+    if channel == "telegram":
+        proof = dict(answerHash=turns._hash(answer), presentationVersion=3)
+        delivery = op("deliver", **proof)
+        assert delivery["allowed"]
+        assert op("present", **proof, partCount=1, complete=True, messageIds=[sequence + 1],
+                  displayHash=delivery["displayHash"])["allowed"]
+    if not confirm:
+        return result["result"]
+    assert result["status"] == "confirmation_required" and not result["executed"]
+    (_, body), = present(route.service, OWNER)
+    receipt = post(route.service, OWNER, body, decision="confirm")
+    assert receipt["state"] == "completed" and receipt["result"]["status"] == "succeeded"
+    return receipt["result"]["result"]
+
+
+def test_original_private_authoring_actions_use_the_paired_origin(route, monkeypatch):
+    """Exercise all eight original private actions, with separate real workspace owner decisions."""
+    from tests.test_native_authoring import PROPOSAL
+
+    def action(sequence, prompt, key, **kwargs):
+        return _personal_action(route, monkeypatch, sequence, prompt, key, **kwargs)
+
+    saved = action(100, "新建合成草稿", drafts.SAVE, args=dict(proposal=PROPOSAL), confirm=True)
+    item = dict(draft_id=saved["draft_id"])
+    mine = dict(**item, expected_revision=1)
+    listing = action(102, "查我的草稿", drafts.LIST, args={})
+    assert saved["draft_id"] in {d["draft_id"] for d in listing["items"]}
+    read = action(104, "查看刚才这份", drafts.GET, args=item)
+    assert read["revision"] == 1 and read["instructions"] == PROPOSAL["instructions"]
+    sample = dict(profile="use", prompt="合成样例")
+    trial = action(106, "试用这个修订", drafts.SAMPLE, args=dict(**mine, **sample), confirm=True)
+    assert trial["output"] == "完成"
+    tests = route.service.skill_authoring.get(OWNER, saved["draft_id"])["tests"]
+    assert len(tests) == 1 and tests[0]["status"] == "reported" and tests[0]["output"] == "完成"
+    job = action(108, "评测这个修订", drafts.EVALUATE,
+                 args=dict(**mine, cases=[dict(**sample, contains=["完成"])]), confirm=True)
+    route.run()
+    report = action(110, "核对评测进度", drafts.JOBS, args=dict(job_id=job["job_id"]))
+    assert report["evaluation"]["passed"] and {c["host"] for c in route.calls} == {route.host}
+    checked = action(112, "检查送审条件", drafts.INSPECT, args=item)
+    assert checked["expected_report_job_id"] == job["job_id"]
+    sent = action(114, "送审，限本人", drafts.SUBMIT, reads=[(drafts.INSPECT, item)],
+                  args=dict(**mine, expected_report_job_id=job["job_id"], reason="合成验收"), confirm=True)
+    assert sent["status"] == "submitted" and not sent["published"]
+
+
+def test_private_generation_progress_on_web_cancel_and_discard_late_result(route, monkeypatch):
+    from agentbridge.core import conversation_tool_evaluations as jobs
+    from tests.test_native_authoring import PROPOSAL
+    from tests.test_native_evaluations import MATERIAL
+
+    service = route.service
+    bench = service.skill_authoring.workbench
+    before = service.skill_authoring.list(OWNER)
+    queued = _personal_action(route, monkeypatch, 100, "生成助手草稿", jobs.GENERATE,
+                              dict(material=MATERIAL), confirm=True)
+    assert queued["state"] == "queued"
+    identity = dict(job_id=queued["job_id"])
+    calls = []
+
+    def complete(owner, binding, system, prompt):
+        assert owner == OWNER and binding["telegram_origin"]["host"] == route.host
+        calls.append(1)
+        for n in range(2):
+            job = _personal_action(route, monkeypatch, 102 + n, "只查原作业", drafts.JOBS, identity, channel="web")
+            assert job["state"] == "running"
+        canceled = _personal_action(route, monkeypatch, 106, "取消原作业", jobs.CANCEL,
+                                    identity, reads=[(drafts.JOBS, identity)], confirm=True)
+        assert canceled["state"] == "canceled"
+        calls.append(2)
+        return dict(text=json.dumps(dict(kind="method", proposal=PROPOSAL)))
+
+    assert bench.run_once(None, bound_completion=complete)
+    assert calls == [1, 2]
+    assert not bench.run_once(None, bound_completion=complete)
+    job = _personal_action(route, monkeypatch, 108, "核对取消结果", drafts.JOBS, identity)
+    assert job["state"] == "canceled" and job["attempts"] == 1 and "generated" not in job
+    assert service.skill_authoring.list(OWNER) == before
 
 
 @pytest.mark.parametrize("channel", ("web", "telegram"))

@@ -624,11 +624,15 @@ export function createConversations({document, $, state, api, getScope, reload, 
         return b;
       }
       const choices = [];
+      const continueLabel = item.internalRead ? "按原题只读联查" : "整理本次确认结果";
       const lock = decisionKey(ticket, item);
       const readKey = actionId + ":" + (item.state === "waiting" ? revision + 2 : revision);
       const composing = () => turn.hasDraft() || state.composerAttachments?.length || state.composerSkillChoice
         || state.composerSkillTrial || state.turnNeedsReview;
       function summarize(context) {
+        if (item.internalRead === true)
+          return executeChatMessage("我已确认材料和本次内部只读联查。请按原题核对并答复，不外发、不写入。",
+            undefined, [], undefined, undefined, undefined, undefined, undefined, context, undefined, true);
         return executeChatMessage("我已完成确认。请根据本次确认的结果逐项完成原问题中的答复要求，包括计算、格式和后续内容。不要重复发起同一查询或执行其他操作。",
           undefined, [], undefined, undefined, undefined, undefined, undefined, context);
       }
@@ -728,17 +732,17 @@ export function createConversations({document, $, state, api, getScope, reload, 
           }
           if (autoContext) {
             if (composing()) {
-              toast("已保留输入内容。请处理草稿后，在原确认项点击“整理本次确认结果”。");
+              toast(`已保留输入内容。请处理草稿后，在原确认项点击“${continueLabel}”。`);
               return;
             }
             return summarize(autoContext);
           }
           if (scope.current() && state.conversation?.activeId === activeId)
-            toast("已确认，但未取得最新展示回执。刷新后请在原确认项点击“整理本次确认结果”。", true);
+            toast(`已确认，但未取得最新展示回执。刷新后请在原确认项点击“${continueLabel}”。`, true);
         }
       }
       if (!expired && item.state === "completed" && kind === "confirm" && item.canSummarize === true) {
-        choices.push(button("整理本次确认结果", () => decide("summarize")));
+        choices.push(button(continueLabel, () => decide("summarize")));
         if (!historyPage && item.resumeAnswer === true) queueMicrotask(() => {
           if (!current() || document.hidden || handledReads.has(readKey) || receiptReads ||
               state.activeStreams.size || state.hostBlocked || state.conversationSwitching ||
@@ -753,7 +757,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
           button(card.label, b => openCard({task, seq:message.seq}, b, control), true);
         if (kind === "confirm" || kind === "cancellation" && task?.canCancel) {
           choices.push(button(kind === "confirm" ? (item.oaRead ?
-            (progress?.pending > 1 ? "确认读取此项" : "确认读取并整理") : "确认执行") : "确认取消原任务", () => decide("confirm"), true),
+            (progress?.pending > 1 ? "确认读取此项" : "确认读取并整理") :
+            item.internalRead ? "确认材料并只读联查" : "确认执行") : "确认取消原任务", () => decide("confirm"), true),
             button(kind === "confirm" ? "拒绝" : "保留原任务", () => decide("reject")));
         } else if (kind === "card" && task?.canCancel) {
           choices.push(button("取消原任务", () => decide("confirm")));
@@ -833,7 +838,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const use = message.role === "assistant" && message.skillUse;
       const skillKey = use ? use.event_id + "/" + (use.feedback?.receipt?.feedback_id || "") : "";
       const timeline = "shared:" + state.conversation.activeId + ":" + selected().epoch + ":" + message.seq + ":" + (message.readOnlyHistory ? message.text : "") + JSON.stringify([origins,message.oaRows]) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + skillKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.card, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
-      const key = message.items ? timeline + JSON.stringify([state.conversation.revision, message.items]) : timeline;
+      const key = (message.items ? timeline + JSON.stringify([state.conversation.revision, message.items]) : timeline)
+        + (message.databaseOriginals ? JSON.stringify(message.databaseOriginals) : "");
       keys.add(key);
       if (refreshedDecisions?.size && message.items?.some(item =>
           refreshedDecisions.has(decisionKey(message.seq / 2, item)))) releaseNode(key);
@@ -865,6 +871,29 @@ export function createConversations({document, $, state, api, getScope, reload, 
           if (release) feedback.set(key, release);
         }
         if (message.oaRows) appendSelection(node,message.oaRows);
+        if (message.role === "assistant" && message.databaseOriginals?.length) {
+          const details = document.createElement("details");
+          const summary = document.createElement("summary");
+          summary.textContent = `查看数据库原文（${message.databaseOriginals.length} 项）`;
+          details.append(summary);
+          for (const item of message.databaseOriginals) {
+            if (!/^[a-z][a-z0-9_-]{0,63}$/.test(item.source) || !/^\d{1,19}$/.test(item.log)
+                || !Number.isSafeInteger(item.sourceRevision) || item.sourceRevision < 1
+                || !/^[a-f0-9]{64}$/.test(item.revision)) continue;
+            const link = document.createElement("a");
+            const comment = /^\d{1,19}$/.test(item.comment) && /^[a-f0-9]{64}$/.test(item.commentRevision);
+            link.href = `/database/logs/${item.source}/${item.log}?revision=${item.revision}`
+              + `&source_revision=${item.sourceRevision}`
+              + (comment ? `&comment_revision=${item.commentRevision}#comment-${item.comment}` : "");
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = `${item.source} · ${item.label} · ${comment ? "评论 " + item.comment : "日志 " + item.log}`;
+            const line = document.createElement("p");
+            line.append(link);
+            details.append(line);
+          }
+          if (details.children.length > 1) node.append(details);
+        }
         for (const origin of origins) {
           const button = document.createElement("button");
           button.type = "button";

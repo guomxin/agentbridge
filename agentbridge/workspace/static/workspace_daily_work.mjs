@@ -34,12 +34,20 @@ export function renderDailyWork({report, body, selection, date, read, results, r
   const actions = el("div", "work-actions");
   const note = el("p", "");
   note.setAttribute("role", "status");
-  const preview = button("生成日志草稿", "primary", generate);
+  const preview = button("生成日志草稿", "primary", () => generate(false));
+  const handoff = button("带到统一会话", "secondary", () => generate(true));
+  const logDate = el("input", "");
+  logDate.type = "date";
+  logDate.value = body.date;
+  logDate.setAttribute("aria-label", "填报日期");
+  const label = el("label", "day-controls", "填报日期");
+  label.append(logDate);
+  logDate.addEventListener("change", clearPreview);
   const draft = el("section", "work-preview");
-  actions.append(note, preview);
+  actions.append(label, note, preview, handoff);
 
   function update() {
-    preview.disabled = !selected.size;
+    handoff.disabled = preview.disabled = !selected.size || !logDate.value;
     note.textContent = selected.size ? `已确认补充 ${selected.size} 项，最多选 20 项。预览不会保存或提交日志。` :
       "请逐项勾选确需补充的工作。对内容相似的事项，先核对已有日志。";
   }
@@ -52,6 +60,9 @@ export function renderDailyWork({report, body, selection, date, read, results, r
     }
     if (input.checked) selected.add(ref);
     else selected.delete(ref);
+    clearPreview();
+  }
+  function clearPreview() {
     read.replace("preview").dispose();
     draft.replaceChildren();
     update();
@@ -99,29 +110,35 @@ export function renderDailyWork({report, body, selection, date, read, results, r
       "未能核实全部来源，暂不能生成草稿。请检查连接和权限后重新汇总。"));
   }
 
-  async function generate() {
-    if (preview.disabled || !current()) return;
+  async function generate(share) {
+    if ((share ? handoff : preview).disabled || !current()) return;
     const scope = read.replace("preview");
     const payload = {...body, snapshot, refs:[...selected]};
-    preview.disabled = true;
+    if (logDate.value !== body.date) payload.logDate = logDate.value;
+    handoff.disabled = preview.disabled = true;
+    draft.replaceChildren();
     note.textContent = "正在核对来源并生成日志草稿…";
     try {
-      const result = await request("/api/daily-work", scope, {method:"POST", csrf:true, timeoutMs:30000, body:payload});
+      const result = await request("/api/daily-work", scope, {method:"POST", csrf:true, timeoutMs:30000,
+        body:share ? {...payload, handoff:true} : payload});
       if (!scope.current() || !current()) return;
       if (result.readOnly !== true || result.date !== body.date || result.snapshot !== snapshot ||
+          (result.logDate || body.date) !== logDate.value || (share && !result.sharedSelection) ||
           typeof result.draft !== "string" || !result.draft.trim()) throw new Error();
-      note.textContent = `已选 ${selected.size} 项。更改选择会清除本次预览。`;
+      handoff.disabled = share;
+      note.textContent = share ? "已保留这次勾选。汇总有效期内，可在本人已配对的统一会话中说“预览工作台勾选的日志草稿”。" :
+        `已选 ${selected.size} 项。更改选择会清除本次预览。`;
       showDraft(result, scope, payload);
     } catch (error) {
       if (!scope.current() || isCancellation(error)) return;
       if (error.status === 409 || error.status === 403) return stop("汇总或权限已变化，请重新汇总工作。");
-      preview.disabled = false;
+      handoff.disabled = preview.disabled = false;
       note.textContent = error.status === 400 ? "所选事项无效或草稿过长，请减少所选事项。" : "无法生成草稿，请核对来源后重试。";
     }
   }
 
   function showDraft(result, scope, payload) {
-    const heading = el("h4", "", body.date + " · 工作日志草稿");
+    const heading = el("h4", "", logDate.value + " · 工作日志草稿");
     const content = el("textarea", "");
     content.readOnly = true;
     content.value = result.draft;
@@ -148,6 +165,7 @@ export function renderDailyWork({report, body, selection, date, read, results, r
       const prepare = button("进入填写卡", "primary", async () => {
         if (preparing || !scope.current() || !current()) return;
         preparing = prepare.disabled = true;
+        logDate.disabled = handoff.disabled = true;
         for (const input of inputs) input.disabled = true;
         hint.textContent = "正在准备填写卡，尚未提交日志…";
         try {

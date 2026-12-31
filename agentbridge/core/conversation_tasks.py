@@ -446,11 +446,13 @@ def _existing_log(db, service, row, request, signature):
 
 def _new_log(service, subject, host, token, claim, request, item, today, still_active):
     row = claim.row
-    from .conversations import digest
-
     profile, day = request["profile"], request["log_date"]
     action_id = getattr(claim, "action_id", None)
-    signature = digest(day, request["collections"], request.get("hours"), request.get("project"))
+    steps = request.get("proposal", {}).get("steps", [])
+    reads = [s.get("arguments", {}) for s in steps[:-3]]
+    selection = steps[-2].get("arguments", {}).get("confirmedSelection") if steps else None
+    signature = worklog.log_signature(day, request["collections"], request.get("hours"), request.get("project"),
+                                      reads, selection)
     _authorize(
         service,
         subject,
@@ -460,7 +462,10 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
     with store_transaction(service.tasks) as db:
         _active(db, claim)
         if action_id:
-            if work_log_guard.conflict(db, subject, day):
+            if work_log_guard.conflict(db, subject, day) or db.execute(
+                    """SELECT 1 FROM conversation_business_tasks b JOIN agent_tasks t ON t.task_id=b.task_id
+                       WHERE b.subject=? AND b.kind='fill' AND b.log_date=? AND b.request_hash=?
+                         AND t.status='succeeded'""", (subject, day, signature)).fetchone():
                 return dict(status="conflict", result=dict(cardPrepared=False, submitted=False))
         elif prior := _existing_log(db, service, row, request, signature):
             return prior
@@ -557,6 +562,15 @@ def _new_log(service, subject, host, token, claim, request, item, today, still_a
     if action_id:
         with store_transaction(service.tasks) as db:
             _active(db, claim)
+            plan = service.task_plans.get_for_task(parent_task_id=tid, user_subject=subject)
+            if plan and not plan.get("commit_operation_id"):
+                empty = worklog.empty_work_log_outcome(plan)
+                if empty:
+                    return dict(status="succeeded", result=dict(cardPrepared=False, submitted=False,
+                                sourceComplete=True, message=empty["message"]))
+                if plan["effect_outcome"] == "source_incomplete" or plan["terminal_reason"] == "LOG_SELECTION_CHANGED":
+                    return dict(status="partial", result=dict(cardPrepared=False, submitted=False,
+                                sourceComplete=False, message="来源未查全或原勾选已变化，请重新核对。未生成填写卡。"))
             bind_card(db, action_id, tid)
         return dict(status="succeeded", result=dict(cardPrepared=True, submitted=False))
     return _reply(service, claim, tid)

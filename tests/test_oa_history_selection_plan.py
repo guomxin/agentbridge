@@ -231,3 +231,30 @@ def test_selection_projection_is_explicitly_public_and_schema_closed(selected_pl
     with pytest.raises(TransformRejected) as rejected:
         case.service.transforms.invoke(OA_HISTORY_REPORT, {"report": untrusted})
     assert rejected.value.code == "TRANSFORM_INPUT_INVALID"
+
+
+def test_conversation_plan_get_reads_selected_report_tail_without_continuation(selected_plan):
+    from agentbridge.core.conversation_plan_results import read_saved
+    case = selected_plan
+    case.rows[6]["initiated_at"] = "2026-07-02T09:00:00+08:00"
+    case.rows[7]["initiated_at"] = "2026-07-03T09:00:00+08:00"
+    plan = proposal(selection={**SELECTION, "count": 3})
+    plan["steps"][0]["arguments"]["limit"] = 1
+    _, stored = start(case, plan=plan)
+    reads = (list(case.pages), list(case.details))
+    view = case.service.get_task_plan(user_subject="user-a", plan_id=stored["plan_id"])["plan"]
+    def page(**kwargs):
+        return read_saved(case.service, "user-a", view, dict(view="report", **kwargs))
+
+    first = page()
+    assert first["total"] == 3 and first["sourceComplete"] and first["nextOffset"] == 1
+    pages = [first]
+    while pages[-1]["nextOffset"] is not None:
+        pages.append(page(offset=pages[-1]["nextOffset"], result_version=first["result_version"]))
+    assert [p["items"][0]["initiated_at"] for p in pages] == [case.rows[i]["initiated_at"] for i in (5,7,6)]
+    assert not any(private in str(pages) for private in ("query_id", "target_ref", "cursor", "affair_id", "operationId"))
+    assert page(offset=3, result_version=first["result_version"])["reason"] == "report_page_missing"
+    assert page(offset=1, result_version="2"*64)["reason"] == "result_version_changed"
+    case.service.oa_history_queries.clock = lambda: datetime.now(timezone.utc) + timedelta(hours=1)
+    assert page()["reason"] == "OA_HISTORY_QUERY_EXPIRED"
+    assert reads == (case.pages, case.details)

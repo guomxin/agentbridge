@@ -137,6 +137,10 @@ def can_receive(db, tid, audience):
                 JOIN conversation_turn_contexts c ON c.turn=p.source, json_each(c.options,'$.resultSource.keys') k
                 WHERE p.turn=?""", (tid,))):
             return False
+        if not audience.get("freeSql") and db.execute("""SELECT 1 FROM conversation_provenance p
+                JOIN conversation_turn_contexts c ON c.turn=p.source, json_each(c.options,'$.resultSource.sources') s
+                WHERE p.turn=? AND json_extract(s.value,'$[1]')='database.free.read' LIMIT 1""", (tid,)).fetchone():
+            return False
         for source, stamp in protected(db, tid):
             linked = dependencies(db, source)
             if audience.get("autonomy"):
@@ -235,7 +239,9 @@ def remember(db, service, tid, step, ordinal, result):
     """Only the locator of an actually read document survives, never the request or its body."""
     doc = result["document"]
     book = doc.get("book") or {}
-    source = {k: doc[k] for k in ("id", "slug", "title", "updatedAt") if k in doc}
+    source = {k: doc[k] for k in ("id", "slug", "title", "updatedAt", "contentUpdatedAt") if k in doc}
+    if "rowOffset" in result:
+        source["rowOffset"] = result["rowOffset"]
     source["book"] = {k: book[k] for k in ("id", "slug", "name") if k in book}
     source["truncated"] = result.get("truncated", False)
     data = seal(service, f"source/{tid}/{step}/{ordinal}", source)

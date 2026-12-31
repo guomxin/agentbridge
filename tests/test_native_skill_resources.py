@@ -6,6 +6,7 @@ import pytest
 from agentbridge.core import conversation_tool_catalog as catalog, conversation_tool_skill_resources as methods
 from tests.support.native_tool_scenarios import OWNER, workspace
 from tests.test_native_tool_protocol import Host
+from tests.test_workspace_skill_management import author, approve, draft, submit, PROPOSAL
 
 
 @pytest.fixture
@@ -102,3 +103,70 @@ def test_paged_selection_and_pinned_version(client):
     assert result["result"]["steps"][0]["version"] == version
     with pytest.raises(ValueError):
         methods.preflight(client.service, OWNER, {}, methods.COMPOSITION, {"steps": [dict(part, version="obsolete")]})
+
+
+def test_composition_checks_mode_and_source_without_launching(tmp_path, monkeypatch):
+    from agentbridge.database.independent import IndependentDatabase
+    from tests.database_fixtures import configured_source
+    from tests.test_native_database_tools import DIRECTORY, QUERY, SID
+
+    with workspace(tmp_path) as lab:
+        host = Host(lab, monkeypatch)
+        sid, profile = "log-review", "review"
+        store, config = host.service.skills, "user:" + OWNER
+        store.save(config, {sid: dict(profiles=[profile])}, expected_revision=store.config(config)["revision"],
+                   actor=OWNER, reason="合成来源")
+        grants = IndependentDatabase(host.service.home).grants
+        configured_source(host.service.home, "alpha")
+        for source in ("alpha", SID):
+            grants.set(OWNER, [DIRECTORY, QUERY], source_id=source)
+        host.rule.update(authoring=True, autonomy=True)
+        monkeypatch.setenv(catalog.ROUTES, json.dumps([host.rule]))
+        host.open("预检日志复核组合，不执行")
+        out, = host.call((methods.DISCOVER, dict(skill_id=sid)))
+        entry, = out["result"]["items"]
+        mode, = entry["profiles"]
+        assert mode["dependencies"]["needs_source"] and mode["sources"] == ["alpha", SID]
+        step = dict(skill_id=sid, profile=profile, input="输入", output="结论", version=entry["version"])
+        missing, = host.call((methods.COMPOSITION, dict(steps=[step])))
+        assert not missing["result"]["available"]
+        out, = host.call((methods.COMPOSITION, dict(steps=[dict(step, source_id=SID)])))
+        plan = out["result"]
+        assert plan["available"] and not plan["started"] and plan["steps"][0]["source_id"] == SID
+        assert not host.rows("SELECT 1 FROM task_plans")
+        with pytest.raises(PermissionError):
+            methods.preflight(host.service, OWNER, dict(route=dict(autonomy=True)),
+                              methods.COMPOSITION, dict(steps=[dict(step, source_id="unauthorized")]))
+
+
+def test_custom_method_needs_publication_assignment_and_current_reviewed_mode(author):
+    from agentbridge.core import conversation_skills as skills
+
+    service, owner = author.service, "alice"
+    proposal = dict(PROPOSAL, profiles={"use": {}, "review": {}, "private": {}},
+                    references={"references/check.md": "引用本版"},
+                    required_resources={"use": [], "review": ["references/check.md"], "private": []})
+    target = draft(author, proposal=proposal)
+    sid = author.get(owner, target["draft_id"])["skill_id"]
+    with pytest.raises(ValueError):
+        skills.shared_catalog(service, owner, sid)
+    approve(author, submit(author, target, profiles=("use", "review")))
+    item, = skills.shared_catalog(service, owner, sid)["items"]
+    assert set(item["profiles"]) == {"use", "review"}
+    with pytest.raises(ValueError):
+        skills.shared_catalog(service, "bob", sid)
+    with pytest.raises(ValueError):
+        skills.method_reference(service, owner, "pi", "turn", sid)
+    with pytest.raises(ValueError):
+        skills.method_reference(service, owner, "pi", "turn", sid, profile="private")
+    proof, guide = skills.method_reference(service, owner, "pi", "turn", sid, profile="use")
+    assert guide["version"] == item["version"] and "引用本版" not in guide["content"]
+    bundle = service.skills.available_item(owner, sid, "use")
+    bundle["manifest"]["profiles"]["use"]["execution"]["capabilities"] = ["oa.workflow.pending.list"]
+    assert skills.preview(service, bundle, ["use"])["use"]["mode"] == "separate"
+    newer = draft(author, proposal=dict(proposal, instructions="用新方法核对周报"), **target)
+    approve(author, submit(author, newer, profiles=("use",)))
+    with pytest.raises(ValueError):
+        skills.method_reference(service, owner, "pi", "turn", sid, profile="use", version=guide["version"])
+    with service.skills._connect() as db:
+        assert not skills.revalidate(service, owner, proof, db=db)

@@ -473,15 +473,26 @@ class IndependentDatabase:
         if latest!=grant or new['revision']!=record['revision']:
             raise DatabaseRejected('DATABASE_AUTHORIZATION_CHANGED')
 
-    def read_original(self, subject, source_id, log_id, *, comment_offset=0):
+    def read_original(self, subject, source_id, log_id, *, comment_offset=0, comment_anchor=None, source_revision=None):
         if type(comment_offset) is not int or not 0 <= comment_offset <= 2147483647:
             raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
+        if comment_anchor is not None:
+            try:
+                if comment_offset:
+                    raise ValueError
+                comment_anchor = positive_id(comment_anchor)
+            except ValueError:
+                raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS') from None
         granted = self.grants.get(subject, source_id)['capabilities']
         capability = next((c for c in ('database.logs.query', 'database.logs.content_analyze') if c in granted), None)
         if capability is None:
             raise DatabaseRejected('DATABASE_CAPABILITY_DENIED')
         include_comments = 'database.comments.analyze' in granted
-        result = self.execute(subject, capability, {'log_id': log_id}, source_id, original=True, include_comments=include_comments, comment_offset=comment_offset)
+        if (comment_anchor is not None or comment_offset) and not include_comments:
+            raise DatabaseRejected('DATABASE_CAPABILITY_DENIED')
+        result = self.execute(subject, capability, {'log_id': log_id}, source_id, original=True,
+                              source_revision=source_revision,
+                              include_comments=include_comments, comment_offset=comment_offset, comment_anchor=comment_anchor)
         if not result['rows']:
             raise DatabaseRejected('DATABASE_LOG_NOT_FOUND')
         from agentbridge.database.content import plain_text
@@ -493,19 +504,24 @@ class IndependentDatabase:
                 'author': c.get('commenter') or c.get('commenter_username'),
                 'created_at': str(c['created_at']) if c.get('created_at') is not None else None,
                 'text': plain_text(c.get('content', '')),
+                'revision': text_revision(c.get('content', '')),
             }
             for c in result.get('original_comments', [])
         ]
-        return {'source_id': source_id, 'source_name':result['source_name'], 'id': str(row['id']), 'author': row.get('fullname') or row.get('username'),
+        return {'source_id': source_id, 'source_revision':result['source_revision'], 'source_name':result['source_name'],
+                'id': str(row['id']), 'author': row.get('fullname') or row.get('username'),
                 'log_date': row['log_date'], 'department': row.get('current_department'),
                 'project': row.get('project'), 'hours': row.get('hours'),
                 'log_type': row.get('type_code'), 'updated_at': row.get('updated_at'),
                 'queried_at': result['queried_at'], 'revision': text_revision(row['content']),
                 'paragraphs': [{'number': i, 'text': text} for i, text in enumerate(plain_text(row['content']).split('\n'), 1)],
                 'comments_visible': include_comments, 'comments': comments,
+                'comment_offset': result.get('comment_offset', 0),
                 'next_comment_offset': result.get('next_comment_offset')}
 
-    def execute(self, subject, capability, arguments, source_id=None, *, original=False, include_comments=False, comment_offset=0, check_report_query=None, read_task_id=None):
+    def execute(self, subject, capability, arguments, source_id=None, *, original=False, include_comments=False,
+                comment_offset=0, comment_anchor=None, check_report_query=None, read_task_id=None, report_columns=None,
+                source_revision=None):
         if source_id is None:
             source_id = self.resolve_omitted_source(subject)
         try:
@@ -515,7 +531,7 @@ class IndependentDatabase:
         if capability in ('database.report.export','database.report.download'):
             from agentbridge.database.reports import Reports
             self.snapshot(subject, 'database.report.export', source_id)
-            reports=Reports(self, check_query=check_report_query)
+            reports=Reports(self, check_query=check_report_query, expected_columns=report_columns)
             return reports.export(subject,source_id,arguments) if capability.endswith('export') else reports.download(subject,source_id,arguments)
         grant=self.grants.authorize(subject,capability,source_id)
         if not _SLOTS.acquire(blocking=False): raise DatabaseRejected('DATABASE_BUSY')
@@ -527,7 +543,8 @@ class IndependentDatabase:
             if not acquired: raise DatabaseRejected('DATABASE_BUSY')
             if original:
                 if set(arguments) != {'log_id'}: raise DatabaseRejected('INVALID_DATABASE_ARGUMENTS')
-                result=self._execute(subject,capability,arguments,grant,source_id,original=True,include_comments=include_comments,comment_offset=comment_offset)
+                result=self._execute(subject,capability,arguments,grant,source_id,original=True,source_revision=source_revision,
+                                     include_comments=include_comments,comment_offset=comment_offset,comment_anchor=comment_anchor)
             else:
                 result=self._execute(subject,capability,arguments,grant,source_id)
             details = {'source_id':source_id, **{k:result[k] for k in ('query_id','sql_sha256','truncated')}}
@@ -543,7 +560,8 @@ class IndependentDatabase:
             if acquired: slot.release()
             _SLOTS.release()
 
-    def _execute(self, subject, capability, arguments, grant, source_id, *, export=False, original=False, include_comments=False, comment_offset=0):
+    def _execute(self, subject, capability, arguments, grant, source_id, *, export=False, original=False,
+                 include_comments=False, comment_offset=0, comment_anchor=None, source_revision=None):
         import psycopg
         from agentbridge.database.sources import (
             _REAL_CONNECT,
@@ -555,6 +573,8 @@ class IndependentDatabase:
         )
         current,record=self.snapshot(subject,capability,source_id)
         if current!=grant: raise DatabaseRejected('DATABASE_AUTHORIZATION_CHANGED')
+        if source_revision is not None and (type(source_revision) is not int or record['revision'] != source_revision):
+            raise DatabaseRejected('DATABASE_AUTHORIZATION_CHANGED')
         sources=self._source_store()
         config=record['active']
         plan=None
@@ -758,6 +778,13 @@ class IndependentDatabase:
                 original_comments=[]
                 if original and include_comments and rows:
                     comment_grant,_=self.snapshot(subject,'database.comments.analyze',source_id)
+                    if comment_anchor is not None:
+                        # Resolve a comment against this log in the same read snapshot as its page.
+                        anchor = conn.execute(
+                            'SELECT pos FROM (SELECT id,row_number() OVER (ORDER BY created_at,id) - 1 AS pos '
+                            'FROM analysis.work_log_comments WHERE work_log_id=%s) ranked WHERE id=%s',
+                            [positive_id(arguments['log_id']), comment_anchor]).fetchone()
+                        comment_offset = (anchor['pos'] // 200) * 200 if anchor else 0
                     original_comments=conn.execute(
                         'SELECT m.id,m.created_at,m.user_id AS commenter_id,cu.username AS commenter_username,'
                         'cu.fullname AS commenter,m.content '
@@ -778,6 +805,11 @@ class IndependentDatabase:
             'sql_sha256':hashlib.sha256(statement.encode()).hexdigest(),'executed_sql':statement}
         if capability == 'database.logs.analyze' and arguments.get('group_by') == 'project_hours_top10':
             result['notes'] = [*result['notes'], '名次按筛选范围内全部关联项目的登记工时降序排列；同工时按项目 ID 升序取前十。未关联项目若有记录则在末行单列，名次为空。']
+        if capability == 'database.logs.analyze' and 'total_groups' in columns:
+            result['total_groups'] = rows[0]['total_groups'] if rows else 0
+            result['columns'] = [key for key in columns if key != 'total_groups']
+            for row in result['rows']:
+                row.pop('total_groups')
         if capability == 'database.logs.analyze' and arguments.get('group_by') == 'person_coverage':
             count = len(result['rows'])
             offset = arguments.get('offset', 0)
@@ -802,6 +834,7 @@ class IndependentDatabase:
                 result['freshness'] = freshness
         if original and include_comments:
             result['original_comments'] = original_comments[:200]
+            result['comment_offset'] = comment_offset
             result['next_comment_offset'] = comment_offset + 200 if len(original_comments) > 200 else None
         if resolved_scope is not None:
             result['resolved_department_scope']=resolved_scope

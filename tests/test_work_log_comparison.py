@@ -184,6 +184,37 @@ def test_daily_selection_card_uses_sealed_draft_and_verified_own_log(workspace):
         public.close()
 
 
+def test_original_check_uses_sealed_target_date_without_changing_the_oa_window(workspace, monkeypatch):
+    service, account, _, calls = workspace
+    app, selected = daily._ready(workspace)
+    target = "2026-08-31"
+    selected["logDate"] = target
+    current = service._adapters_by_system["taihua"]._authorized_json
+
+    def logs(worker, method, url):
+        if url == f"/api/work-logs/range?startDate={target}&endDate={target}":
+            calls.append(("logs", target, target))
+            return []
+        return current(worker, method, url)
+
+    monkeypatch.setattr(service._adapters_by_system["taihua"], "_authorized_json", logs)
+    preview = workspace_daily_work(app, account, selected)
+    assert preview["date"] == DAY and preview["logDate"] == target
+    with pytest.raises(WorkspaceConflictError):
+        workspace_daily_work(app, account, dict(selected, logDate=DAY), prepare=True)
+    tid = workspace_daily_work(app, account, selected, prepare=True)["taskId"]
+    public = WorkspaceApplication(service=service, gateway=FakeGateway())
+    try:
+        before = len(calls)
+        entry = public.task_detail(account, tid)["workLogComparison"]
+        assert entry["status"] == "unchecked" and entry["date"] == target
+        result = public.compare_work_log(account, tid, {"revision": entry["revision"]}, session_valid=lambda: True)
+        assert result["status"] == "empty" and result["original"]["content"] == preview["draft"]
+        assert calls[before:] == [("logs", target, target)]
+    finally:
+        public.close()
+
+
 def test_http_requires_session_csrf_and_binds_only_the_detail_revision(original):
     f = original
     with server(f.app) as (http, port, origin):

@@ -181,6 +181,8 @@ def save(db, service, row, state, answer):
         # endpoints. Preserve the original route as well as the last one.
         value["reportOrigins"] = {**private.get("reportOrigins", {}), tid: {
             "grant": service.user_grants.get(row["subject"])["revision"], "binding": state["binding"]}}
+        if reviewed := private.get("databaseReviewed"):
+            value["databaseReviewed"] = reviewed
     if len(catalog.encode(value)) <= LIMIT:
         db.execute("INSERT OR REPLACE INTO conversation_tool_resume VALUES(?,?,?)",
                    (tid, expires, store.seal(service, "resume/" + tid, value)))
@@ -227,7 +229,7 @@ def _snapshots(db, service, row, state, original, audience, *, historical=False,
         return
     refs, summary = {}, []
     for key, raw, *version in value["snapshots"]:
-        if key not in progress._SNAPSHOTS | {"analyze_results"} or key not in audience["keys"]:
+        if key not in progress._SNAPSHOTS | {"analyze_results", "database_execute"} or key not in audience["keys"]:
             return
         ref = uuid4().hex
         result = json.loads(raw)["result"]
@@ -235,6 +237,9 @@ def _snapshots(db, service, row, state, original, audience, *, historical=False,
         if version:
             state["private"].setdefault("versions", {})[ref] = version[0]
         item = dict(source=key, resultRef=ref)
+        if key == "database_execute":
+            from .conversation_database_results import hint
+            item.update(hint(result))
         if version:
             item["version"] = version[0][1]
         if "displayedSourcePositions" in result:
@@ -356,6 +361,8 @@ def restore(db, service, row, state, *, audience=None):
         if latest and presentation.origin(db, latest, as_of=row["created"]):
             independent = not original or original["id"] != latest["id"]
             _snapshots(db, service, row, state, latest, audience, independent=independent)
+            if independent and original and _reviewed_queries(db, service, row, state, original, latest):
+                return
             if independent and (row["context"].get("selected") or latest["id"] in state["private"].get("resultProofs", {})):
                 return  # No action, report or file from an unrelated older answer.
     if not original or presentation.origin_status(db, original, as_of=row["created"]) != "complete":
@@ -374,6 +381,31 @@ def restore(db, service, row, state, *, audience=None):
             _restore_handles(db, service, row, state, original, value, source)
     else:
         _restore_handles(db, service, row, state, original, value, domain)
+
+
+def _reviewed_queries(db, service, row, state, original, latest):
+    """Carry query handles across a single local-only review, without replaying any call."""
+    if ("database" not in state["domains"] or not state["route"].get("reports")
+            or not presentation.delivered(db, row, latest)
+            or not db.execute("SELECT 1 FROM conversation_dependencies WHERE turn=? AND source=?",
+                              (row["id"], latest["id"])).fetchone()):
+        return
+    record = db.execute("SELECT * FROM conversation_tool_resume WHERE turn=?", (latest["id"],)).fetchone()
+    if not record:
+        return
+    value = store.unseal(service, dict(turn="resume/" + latest["id"], sealed=record["sealed"]))
+    reviewed = value.get("databaseReviewed", {})
+    if (list(reviewed) != [original["id"]] or value["expires"] != record["expires"]
+            or value["expires"] <= time.time() or value["answer"] != catalog.digest(latest["answer"])
+            or original["id"] not in value.get("reportOrigins", {})):
+        return
+    queries = {k: item for k, item in value["resume"]["database"].get("queries", {}).items()
+               if item.get("turn") == original["id"] and item["expires"] > time.time()
+               and any(pair in reviewed[original["id"]] for pair in item.get("sourceVersions", ()))}
+    if queries:
+        value["resume"]["database"] = {"queries": queries}
+        value["hints"]["database"] = {"queries": [item["public"] for item in queries.values()]}
+        return _restore_handles(db, service, row, state, latest, value, "database")
 
 
 def _restore_handles(db, service, row, state, original, value, domain, *, explicit=False):

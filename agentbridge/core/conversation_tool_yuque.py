@@ -11,6 +11,7 @@ from agentbridge.adapters.yuque import (
     YUQUE_DOCUMENT_SEARCH_CAPABILITY,
     YUQUE_PUBLIC_BOOKS_CAPABILITY,
     _datetime_option,
+    _parse_api_datetime,
     build_yuque_capability_registry,
 )
 from agentbridge.adapters.yuque_content import redact_sensitive_text
@@ -143,6 +144,45 @@ def _document(item):
     return doc
 
 
+def origin(state, args):
+    """A stored source must identify one specific document and version."""
+    ref = args["resultRef"]
+    source = state.get("resultIndex", {}).get(ref, {}).get("source")
+    if source not in {"yuque_document_catalog", "yuque_document_search", "yuque_document_read"}:
+        raise ValueError
+    payload = json.loads(state["refs"].get(ref, "{}"))
+    data = payload.get("result", {})
+    docs = [data["document"]] if source == "yuque_document_read" else data.get("items", [])
+    doc, = [d for d in docs if d.get("id") and str(d["id"]) == args["document"]]
+    book = doc.get("book", {})
+    if "book" in args and args["book"] not in [str(book.get(k, "")) for k in ("id", "name", "slug")]:
+        raise ValueError
+    field = "contentUpdatedAt" if doc.get("contentUpdatedAt") else "updatedAt"
+    return doc, field, _parse_api_datetime(doc.get(field), required=True)
+
+
+def read_original(service, host, token, row, state, args, call_id):
+    expected, field, revision = origin(state, args)
+    query = {k: v for k, v in args.items() if k != "resultRef"}
+    book = expected.get("book", {}).get("id")
+    if book:
+        query["book"] = str(book)
+    answer = execute(service, host, token, row, "yuque_document_read", query, call_id)
+    if answer.get("status") != "succeeded":
+        return answer
+    actual = answer["result"]["document"]
+    try:
+        current = _parse_api_datetime(actual.get(field))
+    except ValueError:
+        current = None
+    if (str(actual.get("id")) != query["document"] or current != revision
+            or book and str(actual.get("book", {}).get("id")) != str(book)
+            or expected.get("slug") and actual.get("slug") != expected["slug"]):
+        return dict(status="unavailable", reason="version_changed",
+                    message="无法核实原文档和原版本，未提供新内容。请核对来源后再决定是否读取新版。")
+    return answer
+
+
 def _structure(raw, content):
     result = _project(raw, "kind linkCount")
     fields = {
@@ -186,6 +226,15 @@ def _result(key, raw):
         if not isinstance(result.get("content"), str):
             raise PermissionError
         result["structure"] = _structure(raw.get("structure") or {}, result["content"])
+        # Positions index the rendered, sanitized text. Do not infer that a
+        # heading appears in this excerpt from its presence in the outline.
+        lines = {}
+        for number, line in enumerate(result["content"].splitlines(), 1):
+            lines.setdefault(line.strip().lstrip("#").strip(), []).append(number)
+        for entry in result["structure"].get("outline", []):
+            positions = lines.get(entry.get("text")) if entry.get("text") else None
+            if positions and len(positions) == 1:
+                entry["line"] = positions[0]
     else:
         result = _project(raw, "booksScanned booksSearched page limit total count hasMore truncated sort documentType")
         if raw.get("book") is not None:

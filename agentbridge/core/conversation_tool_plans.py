@@ -21,7 +21,9 @@ from .task_plans import ACTIVE_PLAN_STATES, TaskPlanNotFound
 _PREFIX = "agentbridge_task_plan_"
 CATALOG, GET, CANCEL, PREPARE = KEYS = tuple(_PREFIX + k for k in ("catalog", "get", "cancel", "prepare"))
 PREVIEW = _PREFIX + "preview"
-SINGLE_ONLY = {CANCEL, PREPARE}
+SELECTED_PREVIEW = _PREFIX + "selection_preview"
+SELECTED_PREPARE = _PREFIX + "selection_prepare"
+SINGLE_ONLY = {CANCEL, PREPARE, SELECTED_PREPARE}
 
 
 def topic(message):
@@ -39,18 +41,30 @@ _STEP_SCHEMA = _STEPS.json_schema()
 _CONSTRAINTS = TaskPlanConstraintsInput.model_json_schema()
 _DEFS = {**_STEP_SCHEMA.pop("$defs"), **_CONSTRAINTS.pop("$defs")}
 _TOOLS = {t["name"]: t for t in (
+    _tool(SELECTED_PREVIEW, "核对本人从工作台带入统一会话的原勾选及草稿。保持原顺序，不重查、不建卡。"
+          "用户明确要填时用 selection_prepare 继续，无需再选。"),
+    _tool(SELECTED_PREPARE, "仅在本人要填写时，用 selection_preview 的 selectionRef 打开原勾选核对卡。"
+          "只在本人指定时传填报日 log_date、工时 hours、项目 project。不会提交。",
+          ["selectionRef"], selectionRef=dict(type="string", pattern="^[a-f0-9]{32}$"),
+          log_date=dict(type="string", pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}$"),
+          hours=dict(type="number", minimum=0.5, maximum=16, multipleOf=0.5),
+          project=dict(type="string", minLength=1, maxLength=255)),
     _tool(CATALOG, "查看本人可编排的只读来源和转换。摘要按 nextCursor 翻页。可按需查 detail，"
           "大合同按 input、output、planning 分节读取，沿用 catalogRevision。",
           view=dict(type="string", enum=["summary", "detail"]),
           kind=dict(type="string", enum=["capability", "transform"]),
           section=dict(type="string", enum=["all", "input", "output", "planning"]),
           system=dict(type="string", maxLength=64), cursor=dict(type="string", maxLength=2048), expected_revision=_REV),
-    _tool(GET, "按本人的 plan_id 或启动回执核查计划和逐步状态。", ["plan_id"], plan_id=_ID),
+    _tool(GET, "按本人 plan_id 查进度，或用 view=report、draft 读取原报告或原始草稿。"
+          "续页沿用 result_version 和 nextOffset，不重启或回源。", ["plan_id"], plan_id=_ID,
+          view=dict(type="string", enum=["status", "report", "draft"]),
+          offset=dict(type="integer", minimum=0, maximum=10000),
+          result_version=dict(type="string", pattern="^[a-f0-9]{64}$")),
     _tool(CANCEL, "只按本人明确指令取消指定计划。仅阻止后续步骤，不能撤回已发生的业务。",
           ["plan_id"], plan_id=_ID),
     _tool(PREPARE, "按目录合同、步骤依赖和时间范围提议持久计划，确认后才启动。"
           "默认 v2 传 constraints.temporal，rolling_days 按受理日含当天。"
-          "v1 仅读显式日期。日志末步只能准备核对卡，禁止提交。", ["goal", "steps", "expected_revision"],
+          "v1 使用显式日期。OA 统计区间与日志填写日 log_date 分开指定。末步仅可准备核对卡，禁止提交。", ["goal", "steps", "expected_revision"],
           goal=dict(type="string", minLength=1, maxLength=500), expected_revision=_REV,
           steps={**_STEP_SCHEMA, "minItems": 2, "maxItems": 12}, schema_version=dict(type="string", enum=[_V1, _VERSION]),
           constraints=_CONSTRAINTS),
@@ -61,7 +75,7 @@ _TOOLS[PREPARE]["parameters"]["$defs"] = _DEFS
 
 _TOOLS[PREVIEW] = {**_TOOLS[PREPARE], "name": PREVIEW, "description":
     "仅在本地编译候选计划，检查来源、节点、依赖与日期，返回可执行性和缺项。不会启动、查业务或建卡。"
-    "先从目录取得 expected_revision。正式启动和已读同意另行核对。"
+    "先从目录取得 expected_revision。启动须本人确认，仅读取并标已读无需额外确认。"
     "编排多个时间窗时传 windows 代替 constraints，逐窗编译同一组步骤，互相独立。",
     "parameters": deepcopy(_TOOLS[PREPARE]["parameters"])}
 _TOOLS[PREVIEW]["parameters"]["properties"]["windows"] = dict(
@@ -90,6 +104,10 @@ def definitions(service, subject, credential, route):
     result = [_TOOLS[CATALOG], _TOOLS[GET]]
     if route.get("autonomy") and route.get("oa") and "oa:read" in identity["scopes"]:
         result.append(_TOOLS[PREVIEW])
+        if route.get("taihua") and log.can_read_selection(service, subject, credential):
+            result.append(_TOOLS[SELECTED_PREVIEW])
+            if route.get("planManage") and log.permitted(service, subject, credential, route):
+                result.append(_TOOLS[SELECTED_PREPARE])
     if route.get("planManage") is True:
         result.append(_TOOLS[CANCEL])
         if route.get("oa") is True and "oa:read" in identity["scopes"]:
@@ -136,6 +154,14 @@ def validate(key, args):
         if field in ("steps", "constraints", "windows"):
             continue
         rule = spec["properties"][field]
+        if key == SELECTED_PREPARE and field == "hours":
+            if type(value) not in (int, float) or not 0.5 <= value <= 16 or value * 2 != int(value * 2):
+                raise ValueError
+            continue
+        if key == GET and field == "offset":
+            if type(value) is not int or not rule["minimum"] <= value <= rule["maximum"]:
+                raise ValueError
+            continue
         if (not isinstance(value, str) or public_mirror_text(value) != value
                 or len(value) > rule.get("maxLength", 256) or len(value) < rule.get("minLength", 1)
                 or "enum" in rule and value not in rule["enum"]
@@ -143,6 +169,11 @@ def validate(key, args):
             raise ValueError
     if key in (GET, CANCEL) and not re.fullmatch("[a-zA-Z0-9_-]{16,128}", args["plan_id"]):
         raise ValueError
+    if key == GET:
+        if args.get("view", "status") == "status" and {"offset", "result_version"} & args.keys():
+            raise ValueError
+        if args.get("offset") and "result_version" not in args:
+            raise ValueError
     if key in (PREPARE, PREVIEW):
         if not isinstance(args["steps"], list) or not 2 <= len(args["steps"]) <= 12:
             raise ValueError
@@ -173,7 +204,12 @@ def _window(row, args, constraints):
     if not context:
         raise ValueError
     dates = context["absoluteRange"]
-    temporal = dict(kind="absolute_range", **dates) if dates["start"] else dict(kind="all")
+    if dates["start"]:
+        temporal = dict(kind="absolute_range", **dates)
+    elif dates["end"]:
+        temporal = dict(kind="until", end=dates["end"])
+    else:
+        temporal = dict(kind="all")
     if context["constraint"].get("date_basis"):
         temporal["date_basis"] = context["constraint"]["date_basis"]
     proposal["constraints"] = {"temporal": temporal}
@@ -225,11 +261,19 @@ def _compile(service, owner, credential, row, state, key, args):
             for step in proposal["steps"]:
                 if name := step.get("capabilityName"):
                     service.user_grants.require_capability(owner, name, step.get("arguments", {}))
-            identity = _identity(service, owner, credential, service.task_plan_required_scopes(proposal))
+            scopes = service.task_plan_required_scopes(proposal)
             if log.requested(args):
                 request = log.request(proposal, context, state)
+                if request["proposal"] is not proposal:
+                    # A legacy source-to-draft binding has been lifted to the
+                    # checked bundle graph. Recompile it with the same grants.
+                    scopes = service.task_plan_required_scopes(request["proposal"])
+                    context = request["source_context"]
+                _identity(service, owner, credential, scopes)
                 if not preview:
                     return request
+            else:
+                identity = _identity(service, owner, credential, scopes)
         except ValueError as err:
             if not preview:
                 raise
@@ -238,7 +282,8 @@ def _compile(service, owner, credential, row, state, key, args):
         results.append(dict(compiled=True, started=False, steps=stages,
                             dateRange=context.get("absoluteRange"), dateBasis=context.get("stepDateBasis", {}),
                             requiresTrustedCard=log.requested(args),
-                            requiresReadConsent=any(s.get("capabilityName") == _HISTORY for s in args["steps"]))
+                            requiresReadConsent=False,
+                            **({"logDate": request["log_date"]} if log.requested(args) else {}))
                        if preview else (proposal, identity))
     if "windows" not in args:
         return results[0]
@@ -256,6 +301,12 @@ def preflight(service, subject, credential, row, state, key, args):
     _identity(service, subject, credential)
     if key in SINGLE_ONLY and state["route"].get("planManage") is not True:
         raise PermissionError
+    if key in (SELECTED_PREVIEW, SELECTED_PREPARE):
+        if (state.get("analysisTools") or not all(state["route"].get(k) for k in ("oa", "taihua", "autonomy"))
+                or not log.can_read_selection(service, subject, credential)
+                or key == SELECTED_PREPARE and not log.permitted(service, subject, credential, state["route"])):
+            raise PermissionError
+        return
     if key in (PREVIEW, PREPARE):
         if not state["route"].get("oa") or (key == PREVIEW or "windows" in args) and not state["route"].get("autonomy"):
             raise PermissionError
@@ -330,18 +381,19 @@ def _status(plan):
             and projection.get("kind") == "private_draft" and projection.get("visibility") == "user_private"):
         public = projection.get("result") or {}
         result["preview"] = {k: public[k] for k in ("included_count", "source_count") if type(public.get(k)) is int}
-        result["preview"]["nextStep"] = "仅在工作台原任务核对草稿正文，未提交。"
+        result["preview"]["nextStep"] = "用 view=draft 核对原草稿，未提交。"
     return result
 
 
 def history_source(state, key, args, result):
     if key == GET:
         plan = result["plan"]
-        counts = "report" in plan or "preview" in plan
+        counts = "report" in plan or "preview" in plan or "savedResult" in plan
         if counts and {s["systemId"] for s in plan["steps"] if s["capabilityName"]} != {"oa"}:
             raise PermissionError
         steps = [[s["stepKey"], s["capabilityName"], s["transformName"]] for s in plan["steps"]]
-        return dict(plan=plan["planId"], steps=steps, counts=counts)
+        saved = dict(page=args, pageDigest=digest(plan["savedResult"])) if "savedResult" in plan else {}
+        return dict(plan=plan["planId"], steps=steps, counts=counts, **saved)
     if key == CATALOG and result.get("view") in ("summary", "detail"):
         entries = result["entries"] if result["view"] == "summary" else [
             {**result["contract"], "kind": result["kind"]}]
@@ -367,6 +419,11 @@ def history_authority(db, service, owner, token, key, source, required):
 
     _identity(service, owner, token)
     if key == GET:
+        if "page" in source:
+            from .conversation_plan_results import read_saved
+            view = _get(service, owner, token, source["plan"])
+            if digest(read_saved(service, owner, view, source["page"])) != source["pageDigest"]:
+                raise PermissionError
         steps = db.execute("""SELECT step_key,capability_name,transform_name,arguments_json,plan_hash
             FROM task_plan_steps JOIN task_plans USING(plan_id)
             WHERE plan_id=? AND user_subject=? ORDER BY ordinal""", (source["plan"], owner)).fetchall()
@@ -405,6 +462,8 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     if state["binding"] != {k: host[k] for k in state["binding"]}:
         raise PermissionError
     validated = preflight(service, owner, credential, row, state, key, args)
+    if key in (SELECTED_PREVIEW, SELECTED_PREPARE):
+        return log.selected(service, host, credential, row, state, args, check_current)
     if key in SINGLE_ONLY and not state.get("confirmed"):
         raise PermissionError
     private = state["private"]
@@ -446,6 +505,13 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
             check_current()
             service.cancel_task_plan(user_subject=owner, plan_id=pid)
             plan = _get(service, owner, credential, pid)
-        return {"status": "succeeded", "result": {"plan": _status(plan)}}
+        status = _status(plan)
+        if key == GET and args.get("view", "status") != "status":
+            from .conversation_plan_results import read_saved
+            if not state["route"].get("oa"):
+                raise PermissionError
+            status["savedResult"] = read_saved(service, owner, plan, args)
+            check_current()
+        return {"status": "succeeded", "result": {"plan": status}}
     except TaskPlanNotFound:
         return {"status": "not_found"}

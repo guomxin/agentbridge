@@ -229,7 +229,7 @@ _UNSAFE = re.compile(r"(?i)(?:[a-z][a-z0-9+.-]{0,24}:)?//[^\s<>()，。]+|"
 _FIELDS = frozenset("""
     capability source_id source_name source_revision queried_at columns rows truncated row_limit
     semantic_catalog freshness resolved_department_scope has_more next_after_id directory_semantics
-    offset next_offset total_columns returned_columns total_people returned_people top_n
+    offset next_offset total_columns returned_columns total_people returned_people total_groups top_n
     dry_run total_matching returned next_cursor date_basis coverage snapshot_scope order pagination_note
     evidence_format analysis content_complete
 """.split())
@@ -270,6 +270,10 @@ def _project(raw, cap, arguments, private):
     return result
 
 
+def _authority(subject, credential, sid, grant, record, allowed):
+    return _digest([subject, credential, sid, grant["revision"], record["revision"], sorted(allowed)])
+
+
 def _prepare(service, subject, credential, row, state, key, args, *, before_query=None):
     validate(key, args)
     limits = state.get("limits", {})
@@ -304,7 +308,7 @@ def _prepare(service, subject, credential, row, state, key, args, *, before_quer
         raise DatabaseRejected("DATABASE_CAPABILITY_DENIED")
     grant, record = db.snapshot(subject, reports.EXPORT if cap in reports.CAPABILITIES else cap, sid)
     private = _private(state, sid)
-    authority = _digest([subject, credential, sid, grant["revision"], record["revision"], sorted(allowed)])
+    authority = _authority(subject, credential, sid, grant, record, allowed)
     if private.get("authority", authority) != authority:
         raise PermissionError
     return db, sid, grant, record, authority

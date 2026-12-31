@@ -23,6 +23,8 @@ _DRAFT = dict(draft_id=_ID, expected_revision=dict(type="integer", minimum=1))
 _FIELDS = dict(prompt=dict(type="string", maxLength=3000), profile=_ID,
                kind=dict(type="string", enum=["output", "trigger_true", "trigger_false"]),
                contains=dict(type="string", maxLength=10020), excludes=dict(type="string", maxLength=10020))
+FEEDBACK = dict(type="string", minLength=36, maxLength=36,
+                description="原试用反馈，先通过 inspect 或 pending_cases 核对。")
 _CASE = dict(type="object", required=list(_FIELDS), properties=_FIELDS, additionalProperties=False)
 _VALUE = dict(type="object", required=["cases", "repeats"], additionalProperties=False,
               properties=dict(cases=dict(type="array", maxItems=12, items=_CASE),
@@ -43,6 +45,9 @@ TOOLS = {spec["name"]: spec for spec in (
           ["job_id"], job_id=_ID),
 )}
 _UID = re.compile(r"(?<![a-zA-Z0-9-])[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![a-zA-Z0-9-])")
+LEGACY_SAVE = TOOLS[SAVE]
+TOOLS[SAVE] = deepcopy(LEGACY_SAVE)
+TOOLS[SAVE]["parameters"]["properties"]["value"]["properties"]["cases"]["items"]["properties"]["feedback_id"] = FEEDBACK
 LEGACY_GENERATE = TOOLS[GENERATE]
 TOOLS[GENERATE] = deepcopy(LEGACY_GENERATE)
 TOOLS[GENERATE]["parameters"]["properties"]["taskRefs"] = choices.TASKS
@@ -72,12 +77,68 @@ def validate(key, args):
         raise ValueError
     if key == SAVE:
         cases = args["value"].get("cases")
-        if not isinstance(cases, list) or any(not isinstance(c, dict) or set(c) != _FIELDS.keys() for c in cases):
+        if not isinstance(cases, list) or any(not isinstance(c, dict) or "profile" not in c for c in cases):
             raise ValueError
         validate_pending_cases(args["value"], [c["profile"] for c in cases])
         if any(not c["profile"] or any(v and not public_mirror_text(v, maximum=10020)
                                        for v in c.values()) for c in cases):
             raise ValueError
+
+
+def _links(db, owner, draft_id, ids):
+    """Resolve feedback from the owner's original reported test, never from case text."""
+    if not ids:
+        return {}
+    links = {}
+    for record in db.execute(f"""
+        SELECT f.feedback_id, f.version, f.rating, f.comment, c.profile, c.source_json,
+               t.test_id, t.revision, t.prompt, r.content_hash
+        FROM skill_feedback f JOIN skill_feedback_context c USING(feedback_id)
+        JOIN skill_drafts d ON d.skill_id=f.skill_id AND d.owner_subject=f.owner_subject
+        JOIN skill_draft_tests t ON t.draft_id=d.draft_id AND t.owner_subject=d.owner_subject
+            AND t.profile=c.profile AND t.test_id=json_extract(c.source_json,'$.test_id')
+        JOIN skill_draft_revisions r ON r.draft_id=d.draft_id AND r.revision=t.revision
+        WHERE f.owner_subject=? AND d.draft_id=? AND t.status='reported'
+          AND f.feedback_id IN ({','.join('?' for _ in ids)})""", (owner, draft_id, *ids)):
+        source = json.loads(record["source_json"])
+        if (source.get("kind") != "sample" or source.get("draft_id") != draft_id
+                or record["version"] != "draft:" + str(record["revision"])
+                or not all(source.get(k) == record[k] for k in
+                           ("version", "profile", "revision", "content_hash", "prompt"))):
+            continue
+        links[record["feedback_id"]] = {k: record[k] for k in record.keys()
+                                        if k not in ("source_json", "content_hash") and record[k]}
+    return links
+
+
+def _ids(cases):
+    return {c["feedback_id"] for c in cases if "feedback_id" in c}
+
+
+def reviewed_feedback(authoring, owner, state, draft, inspection):
+    # Inspection already evaluated the source and paged recent items. Do not
+    # forward arbitrary binding data, test output or model-routing details.
+    if not state["route"].get("autonomy") or state.get("limits", {}).get("noHistory"):
+        return []
+    feedback = inspection["feedback"]["items"]
+    with closing(authoring.store.connect()) as db:
+        links = _links(db, owner, draft["draft_id"], _ids(feedback))
+    state["private"].setdefault("feedbackEvidence", {}).update({k: digest(v) for k, v in links.items()})
+    return [dict(links[item["feedback_id"]], progress=item["progress"]) for item in feedback
+            if item["feedback_id"] in links]
+
+
+def check_links(db, owner, state, draft_id, cases):
+    ids = _ids(cases)
+    if not ids:
+        return
+    if not state["route"].get("autonomy") or state.get("limits", {}).get("noHistory"):
+        raise PermissionError
+    links = _links(db, owner, draft_id, ids)
+    prior = state["private"].get("feedbackEvidence", {})
+    if (links.keys() != ids or any(prior.get(k) != digest(v) for k, v in links.items())
+            or any(c["profile"] != links[c["feedback_id"]]["profile"] for c in cases if "feedback_id" in c)):
+        raise PermissionError
 
 
 def _current(authoring, db, owner, args):
@@ -112,7 +173,7 @@ def _check_job(db, owner, job, state, binding, key, args):
     elif key == CANCEL:
         if job["state"] not in ("queued", "running"):
             raise ValueError
-    elif not (job["request_key"].startswith("unified:generation:") and SkillJobQueue.rejected_generation(job)):
+    elif not SkillJobQueue.rejected_generation(job):
         raise ValueError
 
 
@@ -126,6 +187,7 @@ def _verify(authoring, db, subject, state, binding, key, args):
         if key == SAVE:
             manifest = authoring._bundle(db, draft["draft_id"], draft["revision"])[1]["manifest"]
             validate_pending_cases(args["value"], manifest["profiles"])
+            check_links(db, subject, state, draft["draft_id"], args["value"]["cases"])
             if args["expected_version"] != (old["version"] if old else 0):
                 raise UserGrantConflict("待测题已更新")
         elif key == REGRESSION and job_id is None:
@@ -178,11 +240,16 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         with closing(authoring.store.connect()) as db:
             db.execute("BEGIN")
             draft, pending, baseline = _current(authoring, db, owner, args)
+            links = {}
+            if pending and state["route"].get("autonomy") and not state.get("limits", {}).get("noHistory"):
+                links = _links(db, owner, draft["draft_id"], _ids(pending["value"]["cases"]))
+                state["private"].setdefault("feedbackEvidence", {}).update({k: digest(v) for k, v in links.items()})
         choices.remember(state["private"], "pendingCases", [draft["draft_id"], draft["revision"], digest(pending), baseline])
         result = dict(draft_id=draft["draft_id"], revision=draft["revision"], regression_job_id=baseline,
                       expected_version=pending["version"] if pending else 0)
         if pending:
-            cases = [{k: v for k, v in case.items() if k in _FIELDS and v} for case in pending["value"]["cases"]]
+            cases = [{k: v for k, v in case.items() if v and (k in _FIELDS or k == "feedback_id" and v in links)}
+                     for case in pending["value"]["cases"]]
             result.update(source_revision=pending["source_revision"], cases=cases, repeats=pending["value"]["repeats"])
     elif key == SAVE:
         saved = authoring.dispatch(owner, "save_pending_cases", args)

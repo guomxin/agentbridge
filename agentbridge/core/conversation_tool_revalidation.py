@@ -364,6 +364,13 @@ def text_permitted(db, service, row, record, options):
                         for scope, pin in proof.get("pins", ())):
         return False
     for domain, permission, revision, digest, generation in proof["sources"]:
+        if domain.startswith("database:"):
+            from .conversation_database_results import recheck
+            try:
+                recheck(service, subject, token, (domain, permission, revision, digest, generation))
+            except PermissionError:
+                return False
+            continue
         if not continuous(db, subject, grant, revision, digest, {permission}):
             return False
         if (_generation(service, subject, token, domain) != generation

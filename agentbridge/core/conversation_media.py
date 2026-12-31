@@ -28,6 +28,7 @@ from .conversation_media_worker import (
     MAX_BYTES,
     MAX_PAGES,
     MAX_RENDER,
+    MAX_TEXT_LINE,
     VERSION,
 )
 from .conversation_quality import SelectionError, direct
@@ -37,7 +38,7 @@ TEXT_TYPES = {key: {suffix} for key, suffix in RECEIVED_DOCUMENT_TYPES.items() i
 for _mime, _extra in (("text/html", ".htm"), ("text/yaml", ".yml"), ("application/yaml", ".yml")):
     TEXT_TYPES[_mime].add(_extra)
 EXTENDED = {*TEXT_TYPES, "image/webp"}
-TEXT_ONLY = "文本文件只可按页提取、核对或确认后概括文字，不支持图片预览和业务查询。"
+TEXT_ONLY = "文本文件只可按页读取，不支持图片预览。内部联查须另行确认用途。"
 
 TTL = 24 * 3600
 LIMIT = 4
@@ -51,7 +52,7 @@ SHEET_ONLY = "表格仅支持核对设备字段后查询智慧照明，不支持
 ERRORS = {
     "sheet": "支持单张工作表或最多 8 张可见工作表的 .xlsx，允许文字、数值和布尔值，共 200 行数据，文件上限 256 KiB，解析文本上限 64 KiB。请移除公式和链接。按设备查询时首行需含设备编号或设备编码。",
     "type": "当前入口不支持这种共享附件，请改用 PNG、JPEG 或 PDF。",
-    "text_length": "请拆分文本后上传。最多 60 页，按完整行分页，每页最多 4000 字符、12000 字节。",
+    "text_length": "文本超限，未读取。请拆分后上传。最多 60 页、24 万字符、72 万字节。单行独立成页最多 24000 字符、72000 字节。",
     "size": "每个文件最多 6 MiB，每次最多 4 份共 12 MiB。",
     "invalid": "文件损坏或实际格式与声明不一致，未读取。",
     "encrypted": "不能读取加密 PDF，请勿发送密码。",

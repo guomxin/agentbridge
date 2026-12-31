@@ -429,7 +429,7 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
     if target:
         from . import conversation_confirmed_read as confirmed
         value = confirmed.check(db, service, row, target, token, route, options)
-        tools = confirmed.local(tools)
+        tools = confirmed.permitted_tools(tools, value, limits)
     revision = catalog.revision(service, subject, token, route, tools)
     view = dict(version=1, step=1, catalogRevision=revision, system=SYSTEM + notes, prompt=claim.message,
                 history=list(history), tools=tools, groups=[])
@@ -519,10 +519,15 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
     view["tools"] = list(visible.values())
     pinned = set()
     if autonomy:
+        from .conversation_tool_plans import SELECTED_PREVIEW, SELECTED_PREPARE
         pinned = _pending_prepare_keys(state, visible)
+        # Only the owner's explicit handoff changes catalog priority. No draft is
+        # loaded and no action is inferred from the wording of the prompt.
+        if SELECTED_PREVIEW in visible and service.daily_work.has_handoff(subject, row["endpoint"]):
+            pinned.update(visible.keys() & {SELECTED_PREVIEW, SELECTED_PREPARE})
         if pinned:
             state["pinnedTools"] = sorted(pinned)
-    if (not limits.get("noHistory") and not row.get("media_lookup") and not state.get("analysis") and not state.get("choice")
+    if (not target and not limits.get("noHistory") and not row.get("media_lookup") and not state.get("analysis") and not state.get("choice")
             and any(t["name"] == "yuque_document_read" for t in tools)):
         docs = receipts.sources(db, service, tid, min(budget // 8, budget - len(catalog.encode(view)) - 256))
         if docs:
@@ -540,7 +545,7 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
                 state["private"]["databaseHistory"] = True
     # A complete inline release has nothing left to fetch. Keep read_result
     # available for paginated material and for old adapters.
-    if target and view.get("materials") and not state["refs"] and row["input_budget"] >= INPUT_BYTES:
+    if target and limits.get("noFetch") and view.get("materials") and not state["refs"] and row["input_budget"] >= INPUT_BYTES:
         view["tools"] = []
     payload = catalog.digest(view)
     snapshot = conv.digest(tid, claim.run, row["epoch"], row["input_hash"], payload)
@@ -584,8 +589,8 @@ def _active(db, service, row, record, host, token):
         raise PermissionError
     if target := state.get("confirmedItem"):
         from . import conversation_confirmed_read as confirmed
-        confirmed.check(db, service, row, target, token, route, frozen)
-        tools = confirmed.local(tools)
+        value = confirmed.check(db, service, row, target, token, route, frozen)
+        tools = confirmed.permitted_tools(tools, value, state["limits"])
     if record["revision"] != catalog.revision(service, row["subject"], token, route, tools):
         raise PermissionError
     if "dependencyHash" in state and state["dependencyHash"] != reads.stamp(db, row["id"]):

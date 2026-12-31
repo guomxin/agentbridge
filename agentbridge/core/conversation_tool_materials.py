@@ -11,6 +11,19 @@ _IMAGE = {"image/jpeg", "image/png", "image/webp"}
 _NUMBER = dict(type="integer", minimum=1)
 
 
+def _reads(tools):
+    """Freeze only registered reads offered on the originating route."""
+    from . import conversation_tool_database as database, conversation_tool_field as field
+    from . import conversation_tool_oa as oa, conversation_tool_yuque as yuque
+    allowed = (set(oa._READS) | set(field._READS) | set(yuque._READS)
+               | {database.CATALOG, database.EXECUTE})
+    return sorted(t["name"] for t in tools if t["name"] in allowed)
+
+
+def internal(args):
+    return args.get("purpose") == "internal_read"
+
+
 def _array(item, count):
     return dict(type="array", minItems=1, maxItems=count, uniqueItems=True, items=item)
 
@@ -35,9 +48,14 @@ def extend(tools, private):
         selection = dict(type="object", required=["slot", "pages"], additionalProperties=False,
                          properties=dict(slot=slot, pages=_array(_NUMBER, 8),
                                          startRow=_NUMBER, endRow=_NUMBER))
+        fields = dict(selections=_array(selection, media.LIMIT))
+        purpose = ""
+        if index.get("reads"):
+            fields["purpose"] = dict(type="string", enum=["organize", "internal_read"])
+            purpose = "默认仅整理。原题需要结合材料查询内部系统时一并提议 purpose=internal_read，获准后在续答中联查。"
         tools.append(catalog._tool(INSPECT, "提议向本模型提供指定文件的页或工作表。合并为一次请求，最多 8 页。单张工作表可同时指定 startRow、endRow 限定原始行号。"
-                                   "本人确认后可自动整理一次，未自动整理时可在原确认项点击“整理本次确认结果”。本轮未见内容。" + hint,
-                                   ["selections"], selections=_array(selection, media.LIMIT)))
+                                   "本人确认后可自动续答一次，未自动续答时可在原确认项继续。本轮未见内容。" + purpose + hint,
+                                   ["selections"], **fields))
     if index.get("paired"):
         slot, hint = numbering(images=True)
         tools.append(catalog._tool(SEND, "提议按顺序将所列 PNG、JPEG、WebP 原件发到本人已配对私聊，须另确认。" + hint,
@@ -55,7 +73,8 @@ def validate(key, args):
             raise ValueError
         return
     parts = args.get("selections")
-    if (set(args) != {"selections"} or not isinstance(parts, list)
+    if (args.keys() - {"selections", "purpose"} or args.get("purpose", "organize") not in ("organize", "internal_read")
+            or not isinstance(parts, list)
             or not all(isinstance(s, dict) and (set(s) == {"slot", "pages"} or
                        set(s) == {"slot", "pages", "startRow", "endRow"}
                        and all(type(s[k]) is int for k in ("startRow", "endRow"))
@@ -95,8 +114,16 @@ def freeze(db, service, row, private, args):
         lines.append(f"目标：本人 {row['host']} 已配对的 Telegram 私聊。")
     else:
         content = "页面图像与文字" if index["images"] else "页面文字"
-        lines.append(f"目标：本会话已授权宿主模型，仅限本项确认后整理一次。"
-                     f"提供原题、{content}或核准工作表范围内的单元格。自动续答只使用已确认的内容。")
+        if internal(args):
+            reads = index.get("reads")
+            if not reads:
+                raise PermissionError
+            domains = "、".join(sorted({catalog.LABELS[catalog.domain(k)] for k in reads}))
+            lines.append(f"限本次续答。向原宿主 {row['host']} 的原模型提供原题及以上范围的{content}或单元格，允许据此在{domains}"
+                         "内按原题只读联查。可能标已读，不允许写入、外发或取其他材料。")
+        else:
+            lines.append(f"目标：本会话已授权宿主模型，仅限本项确认后整理一次。"
+                         f"提供原题、{content}或核准工作表范围内的单元格。自动续答只使用已确认的内容。")
     return "\n".join(lines)
 
 
@@ -109,7 +136,8 @@ def recheck(db, service, row, state, args):
         if (any(limits.get(k) for k in ("noSend", "previewOnly", "noFetch"))
                 or delivery.target(db, service, row) != private["target"]):
             raise PermissionError
-    elif not media.available(row):
+    elif not media.available(row) or internal(args) and (
+            limits.get("noFetch") or not private["materials"].get("reads")):
         raise PermissionError
     for part in args.get("selections") or [dict(slot=n) for n in args["slots"]]:
         _checked(db, row, private, part)
@@ -129,7 +157,8 @@ def _page(item, raw, number, images, selection):
             raise ValueError
         detail = dict(sheet=number, rows=rows)
     else:
-        if "text" in layer and not media.exact.screened_text(layer["text"]):
+        if "text" in layer and not media.exact.screened_text(
+                layer["text"], maximum=media.MAX_TEXT_LINE if mime in media.TEXT_TYPES else 4000):
             raise ValueError
         detail = {k: layer[k] for k in ("method", "confidence", "text", "coverage", "regions", "size") if k in layer}
         detail["page"] = number
@@ -149,10 +178,15 @@ def execute(service, row, state, key, args):
             inputs = [(item, media._read(db, item)) for item in files]
         pages = [_page(item, raw, n, private["materials"]["images"], part) for (item, raw), part in zip(inputs, args["selections"], strict=True)
                  for n in part["pages"]]
-        if (len(row["prompt"].encode()) > 20000 or sum(len(p["image"]) for p in pages) > 1_400_000 or
-                sum(len(p["text"].encode()) for p in pages if "sheet" not in json.loads(p["text"])) > 32000):
+        inline_bytes = sum(len(p["text"].encode()) for p in pages
+                           if "sheet" not in (detail := json.loads(p["text"])) and detail.get("method") != "utf8")
+        if (len(row["prompt"].encode()) > 20000 or sum(len(p["image"]) for p in pages) > 1_400_000
+                or inline_bytes > 32000):
             raise ValueError
         private["released"] = dict(prompt=row["prompt"], pages=pages, refs=private["materials"]["refs"], selections=args["selections"])
+        if internal(args):
+            private["materialReads"] = private["materials"]["reads"]
+            return dict(status="succeeded", result=dict(状态="只读联查，限本次续答，不写入、不外发", 已核准=args["selections"]))
         return dict(status="succeeded", result=dict(状态="请在本确认项整理结果，限一次", 已核准=args["selections"]))
     except (media.Refused, ValueError):
         return dict(status="unavailable", message="文件已失效、含受保护内容或超出容量，未发送。请缩小范围重新选择。")
@@ -172,6 +206,8 @@ def publish(db, service, row, state, action, result):
     # Store a one-use release under the action, not the legacy per-turn selector.
     # It cannot be decoded as an executable action or a reusable result version.
     released["destination"] = private["materials"]["destination"]
+    if private.get("materialReads"):
+        released["readBinding"] = private["materials"]["readBinding"]
     aid = action["action_id"]
     db.execute("UPDATE conversation_actions SET sealed=? WHERE action_id=? AND state='completed'",
                (store.seal(service, "material/" + aid, released), aid))
@@ -199,16 +235,22 @@ def native(db, service, row, limits, tools):
                  paired=can_send and row["channel"] == "web" and any(i["mime"] in _IMAGE for i in files))
     cap = row.get("media_capability") or {}
     if not limits.get("previewOnly") and media.available(row) and cap.get("model") == route["model"]:
+        if not limits.get("noFetch"):
+            index["reads"] = _reads(tools)
+        # Local organization can move between authorized hosts with the same model.
+        # A query grant is specific to the host instance whose tools were offered.
+        index["readBinding"] = catalog.digest([route["host"], route["instance"], route["version"],
+                                               bool(route.get("freeSql"))])
         index.update(model=cap["model"], images=cap["images"], destination=catalog.digest([
-            row["subject"], row["conversation"], row["epoch"],
+            row["subject"], row["conversation"], row["epoch"], cap["model"], route["protocol"],
             service.user_grants.get(row["subject"])["revision"], bool(cap["images"]), bool(route.get("files"))]))
     private = dict(materials=index)
     extend(tools, private)
     return private
 
 
-def _page_tables(state, value):
-    """Keep large authorized tables local to this turn, with no authority over the workbook."""
+def _page_materials(state, value):
+    """Large tables and text pages are read from the exact screened selection, once."""
     from uuid import uuid4
     from . import conversation_tool_resources as resources
     pages = value["pages"]
@@ -218,15 +260,20 @@ def _page_tables(state, value):
         if len(catalog.encode([p["text"] for p in pages])) <= room:
             break
         table = json.loads(page["text"])
-        if "sheet" not in table:
+        if "sheet" not in table and table.get("method") != "utf8":
             continue
-        rows = table.pop("rows")
         ref = uuid4().hex
-        result = dict(**table, rows=[dict(row=n, cells=cells) for n, cells in rows])
+        if "sheet" in table:
+            rows = table.pop("rows")
+            result = dict(**table, rows=[dict(row=n, cells=cells) for n, cells in rows])
+            meta = dict(startRow=rows[0][0], endRow=rows[-1][0], count=len(rows))
+        else:
+            result = dict(table)
+            meta = dict(characters=len(table.pop("text")))
         state["refs"][ref] = catalog.encode(dict(status="succeeded", result=result)).decode()
         resources.restored(state, [dict(source=INSPECT, resultRef=ref)])
-        page["text"] = catalog.encode(dict(**table, resultRef=ref, startRow=rows[0][0], endRow=rows[-1][0],
-            count=len(rows), hint="工作表已按确认范围截取。请用 read_result 从偏移 0 按 nextOffset 续读。")).decode()
+        page["text"] = catalog.encode(dict(**table, **meta, resultRef=ref,
+            hint="仅限已确认范围。请用 read_result 从偏移 0 按 nextOffset 续读。")).decode()
 
 
 def present(db, service, row, state):
@@ -259,7 +306,8 @@ def present(db, service, row, state):
         return
     value = store.unseal(service, dict(turn="material/" + aid, sealed=offer["sealed"]))
     try:
-        if value["destination"] != index["destination"]:
+        if (value["destination"] != index["destination"]
+                or "readBinding" in value and value["readBinding"] != index["readBinding"]):
             raise ValueError
         selected = [_checked(db, row, state["private"], part) for part in value["selections"]]
         for item in selected:
@@ -274,7 +322,7 @@ def present(db, service, row, state):
         raise PermissionError
     for item, part in zip(selected, value["selections"], strict=True):
         media._link(db, row, item, part["pages"][0], "native", dict(pages=part["pages"], action=aid))
-    _page_tables(state, value)
+    _page_materials(state, value)
     first = value["pages"][0]
     first["text"] = catalog.encode(dict(originalQuestion=value["prompt"], **json.loads(first["text"]))).decode()
     view["materials"] = value["pages"]

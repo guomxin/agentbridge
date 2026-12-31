@@ -386,7 +386,7 @@ def scenario(service, owner, *, weekly=None, expanded=False, continuous=False):
         if arguments.get("start_date") == arguments.get("end_date") == EMPTY_DAY:
             payload["coverage"]["requestedRange"] = {"start": EMPTY_DAY, "end": EMPTY_DAY}
             if ".done." in name:
-                payload["items"][0].update(title="系统通知（自动触发）", date=EMPTY_DAY)
+                payload["items"][0].update(title="系统通知（自动触发）", date=EMPTY_DAY, is_automatic=True)
             else:
                 payload["items"] = []
                 payload["coverage"].update(scannedCount=0, matchedCount=0)

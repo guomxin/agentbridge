@@ -135,9 +135,8 @@ class SkillJobExecutor:
         def invalid_output(reason):
             # Only a completed response rejected here can authorize a later
             # explicit retry. A provider error string is never a receipt.
-            if job.get('request_key', '').startswith('unified:generation:'):
-                calls[-1]['invalid_output_attempt'] = job['attempts']
-                self._dependencies.active(job, calls)
+            calls[-1]['invalid_output_attempt'] = job['attempts']
+            self._dependencies.active(job, calls)
             return ValueError(reason)
 
         for attempt in range(2):

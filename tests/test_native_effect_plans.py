@@ -62,13 +62,36 @@ def _open(shared, monkeypatch, prompt, *, limits=None):
 @pytest.fixture
 def log_card(ephemeral_key, shared, monkeypatch, request):
     service = shared.service
-    op, view = _open(shared, monkeypatch, FILL)
+    variant = getattr(request, "param", None)
+    period = variant in ("month", "cross_month", "v1")
+    begin = "2026-06-29" if variant == "cross_month" else "2026-07-01"
+    op, view = _open(shared, monkeypatch, f"汇总 {begin} 至 7 月底的 OA，7 月 31 日填三小时" if period else FILL)
     if plans.CATALOG not in [s["name"] for s in view["toolSession"]["tools"]]:
         view, _ = _step(op, view, "describe", {"keys": [plans.CATALOG, plans.PREVIEW, plans.PREPARE]})
     view, summary = _step(op, view, plans.CATALOG, {"system":"taihua"})
     assert forms.LOG in {e["name"] for e in summary["entries"]}
     args = log.proposal_for(log.parse(FILL, today=date(2026, 8, 30)))
-    if getattr(request, "param", None) == "custom":
+    if period:
+        def period_read(name, worker, arguments):
+            assert arguments["start_date"] == begin and arguments["end_date"] == "2026-07-31"
+            result = shared.read(name, worker, arguments)
+            result["items"][0].update(title="人工修复系统通知 " + result["collection"], date=begin)
+            result["coverage"].update(requestedRange={"start": begin, "end": "2026-07-31"})
+            return result
+
+        monkeypatch.setattr(service.adapter.invoke_capability, "side_effect", period_read)
+        args["constraints"]["temporal"].update(start=begin, end="2026-07-31")
+        args["steps"][-1]["arguments"].update(log_date="2026-07-31", hours=3, project="项目甲")
+        if variant == "v1":
+            args.pop("constraints")
+            args["schemaVersion"] = plans._V1
+            source, sink = args["steps"][0], args["steps"][-1]
+            source["arguments"] = dict(start_date=begin, end_date="2026-07-31", limit=50)
+            draft = dict(stepKey="draft", kind="transform", transformName="work_items_to_log_draft.v1",
+                         dependsOn=[source["stepKey"]], bindings=dict(items=dict(step=source["stepKey"], pointer="/items")))
+            sink["bindings"]["content"].pop("mode")
+            args["steps"] = [source, draft, sink]
+    if variant == "custom":
         for step in args["steps"]:
             step["stepKey"] = "custom_" + step["stepKey"]
             if "dependsOn" in step:
@@ -91,6 +114,9 @@ def log_card(ephemeral_key, shared, monkeypatch, request):
         assert view["mode"] == "continue"
     view, preview = _step(op, view, plans.PREVIEW, args)
     assert preview["compiled"] and preview["requiresTrustedCard"] and not preview["started"]
+    if period:
+        assert preview["dateRange"] == {"start": begin, "end": "2026-07-31"}
+        assert preview["logDate"] == "2026-07-31" and shared.read_calls == 0
     with service.tasks._connect() as db:
         assert not db.execute("SELECT 1 FROM task_plans").fetchone()
     message, task = finish(shared, op, _request(op, view, plans.PREPARE, **args), owner=LOG_OWNER)
@@ -103,6 +129,58 @@ def log_card(ephemeral_key, shared, monkeypatch, request):
 
 def test_single_plan_terminal_uses_daily_reservation(log_card, shared):
     assert shared.read_calls == 2 and current(shared.service, log_card)[1]["canModify"]
+
+
+@pytest.mark.parametrize("variant", ["empty", "partial", "automatic"])
+def test_native_log_terminal_reports_verified_reason_instead_of_phantom_card(ephemeral_key, shared, monkeypatch, variant):
+    service = shared.service
+
+    def read(name, worker, arguments):
+        result = shared.read(name, worker, arguments)
+        if variant == "automatic":
+            result["items"][0]["is_automatic"] = True
+        else:
+            result["items"] = []
+            result["coverage"].update(scannedCount=0, matchedCount=0, hasMore=variant == "partial")
+        return result
+
+    monkeypatch.setattr(service.adapter.invoke_capability, "side_effect", read)
+    op, view = _open(shared, monkeypatch, FILL)
+    if plans.CATALOG not in [s["name"] for s in view["toolSession"]["tools"]]:
+        view, _ = _step(op, view, "describe", {"keys": [plans.CATALOG, plans.PREPARE]})
+    view, summary = _step(op, view, plans.CATALOG, {"system": "taihua"})
+    args = log.proposal_for(log.parse(FILL, today=date(2026, 8, 30)))
+    args["schema_version"] = args.pop("schemaVersion")
+    args["expected_revision"] = summary["catalogRevision"]
+    response = op("toolStep", **_request(op, view, plans.PREPARE, **args))
+    _finish(op, response, "请核对来源和计划。")
+    (_, body), = present(service, LOG_OWNER)
+    decision = post(service, LOG_OWNER, body, decision="confirm")
+    assert decision["state"] == "completed"
+    info = decision["result"]["result"]
+    assert info["sourceComplete"] == (variant != "partial")
+    assert not info["cardPrepared"] and not info["submitted"]
+    assert ("自动记录" in info["message"]) == (variant == "automatic")
+    assert ("未查全" in info["message"]) == (variant == "partial")
+    with service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM field_submissions").fetchone()
+    assert_no_write(service)
+
+
+@pytest.mark.parametrize("log_card,reads", [("month", 2), ("cross_month", 2), ("v1", 1)], indirect=["log_card"])
+def test_monthly_summary_targets_one_day_and_refreshes_frozen_window(log_card, reads, shared, monkeypatch):
+    service = shared.service
+    task, _, sid = current(service, log_card)
+    assert shared.read_calls == reads and task["log_date"] == "2026-07-31"
+    fields = service.field_submissions.get(sid)["form_schema"]["fields"]
+    values = {f["name"]: f.get("value") for f in fields}
+    assert values["log_date"] == "2026-07-31" and float(values["hours"]) == 3
+    assert values["content"].count("人工修复系统通知") == reads
+    assert values["project"] == "项目甲"
+    body = _refresh(shared, monkeypatch, hours=2.5)
+    assert post(service, LOG_OWNER, body, decision="confirm")["state"] == "completed"
+    assert shared.read_calls == reads * 2
+    assert_no_write(service)
 
 
 def _refresh(shared, monkeypatch, *, hours=None, limits=None):

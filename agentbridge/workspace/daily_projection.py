@@ -50,8 +50,8 @@ def _classify(rows, states, group_refs, mentions, complete):
     if (len({(r["title"], r.get("category") or "") for r in rows}) != 1
             or len({r["collection"] for r in rows}) != len(rows)):
         return "excluded", "同一事项编号的记录有冲突，请先核对来源。"
-    if any(_is_automatic_item(title=r["title"], category=r.get("category") or "") for r in rows):
-        return "excluded", "系统通知或自动记录。"
+    if any(_is_automatic_item(r) for r in rows):
+        return "excluded", "OA 来源已标明为自动记录。"
     if "linked" in states and mentions:
         return "linked", f"日志 {_log_list(mentions)} 已明确引用此事项。"
     if mentions or "linked" in states:

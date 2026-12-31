@@ -539,7 +539,7 @@ class TaskPlanRuntimeTests(unittest.TestCase):
         self.assertNotIn("interaction", response)
 
     def test_v2_all_automatic_source_records_explain_checked_empty_preview(self):
-        self.service.source_items[0]["title"] = "系统通知"
+        self.service.source_items[0].update(title="系统通知", is_automatic=True)
         plan = self.create_v2_plan(include_sink=False)
         response = self.runtime.start(plan["plan_id"], user_subject="user-1")
         self.assertEqual(response["plan"]["emptyWorkLog"]["profile"], "preview")

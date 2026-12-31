@@ -70,6 +70,13 @@ def _populate(conn):
 @pytest.fixture
 def windows(lab, monkeypatch):
     lab.grant(SCHEMA, STATS, QUERY, COMMENT)
+    with window_source(lab, monkeypatch):
+        yield lab
+
+
+@contextmanager
+def window_source(lab, monkeypatch):
+    """Use the same real SQL fixture with either a native host or the isolated adapter."""
     with closing(sqlite3.connect(":memory:")) as conn:
         _populate(conn)
 

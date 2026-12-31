@@ -37,9 +37,23 @@ def _candidate(plan):
         return "preview"
 
 
-def _original(service, task, plan, profile, day):
-    """Bind the displayed text to the exact successful transform and its complete single-day OA reads."""
+def _comparison_day(service, plan, profile):
+    window = plan["temporal_context"]["absoluteRange"]
+    if profile != "fill":
+        _require(window["start"] == window["end"])
+        return window["start"]
+    # This proposed date is also checked against the sealed field card before any comparison.
+    with service.tasks._connect() as db:
+        row = db.execute("""SELECT arguments_json FROM task_plan_steps
+                            WHERE plan_id=? AND step_key=? AND capability_name=?""",
+                         (plan["plan_id"], plan["steps"][-1]["step_key"], _WRITE)).fetchone()
+        return json.loads(row[0])["log_date"]
+
+
+def _original(service, task, plan, profile):
+    """Bind the displayed text to the exact successful transform and its complete OA window."""
     subject, tid = task["user_subject"], task["task_id"]
+    window = plan["temporal_context"]["absoluteRange"]
     steps = plan["steps"][:-1] if profile == "fill" else plan["steps"]
     reads, merge, draft = steps[:-2], steps[-2], steps[-1]
     _require(plan["parent_task_id"] == tid and plan["user_subject"] == subject
@@ -58,9 +72,9 @@ def _original(service, task, plan, profile, day):
                  and step["output_hash"] == json_hash(op["result"]))
         if step["capability_name"]:
             arguments = op["input_summary"]
-            _require(arguments["start_date"] == arguments["end_date"] == day
+            _require({"start": arguments.get("start_date"), "end": arguments.get("end_date")} == window
                      and step["input_hash"] == op["input_hash"] == json_hash(arguments))
-            conversation_worklog._checked_rows(op["result"], step["capability_name"].split(".")[2], day)
+            conversation_worklog._checked_rows(op["result"], step["capability_name"].split(".")[2], window)
     projection = plan["result_projection"]
     # Public projections omit the included_items array. Compare against the hashed original only.
     result = op["result"]
@@ -68,7 +82,7 @@ def _original(service, task, plan, profile, day):
              and projection["stepKey"] == draft["step_key"] and projection["operationId"] == draft["operation_id"]
              and projection["resultHash"] == draft["output_hash"] and projection["result"]["draft"] == result["draft"]
              and result["coverage"]["status"] == "complete" and not result["source_incomplete"]
-             and result["coverage"]["requestedRange"] == {"start": day, "end": day}
+             and result["coverage"]["requestedRange"] == window
              and result["draft"] and public_mirror_text(result["draft"]) == result["draft"])
     return result
 
@@ -95,7 +109,6 @@ def _card(db, service, task, plan, session, day, draft):
 def _scope(service, account, task, plan, profile, day):
     subject, tid = account["user_subject"], task["task_id"]
     _require(task["user_subject"] == subject and profile and plan["temporal_context"]["timeZone"] == "Asia/Shanghai"
-             and plan["temporal_context"]["absoluteRange"] == {"start": day, "end": day}
              and date.fromisoformat(day).isoformat() == day <= actions._now().astimezone(_ZONE).date().isoformat())
     service.require_task_result_access(user_subject=subject, task_id=tid)
     service.validate_task_plan_authority(plan)
@@ -103,7 +116,7 @@ def _scope(service, account, task, plan, profile, day):
     service.user_grants.require_capability(subject, _READ, {"start_date": day, "end_date": day, "limit": 500})
     session = _session(service, subject, "taihua")
     _require(session and service.registry.get(_READ).effect == "read")
-    result = _original(service, task, plan, profile, day)
+    result = _original(service, task, plan, profile)
     with service.tasks._connect() as db:
         db.execute("BEGIN")
         actions._account(db, account)
@@ -148,7 +161,7 @@ def offer(service, account, task, plan):
     if not isinstance(projection, dict) or not isinstance(projection.get("result"), dict) or not projection["result"].get("draft"):
         return None
     try:
-        day = plan["temporal_context"]["absoluteRange"]["start"]
+        day = _comparison_day(service, plan, profile)
         revision, _, _, card, _ = _scope(service, account, task, plan, profile, day)
     except _ERRORS:
         return {"status": "forbidden", "readOnly": True, "message": _DENIED}
@@ -188,8 +201,9 @@ def compare(service, account, task_id, body, *, session_valid):
         _require(session_valid())
         task = service.tasks.get_task(task_id, user_subject=subject)
         plan = service.task_plans.get_for_task(parent_task_id=task_id, user_subject=subject)
-        day = plan["temporal_context"]["absoluteRange"]["start"]
-        scope = _scope(service, account, task, plan, _candidate(plan), day)
+        profile = _candidate(plan)
+        day = _comparison_day(service, plan, profile)
+        scope = _scope(service, account, task, plan, profile, day)
         _require(scope[0] == body["revision"])
         return day, scope
 

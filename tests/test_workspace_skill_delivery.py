@@ -46,7 +46,8 @@ def original_plan(app, account, run=None, key_style='workspace:', profile='previ
     if empty:
         result = {'empty': True, 'source_incomplete': False, 'coverage': {'status': 'complete'}, 'source_count': 2}
         if empty == 'private_draft':
-            result.update(draft='', included_count=0, excluded_count=2, excluded_automatic_count=2, excluded_duplicate_count=0)
+            result.update(draft='', included_count=0, excluded_count=2, excluded_automatic_count=2,
+                          excluded_duplicate_count=0, automatic_basis='is_automatic')
         else:
             result.update(items=[], item_count=0)
     operation = str(uuid4())

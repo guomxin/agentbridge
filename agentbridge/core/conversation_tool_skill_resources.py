@@ -1,6 +1,8 @@
 """Assigned, versioned methods. The host can never supply a task binding or filesystem path."""
+from copy import deepcopy
+
 from . import conversation_skills as skills
-from .business_skills import skill_bundle
+from .business_skills import dependency_state, skill_bundle
 from .conversation_tool_catalog import _tool, digest
 from .skill_ranking import rank_skill_candidates
 
@@ -21,6 +23,10 @@ TOOLS = {spec["name"]: spec for spec in (
           steps=dict(type="array", minItems=1, maxItems=8, items=dict(
               type="object", additionalProperties=False, required=list(_PART), properties=dict(_PART, version=_ID)))),
 )}
+LEGACY_COMPOSITION = TOOLS[COMPOSITION]
+TOOLS[COMPOSITION] = deepcopy(LEGACY_COMPOSITION)
+TOOLS[COMPOSITION]["parameters"]["properties"]["steps"]["items"]["properties"]["source_id"] = _ID
+TOOLS[COMPOSITION]["description"] += "日志模式可指定获准的 source_id。"
 
 
 def validate(key, args):
@@ -54,6 +60,11 @@ def preflight(service, subject, state, key, args):
                 raise PermissionError
             if step.get("version", item["version"]) != item["version"]:
                 raise ValueError
+            if "source_id" in step:
+                mode = item["profiles"][step["profile"]]
+                if (not state["route"].get("autonomy") or mode["conversation_mode"] != "logs"
+                        or step["source_id"] not in mode["read_paths"]):
+                    raise PermissionError
 
 
 def _discover(service, subject, row, state, args, available):
@@ -68,6 +79,8 @@ def _discover(service, subject, row, state, args, available):
         for name, mode in item["profiles"].items():
             profile = dict(profile=name, resources=[], conversation_mode=mode["conversation_mode"],
                            dependencies=_dependencies(mode))
+            if mode["conversation_mode"] == "logs" and state["route"].get("autonomy"):
+                profile["sources"] = mode["sources"]
             if mode.get("description"):
                 profile["description"] = mode["description"]
             # Data readers / controlled tasks load their references only on the original task.
@@ -98,12 +111,31 @@ def read(service, host, row, state, key, args, check_current):
     if key == COMPOSITION:
         steps = [{k: step[k] for k in _PART} for step in args["steps"]]
         result = service.skill_authoring.dispatch(owner, "composition", dict(steps=steps))
-        if any(s["version"] != available[s["skill_id"]]["version"] for s in result["steps"]):
-            raise PermissionError
-        return dict(available=result["available"], started=False, steps=[
-            dict(step=s["step"], skill_id=s["skill_id"], profile=s["profile"],
-                 version=s["version"], available=s["dependencies"]["available"], input=s["input"],
-                 output=s["output"], dependencies=_dependencies(s["dependencies"])) for s in result["steps"]])
+        checked = []
+        for requested, step in zip(args["steps"], result["steps"], strict=True):
+            sid, profile = step["skill_id"], step["profile"]
+            item = available[sid]
+            if step["version"] != item["version"] or step["version"] != requested.get("version", item["version"]):
+                raise PermissionError
+            mode = item["profiles"][profile]
+            dependencies = _dependencies(mode)
+            source = {}
+            if "source_id" in requested:
+                selected = requested["source_id"]
+                bundle = service.skills.available_item(owner, sid, profile)
+                if selected not in mode.get("read_paths", {}) or bundle["content_hash"] != item["content_hash"]:
+                    raise PermissionError
+                dep = dependency_state(service, owner, bundle["manifest"], profile, selected)
+                if not dep["available"] or selected not in dep["read_paths"]:
+                    raise PermissionError
+                source.update(source_id=selected)
+                dependencies.update(available=True, needs_source=False)
+            elif bool(step["dependencies"]["available"]) != dependencies["available"]:
+                raise PermissionError
+            checked.append(dict(step=step["step"], skill_id=sid, profile=profile, version=step["version"],
+                                available=dependencies["available"], input=step["input"], output=step["output"],
+                                dependencies=dependencies, **source))
+        return dict(available=all(s["available"] for s in checked), started=False, steps=checked)
     entry = state["private"]["methodRefs"][args["resourceRef"]]
     sid, profile, version, stamp, path = entry
     item = available[sid]

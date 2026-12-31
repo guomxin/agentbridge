@@ -287,6 +287,7 @@ def _compile_week_comparison(arguments):
     direction = (sort_order or ('asc' if sort_by == 'group' else 'desc')).upper()
     b_sql = baseline.statement.rsplit(' ORDER BY ', 1)[0]
     c_sql = current.statement.rsplit(' ORDER BY ', 1)[0]
+    denominator = ', count(*) OVER () AS total_groups' if top_n is not None else ''
     statement = f'''WITH baseline AS ({b_sql}), current_week AS ({c_sql}),
         joined AS (
             SELECT CAST(%s AS text) AS baseline_start_date, CAST(%s AS text) AS baseline_end_date_exclusive,
@@ -307,7 +308,7 @@ def _compile_week_comparison(arguments):
               ON (b.group_id IS NULL) = (c.group_id IS NULL)
              AND COALESCE(b.group_id, 0) = COALESCE(c.group_id, 0)
         )
-        SELECT * FROM joined ORDER BY {sort_col} {direction}, group_id ASC NULLS LAST'''
+        SELECT *{denominator} FROM joined ORDER BY {sort_col} {direction}, group_id ASC NULLS LAST'''
     params = baseline.params + current.params + bounds
     limit = 200
     if top_n is not None:
@@ -572,6 +573,10 @@ def _compile_single_window(capability, arguments, *, source_scope=''):
                       'none': ('NULL::text', 'NULL::text')}
             key, label = groups[group]
             metrics = ', '.join(f'{expression} AS {name}' for name, expression in LOG_METRICS.items())
+            if top_n is not None or group == 'project_hours_top10':
+                # Evaluate before ranking or LIMIT. This is the number of
+                # matching groups, not the number of underlying work logs.
+                metrics += ', count(*) OVER () AS total_groups'
             sql = f'SELECT {key} AS group_id,{label} AS group_label,{metrics}' + base
             if group != 'none':
                 sql += ' GROUP BY 1,2'

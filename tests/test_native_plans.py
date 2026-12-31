@@ -263,6 +263,15 @@ def test_original_read_only_terminal(client, history):
     assert all(s["effect"] == "read" for s in plan["steps"])
     if history:
         assert plan["report"]["delivery_complete"] is False and "cursor" not in json.dumps(plan)
+        before = len(client.rows("SELECT * FROM operations"))
+        _open(client, "查看原计划报告")
+        reply, = client.call((plans.GET, {"plan_id": plan["planId"], "view": "report"}))
+        if "text" in reply:
+            reply = json.loads(reply["text"])
+        original = reply["result"]["plan"]["savedResult"]
+        assert original["available"] and original["total"] == plan["report"]["total"]
+        assert not any(private in str(original) for private in ("cursor", "target_ref", "query_id"))
+        assert len(client.rows("SELECT * FROM operations")) == before
     assert not client.rows("SELECT * FROM operations WHERE capability_name LIKE '%.prepare'")
 
 
@@ -315,3 +324,116 @@ def test_model_graph_uses_the_real_compiler_without_a_canned_source_or_detail_wa
     plan = approved["result"]["plan"]
     assert plan["state"] == "succeeded"
     assert [step["stepKey"] for step in plan["steps"]] == ["requests", "outline"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_draft_body_reuses_private_plan_without_a_second_source_read(client, legacy, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    args = _args(client, legacy=legacy)
+    started = confirm(client, (plans.PREPARE, args))["result"]["plan"]
+    assert started["state"] == "succeeded" and DONE not in str(started)
+    before = len(client.rows("SELECT * FROM operations"))
+    _open(client, "核对这个计划的原始日志草稿")
+    params = dict(plan_id=started["planId"], view="draft")
+    result, = client.call((plans.GET, params))
+    body = result["result"]["plan"]["savedResult"]
+    assert body["available"] and DONE in body["text"] and body["nextOffset"] is None
+    assert "operationId" not in str(body) and "taskId" not in str(body)
+    wrong, = client.call((plans.GET, dict(params, result_version="1" * 64)))
+    assert wrong["result"]["plan"]["savedResult"]["reason"] == "result_version_changed"
+    assert len(client.rows("SELECT * FROM operations")) == before
+    assert len(client.rows("SELECT * FROM task_plans")) == 1
+
+
+@pytest.mark.parametrize("kind,temporal,end", [
+    ("until", {"end": "2026-11-30"}, "2026-11-30"),
+    ("since", {"start": "2025-12-29"}, "2026-01-01"),
+    ("rolling_days", {"days": 3}, "2026-01-01"),
+])
+def test_unilateral_dates_survive_recompilation_after_new_year(kind, temporal, end):
+    from datetime import datetime
+    proposal = proposal_for(dict(profile="preview", collections=["done","sent"], log_date=DAY))
+    proposal["constraints"]["temporal"] = {"kind": kind, **temporal}
+    frozen, context = plans._window({"created": datetime.fromisoformat("2025-12-31T16:00:00+00:00").timestamp()},
+                                    proposal, proposal["constraints"])
+    assert context["absoluteRange"]["end"] == end and context["timeZone"] == "Asia/Shanghai"
+    compiled, again = plans.compile_temporal_constraints(frozen, accepted_at="2026-01-02T17:00:00+00:00")
+    assert again["stepDateBasis"] == {"done": "processed_at", "sent": "initiated_at"}
+    assert again["absoluteRange"] == context["absoluteRange"]
+    assert compiled["steps"] == frozen["steps"]
+    if kind == "until":
+        assert frozen["constraints"]["temporal"] == {"kind": "until", "end": end}
+        assert "start_date" not in compiled["steps"][0]["arguments"]
+
+
+def test_until_through_native_preview_confirmation_and_actual_request(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    args = _args(client, temporal={"kind":"until","end":"2026-11-30"}, period="截至十一月底")
+    preview, = client.call((plans.PREVIEW, args))
+    dates = {"start": None, "end":"2026-11-30"}
+    assert preview["result"]["dateRange"] == dates and not preview["result"]["started"]
+    assert not client.rows("SELECT * FROM task_plans")
+    plan = confirm(client, (plans.PREPARE, args))["result"]["plan"]
+    assert plan["state"] == "succeeded" and plan["temporalContext"]["absoluteRange"] == dates
+    row, = client.rows("SELECT input_summary_json FROM operations WHERE capability_name='oa.workflow.done.list'")
+    actual = json.loads(row["input_summary_json"])
+    assert actual["end_date"] == dates["end"] and "start_date" not in actual
+
+
+def test_overlapping_windows_recover_and_late_progress_never_restart(client, monkeypatch):
+    from unittest.mock import patch
+    from agentbridge.core.task_plan_runtime import TaskPlanRuntime
+
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    args = _args(client)
+    args.pop("constraints")
+    args["windows"] = [dict(temporal=dict(kind="absolute_range", start=start, end=end))
+                       for start, end in (("2026-08-29", DAY), (DAY, "2026-08-31"))]
+    preview, = client.call((plans.PREVIEW, args))
+    args = dict(args, previewRef=preview["result"]["previewRef"])
+    service = client.service
+    start = service.task_plan_runtime.start
+    launches = []
+
+    def interrupt(plan_id, *, user_subject):
+        launches.append(plan_id)
+        if len(launches) == 1:
+            return start(plan_id, user_subject=user_subject)
+        return service.get_task_plan(plan_id=plan_id, user_subject=user_subject)
+
+    with patch.object(service.task_plan_runtime, "start", side_effect=interrupt):
+        first, last = confirm(client, (plans.PREPARE, args))["result"]["plans"]
+    assert first["state"] == "succeeded" and last["state"] == "validated"
+    service.task_plan_runtime = TaskPlanRuntime(service=service, plans=service.task_plans, transforms=service.transforms)
+    service.cancel_task_plan(user_subject=OWNER, plan_id=last["planId"])
+    assert not service.task_plan_runtime.recover()["advanced"]
+    late = service.task_plan_runtime.advance(last["planId"], user_subject=OWNER)
+    assert late["plan"]["state"] == "canceled"
+    assert len(client.rows("SELECT 1 FROM operations WHERE capability_name='oa.workflow.done.list'")) == 1
+    for _ in range(2):
+        _open(client, "查两项原计划进度")
+        statuses = client.call(*[(plans.GET, dict(plan_id=pid)) for pid in launches])
+        assert [r["result"]["plan"]["state"] for r in statuses] == ["succeeded", "canceled"]
+        client.finish("第一项完成，第二项已取消。")
+    assert len(client.rows("SELECT 1 FROM operations WHERE capability_name='oa.workflow.done.list'")) == 1
+    assert len(client.rows("SELECT 1 FROM task_plans")) == 2
+
+
+def test_original_draft_rejected_after_oa_principal_replacement(client):
+    from agentbridge.core.conversation_plan_results import read_saved
+    started = confirm(client, (plans.PREPARE, _args(client)))["result"]["plan"]
+    service = client.service
+    view = service.get_task_plan(user_subject=OWNER, plan_id=started["planId"])["plan"]
+    assert read_saved(service, OWNER, view, dict(view="draft"))["available"]
+    sid = service.sessions.find(user_subject=OWNER, system_id="oa")["session_id"]
+    service.sessions.rebind_expected_principal(sid, expected_principal_ref="other", reason="synthetic replacement")
+    service.sessions.activate(sid, observed_principal_ref="other")
+    with pytest.raises(PermissionError):
+        read_saved(service, OWNER, view, dict(view="draft"))
+
+
+@pytest.mark.parametrize("args", [{"view": "report", "offset": 1}, {"view": "draft", "offset": False},
+                                   {"view": "status", "result_version": "a" * 64}, {"view": "raw"}])
+def test_saved_pages_reject_unversioned_or_unsupported_inputs(args):
+    with pytest.raises(ValueError):
+        plans.validate(plans.GET, dict(plan_id=uuid4().hex, **args))

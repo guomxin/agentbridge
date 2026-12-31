@@ -933,6 +933,7 @@ async function executeChatMessage(
   skillChoice,
   contextOverride,
   digestSelection,
+  internalRead = false,
 ) {
   if (state.conversationBlocked || state.hostChanging || state.conversationSwitching || state.conversation?.activeId &&
       (form.inert || state.hostBlocked || (state.turnNeedsReview && !contextOverride))) {
@@ -991,7 +992,7 @@ async function executeChatMessage(
     const hostSelection = continuationTaskId ? { continuationTaskId }
       : { instanceId: choices.default_instance_id, expectedRevision: choices.revision };
     if (!skillTrial && !continuationTaskId) {
-      const limits = contextOverride?.confirmedItem ? {noFetch:true, noSend:true}
+      const limits = contextOverride?.confirmedItem ? (internalRead ? {noSend:true} : {noFetch:true, noSend:true})
         : original?.activeId && !contextOverride ? conversations.turn.limits() : {};
       const context = await conversations.turn.prepare(contextOverride);
       scope.assertCurrent();

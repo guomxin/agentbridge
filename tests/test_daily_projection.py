@@ -24,7 +24,7 @@ def _sections(report):
 def test_summary_cites_authoritative_records_and_draft_only_uses_confirmed_items(workspace):
     service, account, data, calls = workspace
     data["done"].append(dict(_entry("done", "2468", "施工验收"), category="工程"))
-    data["sent"].append(dict(_entry("sent", "1357", "自动生成的事项"), category="系统通知"))
+    data["sent"].append(dict(_entry("sent", "1357", "自动生成的事项"), category="系统通知", is_automatic=True))
     data["logs"].append(dict(_log("log-3", "参加例会"), projectName="研发部", hours=1.5))
     report = compare_day(service, account, DAY, refresh=True)
     original = deepcopy(report)
@@ -79,7 +79,7 @@ def test_duplicate_roles_conflicts_and_ambiguous_explicit_references():
     rows = [_row("a", "资料整理", "sent"), _row("a", "资料整理"),
             _row("b", "工程项目"), _row("b", "其他项目", "sent"),
             _row("c", "制度修订", "sent"), _row("c", "制度修订"),
-            _row("d", "自动发起每周事项"), _row("e", "工作项", category="自动触发"),
+            _row("d", "自动发起每周事项", is_automatic=True), _row("e", "工作项", is_automatic=True),
             _row("f", "采购"), _row("f", "采购", "sent", category="财务")]
     logs = [{"id": "daily", "content": "核实 OA 事项编号：c", "hours": 2.0}]
     report = _report(rows, logs)
@@ -142,3 +142,19 @@ def test_never_deliver_a_truncated_preview():
         preview_day(report, refs)
     too_long = _report([_row("long", "字" * 241)])
     assert not _sections(too_long)["excluded"][0]["selectable"]
+
+
+def test_verified_origin_can_leave_notifications_selectable(workspace):
+    service, account, data, calls = workspace
+    data["done"] = [dict(_entry("done", str(i), "修复系统通知重复发送"), category="自动触发")
+                    for i in range(3)]
+    data["done"][1]["is_automatic"] = False
+    data["done"][2]["is_automatic"] = True
+    data["done"].append(dict(data["done"][0]))
+    data["sent"] = data["logs"] = []
+    report = compare_day(service, account, DAY, refresh=True)
+    sections = _sections(report)
+    assert len(sections["excluded"]) == 1
+    assert "自动记录" in sections["excluded"][0]["reason"]
+    draft = preview_day(report, [r["ref"] for r in sections["suggested"]])
+    assert draft.count("修复系统通知重复发送") == 2

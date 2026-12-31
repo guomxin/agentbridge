@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 import secrets
 import threading
 
@@ -22,6 +22,23 @@ class _Snapshot:
     receipts: dict
     facts: str
     preview: str | None = None
+
+
+@dataclass(frozen=True)
+class _Choice:
+    snapshot: str
+    refs: tuple
+    log_date: str
+    version: str
+    origin: dict
+    generations: dict
+
+
+def log_day(day):
+    if (not isinstance(day, str) or date.fromisoformat(day).isoformat() != day
+            or day > actions._now().astimezone(_ZONE).date().isoformat()):
+        raise ValueError("请选择北京时间今天或更早的填报日期。")
+    return day
 
 
 def _scope(service, host):
@@ -68,6 +85,7 @@ class DailyWork:
         self._lock = threading.Lock()
         self._busy = set()
         self._snapshots = {}
+        self._choices = {}
 
     @contextmanager
     def _guard(self, subject):
@@ -77,13 +95,15 @@ class DailyWork:
             self._busy.add(subject)
             now = actions._now().isoformat()
             self._snapshots = {k: v for k, v in self._snapshots.items() if v.expires > now}
+            self._choices = {k: v for k, v in self._choices.items() if v.snapshot in self._snapshots}
         try:
             yield
         finally:
             with self._lock:
                 self._busy.discard(subject)
 
-    def handle(self, service, account, verify, *, day=None, snapshot=None, refs=None, prepare=False, telegram=False):
+    def handle(self, service, account, verify, *, day=None, snapshot=None, refs=None, prepare=False, telegram=False,
+               log_date=None, handoff=False):
         host = verify()
         with self._guard(host["user_subject"]):
             scope = _scope(service, host)
@@ -130,25 +150,90 @@ class DailyWork:
                         **({"pending": pending} if pending else {})}
             from .daily_prepare import available, prepare_card
             draft = preview_day(report, refs)
-            fingerprint = _hash([refs, draft])
+            target = log_day(saved.day if log_date is None else log_date)
+            fingerprint = _hash([refs, draft, target])
             if prepare:
                 if saved.preview != fingerprint:
                     raise WorkspaceConflictError("请先预览相同事项再核对填写卡。")
                 return prepare_card(service, check, host, report, refs, draft, snapshot, saved.expires,
-                                    lambda: read(saved.day, {}, True), telegram=telegram)
-            saved.preview = fingerprint
-            can_prepare, hint = available(service, host, report)
-            return {**base, "draft": draft, "canPrepare": can_prepare, "prepareHint": hint,
-                    **({"originalTaskId": report["originalTaskId"]} if report.get("originalTaskId") else {})}
+                                    telegram=telegram, log_date=target)
+            if handoff:
+                from agentbridge.core import conversations
+                with service.tasks._connect() as db:
+                    routes = conversations.endpoints(db, host["user_subject"])
+                if host["endpoint_id"] not in routes:
+                    raise PermissionError("请先连接统一会话。")
+                origin = {k: account[k] for k in ("account_id", "user_subject", "endpoint_id", "endpoint_key",
+                                                 "openclaw_session_key", "_workspace_view_instance")}
+                origin["revision"] = host["preference_revision"]
+            with self._lock:
+                if handoff:
+                    self._choices[host["user_subject"]] = _Choice(snapshot, tuple(refs), target, secrets.token_hex(16),
+                        origin, {k: r["generation"] for k, r in routes.items()})
+                elif not telegram and (choice := self._choices.get(host["user_subject"])) and choice.snapshot == snapshot:
+                    self._choices.pop(host["user_subject"])
+                saved.preview = fingerprint
+            can_prepare, hint = available(service, host, report, target)
+            return {**base, "draft": draft, "canPrepare": can_prepare, "prepareHint": hint, "logDate": target,
+                    "sharedSelection": handoff,
+                    **({"originalTaskId": report["originalTaskId"]}
+                       if target == saved.day and report.get("originalTaskId") else {})}
+
+    def has_handoff(self, subject, endpoint):
+        """Catalog priority only. Reading a selection still requires selected() and its checks."""
+        with self._lock:
+            choice = self._choices.get(subject)
+            saved = self._snapshots.get(choice.snapshot) if choice else None
+            return bool(saved and endpoint in choice.generations and saved.expires > actions._now().isoformat())
+
+    def selected(self, service, row):
+        """Re-open the owner's explicit web handoff, never any other day's last list."""
+        from agentbridge.core import conversations
+        from .daily_projection import selected_rows
+        subject = row["subject"]
+        with self._guard(subject):
+            with self._lock:
+                choice = self._choices.get(subject)
+                saved = self._snapshots.get(choice.snapshot) if choice else None
+            if not saved:
+                raise ValueError("未找到有效的本人勾选。")
+            origin = choice.origin
+
+            def verify():
+                with service.tasks._connect() as db:
+                    db.execute("BEGIN")
+                    actions._account(db, origin)
+                    host = service.workspace.hosts.resolve(db, origin["account_id"],
+                        expected_revision=origin["revision"], allow_selected=True,
+                        instance_id=origin["_workspace_view_instance"])
+                    host = {**host, "preference_revision": origin["revision"]}
+                    routes = conversations.endpoints(db, subject)
+                    members = conversations.members(db, row["conversation"])
+                    if (any(e not in routes or choice.generations.get(e) != routes[e]["generation"]
+                            for e in (host["endpoint_id"], row["endpoint"]))
+                            or not conversations._matches(routes[row["endpoint"]], members.get(row["endpoint"]))
+                            or saved.scope != _scope(service, host)):
+                        raise PermissionError
+                    return host
+
+            report = read_day(service, origin, saved.day, refresh=False, verify=verify, receipts=saved.receipts)
+            refs = list(choice.refs)
+            draft = preview_day(report, refs)
+            if (saved.expires <= actions._now().isoformat() or saved.facts != _facts(report)
+                    or saved.preview != _hash([refs, draft, choice.log_date])):
+                raise PermissionError
+            return choice, report, selected_rows(report, refs), draft, saved.expires
 
 
 def workspace_daily_work(app, account, body, *, prepare=False):
     fields = {"date", "instanceId", "expectedRevision"}
     selected = fields | {"snapshot", "refs"}
-    if (not isinstance(body, dict) or set(body) not in (fields, selected)
-            or (prepare and set(body) != selected) or type(body["expectedRevision"]) is not int
+    optional = {"logDate"} if prepare else {"logDate", "handoff"}
+    if (not isinstance(body, dict) or set(body) != fields and not selected <= set(body) <= selected | optional
+            or (prepare and set(body) == fields) or type(body["expectedRevision"]) is not int
             or not isinstance(body["instanceId"], str) or not isinstance(body["date"], str)
-            or (set(body) == selected and (not isinstance(body["snapshot"], str)
+            or type(body.get("handoff", False)) is not bool or not isinstance(body.get("logDate", ""), str)
+            or ("snapshot" in body and (not isinstance(body["snapshot"], str)
                                           or not isinstance(body["refs"], list)))):
         raise ValueError("请核对日期、宿主与选择。")
 
@@ -164,4 +249,5 @@ def workspace_daily_work(app, account, body, *, prepare=False):
 
     pinned = {**account, "_workspace_view_instance": body["instanceId"]}
     return app.service.daily_work.handle(app.service, pinned, verify, day=body["date"],
+                                         log_date=body.get("logDate"), handoff=body.get("handoff", False),
                                          snapshot=body.get("snapshot"), refs=body.get("refs"), prepare=prepare)
