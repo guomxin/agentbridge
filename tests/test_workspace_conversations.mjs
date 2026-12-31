@@ -2033,6 +2033,95 @@ test("autoContinue requires the presented completion revision, " + phase, async 
   assert.equal(f.sends[0][8].viewId, phase === "repaint" ? "repainted-v3" : "signed-v3");
 });
 
+async function cancelFixture() {
+  const item = {actionId:"cancel-task", kind:"cancellation", position:0, proof:"p1", revision:1,
+    expires:Date.now()/1000 + 120, state:"waiting", task:{title:"待核对", canCancel:true}};
+  const data = {...active, messages:[{...active.messages[1], items:[item]}],
+    context:{viewProtocol:2, window:0, viewId:"view-1", seen:[[1,"v1"]], items:[[1,item.actionId,0,1,item.proof]]}};
+  const f = await fixture(data);
+  f.writes = () => f.posts.filter(p => p.action === "cancelItem");
+  f.decide = () => { throw Object.assign(new Error("changed"), {status:409,code:"CONVERSATION_CHANGED"}); };
+  f.respond = body => body.action === "present"
+    ? {recorded:true, rendered:{...body.context, viewId:"ack-" + body.context.viewId,
+        page:body.render.page, sequence:body.render.sequence}}
+    : f.decide(body);
+  f.ui.render();
+  return f;
+}
+
+for (const read of ["same", "failed-then-renewed"])
+test("cancelItem conflict replaces disabled controls only after refresh, never replays the decision: " + read, async () => {
+  const f = await cancelFixture();
+  const previous = taskButton(f, "确认取消原任务");
+  const next = {...f.data, context:{...f.data.context, viewId:"view-2"}};
+  if (read !== "same") f.data = null;
+  await previous.events.click();
+  assert.equal(previous.disabled, true);
+  assert.equal(f.writes().length, 1);
+  if (read !== "same") {
+    assert.equal(taskButton(f, "确认取消原任务"), previous);
+    f.data = next;
+    assert.ok(await f.ui.refresh());
+  }
+  const current = taskButton(f, "确认取消原任务");
+  assert.notEqual(current, previous);
+  assert.ok(!current.disabled && !taskButton(f, "保留原任务").disabled);
+  previous.disabled = false;
+  await previous.events.click();
+  assert.equal(f.writes().length, 1);
+  f.decide = () => ({state:"completed"});
+  await current.events.click();
+  assert.deepEqual(f.writes().map(p => p.context.viewId), ["ack-view-1", read === "same" ? "ack-view-1" : "ack-view-2"]);
+});
+
+test("cancelItem conflict only accepts the newly presented version", async () => {
+  const f = await cancelFixture();
+  const previous = taskButton(f, "保留原任务");
+  const row = f.data.messages[0];
+  const item = {...row.items[0], revision:2, proof:"p2"};
+  f.data = {...f.data, messages:[{...row, items:[item]}],
+    context:{...f.data.context, viewId:"view-2", items:[[1,item.actionId,0,2,item.proof]]}};
+  await previous.events.click();
+  previous.disabled = false;
+  await previous.events.click();
+  assert.equal(f.writes().length, 1);
+  f.decide = () => ({state:"completed"});
+  await taskButton(f, "保留原任务").events.click();
+  assert.deepEqual(f.writes().map(p => [p.revision,p.proof,p.decision]), [[1,"p1","reject"],[2,"p2","reject"]]);
+});
+
+test("cancelItem does not submit a replacement that lacks the matching rendered proof", async () => {
+  const f = await cancelFixture();
+  const row = f.data.messages[0];
+  f.data = {...f.data, messages:[{...row, items:[{...row.items[0], proof:"p2", revision:2}]}],
+    context:{...f.data.context, viewId:"stale-receipt"}};
+  await taskButton(f, "确认取消原任务").events.click();
+  await taskButton(f, "确认取消原任务").events.click();
+  assert.equal(f.writes().length, 1);
+});
+
+test("cancelItem in flight and unknown outcomes stay locked across row replacement", async () => {
+  const f = await cancelFixture();
+  const pending = Promise.withResolvers();
+  f.decide = () => pending.promise;
+  const clicked = taskButton(f, "确认取消原任务").events.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.writes().length, 1);
+  for (const phase of ["pending","unknown"]) {
+    const row = f.data.messages[0];
+    f.data = {...f.data, messages:[{...row, items:[{...row.items[0],summary:phase}]}]};
+    assert.ok(await f.ui.refresh());
+    const other = taskButton(f, "保留原任务");
+    assert.equal(other.disabled, true);
+    await other.events.click();
+    assert.equal(f.writes().length, 1);
+    if (phase === "pending") {
+      pending.resolve({state:"unknown"});
+      await clicked;
+    }
+  }
+});
+
 function scopedOARead(overrides) {
   const item = {actionId:"oa-reader", kind:"confirm", position:0, proof:"proof-one", revision:1, state:"waiting",
     expires:Date.now()/1000+120, title:"OA 正文确认", summary:"仅该事项，可能标为已读", ...overrides};

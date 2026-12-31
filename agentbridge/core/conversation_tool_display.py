@@ -210,6 +210,17 @@ def _scope(key, result, rows, *, selected=False):
             return
     elif key not in {catalog.CATALOG, DATABASE, "taihua_project_search"}:
         coverage = result.get("coverage") or {}
+        # A complete first page can be ordered and acknowledged independently.
+        # Never give unseen pages or the adapter's tie probe a display position.
+        total = result.get("total")
+        if (key == "smartlight_alarm_list" and result.get("alarmSource") == "rtu"
+                and result.get("page") == 1 and n > 0 and result.get("count") == result.get("size") == n
+                and isinstance(coverage, dict) and coverage.get("dateScope") == "returned_page"
+                and coverage.get("complete") is False and coverage.get("status") == "partial"
+                and all(coverage.get(k) == n for k in ("matchedCount", "scannedCount", "parseableCount"))
+                and type(total) is int and total > n and not result.get("partial") and not result.get("truncated")
+                and not any(result.get(k) is False for k in ("hasMore", "has_more"))):
+            return f"仅含首页 {n} 项，来源共 {total} 项"
         if isinstance(coverage, dict) and coverage.get("complete") is False:
             return
         if (result.get("total") != n and (result.get("total") is not None
@@ -224,7 +235,7 @@ def _scope(key, result, rows, *, selected=False):
 
 
 def prepare(state, calls, outputs):
-    """A failed or incomplete read always goes back to the original model."""
+    """Only present verified rows with an explicit, bounded scope."""
     if (len(calls) != 1 or calls[0]["args"].get("display") != "list" or state.get("analysis")
             or state.get("pendingReads") or state.get("confirmedItem") or state.get("choice")
             or state["private"].get("pendingPreview") or not enabled("presentation-use")):

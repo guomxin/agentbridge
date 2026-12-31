@@ -68,6 +68,44 @@ def _source(view):
     return dict(resultRef=source["resultRef"], displayPosition=2)
 
 
+@pytest.mark.parametrize("host", HOSTS)
+def test_first_page_alarm_order_remains_actionable_with_more_pages(alarm_lab, host, monkeypatch):
+    lab = alarm_lab
+    adapter = lab.service._adapters_by_system["smartlight"]
+    rows = list(lab.data["alarms"].values())
+    rows.extend(dict(rows[-1], hitchAlarmId=f"a{i}", rtuName=f"合成设备{i}") for i in range(4, 9))
+
+    def first_page(*_, size, page, **kwargs):
+        assert page == 1
+        return dict(RtuHisHitchAlarm=dict(list=rows[:size], totalCount=len(rows)))
+
+    monkeypatch.setattr(adapter, "_alarm_list_page", first_page)
+    op, view = lab.start(host + "-web", "取首页 3 条，再按 3、1 排序")
+    view, (result,) = _group(op, view, (alarms.LIST, dict(page=1, size=3)))
+    answer = direct(lab, op, view, "read_result", dict(resultRef=result["resultRef"], positions=[3, 1]))
+    assert "首页 3 项" in answer and "共 8 项" in answer and "展示 2 项" in answer
+    assert answer.index("合成设备3") < answer.index("合成设备1")
+    assert "合成设备2" not in answer and "合成设备4" not in answer
+    _card(lab, host, remark="")
+
+
+@pytest.mark.parametrize("delta", [
+    dict(page=2), dict(total=None), dict(total=1), dict(count=2), dict(size=4),
+    dict(hasMore=False), dict(truncated=True), dict(partial=True), dict(coverage={}),
+    dict(coverage=dict(status="partial", dateScope="returned_page", complete=False,
+                       scannedCount=3, matchedCount=3, parseableCount=2)),
+])
+def test_inconsistent_alarm_page_never_certifies_display_order(delta):
+    from agentbridge.core import conversation_tool_display as display
+    coverage = dict(status="partial", dateScope="returned_page", complete=False,
+                    scannedCount=3, matchedCount=3, parseableCount=3)
+    data = dict(page=1, size=3, count=3, total=8, coverage=coverage, alarmSource="rtu",
+                items=[dict(id=str(i), device=f"合成设备{i}") for i in range(3)])
+    data.update(delta)
+    call = dict(key=alarms.LIST, args=dict(display="list"))
+    assert display.prepare(dict(private={}), [call], [dict(status="succeeded", result=data)]) is None
+
+
 def _action(lab, host, name, text, **values):
     op, view = lab.start(host + "-web", text)
     answer = direct(lab, op, view, forms.KEYS[name], dict(mode="prepare", **_source(view), **values),
@@ -251,6 +289,90 @@ def test_batch_receipt_has_per_item_evidence_without_task_handles(lab, shared_oa
     assert all(value not in str(result) for value in (tid, aid, sid, "private-"))
     _finish(op, view, "第一条已核验，第二条待确认，第三条未开始。")
     assert len(lab.oa.writes) == 1
+
+
+def _weekly_cancellation(lab, monkeypatch):
+    from tests.test_native_workflow_lists import _hint
+
+    begin = _autonomy(lab, make_start(lab, monkeypatch), monkeypatch)
+    policy = json.loads(os.environ[catalog.ROUTES])
+    policy["routes"][0]["operations"] = True
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(policy))
+    lab.oa.data["affairs"].clear()
+    for i in range(2):
+        lab.oa.add_affair(f"weekly-{i}", profile="weekly_report")
+        lab.oa.data["affairs"][f"weekly-{i}"]["source"]["date"] = f"2026-10-1{i}"
+    lab.oa.persist()
+
+    op, view = begin("列出 OA 待办")
+    direct(lab, op, view, "oa_workflow_pending_list", dict(limit=10), shown=False)
+    op, view = begin("按相反顺序展示刚才的清单")
+    direct(lab, op, view, "read_result", dict(resultRef=_hint(view)["resultRef"], positions=[2, 1]), shown=False)
+    op, view = begin("处理第二项周报")
+    hint = _hint(view)
+    assert [(r["sourcePosition"], r["displayPosition"]) for r in hint["items"]] == [(2, 1), (1, 2)]
+    args = dict(mode="prepare", listRef=hint["listRef"], rowRef=hint["items"][1]["rowRef"])
+    direct(lab, op, view, forms.KEYS["oa.weekly_report.acknowledgement.prepare"], args, shown=False, display="card")
+    (card, _), = present(lab.service, OA_OWNER)
+    assert card["kind"] == "card" and card["task"]["card"]["action"] == "open"
+
+    op, view = begin("取消刚才生成的周报核对卡")
+    view, listing = _step(op, view, operations.INTERACTION, {})
+    target, = listing["items"]
+    assert target["canCancel"] and target["revision"] == card["revision"]
+    assert (target["originTicket"], target["displayPosition"]) == (3, 1)
+    view, (proposal,) = _group(op, view, (operations.CANCEL, dict(taskRef=target["taskRef"])))
+    assert proposal["status"] == "confirmation_required"
+    _finish(op, view, "请本人确认取消周报核对卡。")
+    (challenge, body), = present(lab.service, OA_OWNER)
+    assert challenge["kind"] == "cancellation" and "第 3 轮第 1 张" in challenge["summary"]
+    return body
+
+
+@pytest.mark.parametrize("fault", [None, "version", "instance", "released", "revoked"])
+def test_cancel_original_oa_card_after_coordinator_expiry(lab, shared_oa, monkeypatch, ephemeral_key, fault):
+    from agentbridge.core.store_transactions import store_transaction
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from tests.authorization_fixtures import grant_permissions
+    from tests.support.web_items import post
+
+    service = lab.service
+    body = _weekly_cancellation(lab, monkeypatch)
+    with store_transaction(service.tasks) as db:
+        waiting = list(db.execute("""SELECT a.kind, a.task_id FROM conversation_actions a
+            JOIN conversation_item_receipts r USING(turn,action_id,revision)
+            JOIN agent_tasks t ON t.task_id=a.task_id AND t.current_interaction_id=a.interaction_id
+            WHERE a.state='waiting' AND r.endpoint='web' AND r.state='presented' AND t.status='waiting_user'"""))
+        assert sorted(r[0] for r in waiting) == ["cancellation", "card"]
+        tid, = {r[1] for r in waiting}
+        lease = db.execute("SELECT * FROM agent_task_coordinator_leases WHERE task_id=?", (tid,)).fetchone()
+        expires = "2000-01-01T00:00:00+00:00"
+        db.execute("""UPDATE agent_task_coordinator_leases SET expires_at=?,version=?,host_instance_id=?,state=?
+                   WHERE task_id=?""", (expires, lease["version"] + (fault == "version"),
+                   "other-instance" if fault == "instance" else lease["host_instance_id"],
+                   "released" if fault == "released" else lease["state"], tid))
+    if fault == "revoked":
+        permissions = set(service.user_grants.get(OA_OWNER)["permissions"])
+        grant_permissions(service.user_grants, OA_OWNER, permissions - {"oa.weekly_report.approve"})
+
+    if not fault:
+        assert post(service, OA_OWNER, body, action="cancelItem", decision="confirm")["canceled"]
+    # A stale binding and a repeated click must both fail without another effect.
+    with pytest.raises(WorkspaceConflictError):
+        post(service, OA_OWNER, body, action="cancelItem", decision="confirm")
+    with service.tasks._connect() as db:
+        task = db.execute("SELECT status FROM agent_tasks WHERE task_id=?", (tid,)).fetchone()
+        assert task[0] == ("waiting_user" if fault else "canceled")
+        states = [r[0] for r in db.execute("SELECT state FROM conversation_actions WHERE task_id=?", (tid,))]
+        assert states == ["waiting" if fault else "canceled"] * 2
+        effects = db.execute("SELECT state FROM conversation_effects WHERE kind='agentbridge_task_cancel'")
+        assert [r[0] for r in effects] == ([] if fault else ["completed"])
+        after = db.execute("SELECT * FROM agent_task_coordinator_leases WHERE task_id=?", (tid,)).fetchone()
+        assert (after["expires_at"] == expires) == bool(fault)
+        if not fault:
+            assert all(after[k] == lease[k] for k in ("agent_host", "host_instance_id", "version", "state"))
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+    assert not lab.oa.writes
 
 
 def test_alarm_revocation_before_execution_stops_clear(alarm_lab):

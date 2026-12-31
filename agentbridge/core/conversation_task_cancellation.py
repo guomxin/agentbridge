@@ -112,17 +112,28 @@ def decide(db, subject, routes, body, service):
             profile, scopes, plan = cards._authority(service, task, card)
             token = routes[turn["endpoint"]]["credential"]
             cards._verify(db, service, task, card, profile, token, scopes, plan)
-            registration = db.execute("""SELECT r.host_version FROM agent_task_coordinator_leases l
+            registration = db.execute("""SELECT r.host_version, r.registration_id,
+                    julianday(l.expires_at)<=julianday('now') AS expired
+                FROM agent_task_coordinator_leases l
                 JOIN agent_host_registrations r ON r.user_subject=l.user_subject AND r.agent_host=l.agent_host
                   AND r.host_instance_id=l.host_instance_id
                 WHERE l.task_id=? AND l.user_subject=? AND l.agent_host=? AND l.host_instance_id=?
-                  AND l.version=? AND l.state='active' AND julianday(l.expires_at)>julianday('now') AND r.token_id=?""",
+                  AND l.version=? AND l.state='active' AND r.token_id=?""",
                 (tid, subject, task["host"], task["instance"], task["lease_version"],
                  routes[task["endpoint"]]["credential"])).fetchone()
-            if not registration:
+            if not registration or registration["expired"] is None:
                 conv.changed()
-            service.require_host_registration(user_subject=subject, agent_host=task["host"],
-                host_instance_id=task["instance"], host_version=registration["host_version"], minimum_level="L3")
+            verified = service.require_host_registration(user_subject=subject, agent_host=task["host"],
+                host_instance_id=task["instance"], host_version=registration["host_version"],
+                minimum_level="L3", touch_last_seen=False)
+            if verified["registrationId"] != registration["registration_id"]:
+                conv.changed()
+            if registration["expired"]:
+                # The card can outlive a short coordinator lease. Renew only
+                # the verified original owner, atomically with cancellation.
+                service.host_contract.acquire_coordinator_lease(
+                    task_id=tid, user_subject=subject, host_instance_id=task["instance"],
+                    agent_host=task["host"], expected_version=task["lease_version"], connection=db)
         except (ValueError, KeyError, PermissionError):
             conv.changed()
     if action:

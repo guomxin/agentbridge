@@ -143,6 +143,13 @@ export function createConversations({document, $, state, api, getScope, reload, 
   // Per-tab suppression only. Central checks the exact result versions across tabs.
   const handledReads = new Set();
   const selected = () => state.conversation?.conversations.find(item => item.id === state.conversation.activeId);
+  // Repainting a row (including a sibling's progress) must not unlock an
+  // in-flight or uncertain decision. Proofs can rotate for the same action.
+  const decisionLocks = new Set();
+  const retryOnRefresh = new Set();
+  const decisionKey = (ticket, item) => JSON.stringify([
+    state.conversation.activeId, selected()?.epoch, ticket, item.actionId, item.revision
+  ]);
   const currentWeb = () => state.conversation?.endpoints.find(endpoint =>
     endpoint.channel === "web" && endpoint.instanceId === state.hostChoices?.default_instance_id);
 
@@ -549,7 +556,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       Array.from(row.children, node => !node.hidden && itemRefs.get(node)).filter(Boolean));
   }
 
-  function appendItems(node, message, historyPage) {
+  function appendItems(node, message, historyPage, rowKey) {
     const {activeId, revision:expectedRevision} = state.conversation;
     const ticket = message.seq / 2;
     for (const item of message.items) {
@@ -600,7 +607,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
       }
       const current = () => selected()?.available && !saving && !state.hostChanging && !state.conversationBlocked &&
         state.conversation.activeId === activeId && state.conversation.revision === expectedRevision &&
-        (historyPage ? $("#conversation-history").open && $("#history-page").contains(group) : chat.contains(group));
+        (historyPage ? $("#conversation-history").open && $("#history-page").contains(group)
+          : nodes.get(rowKey) === node && chat.contains(group));
       const control = {current, async fields() {
         const context = historyPage ? (historyPage.context || await historyPage.ready) : await turn.prepare(state.conversation.context);
         if (!context || !current() || Date.now() >= item.expires * 1000) throw new Error("Stale item");
@@ -616,6 +624,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         return b;
       }
       const choices = [];
+      const lock = decisionKey(ticket, item);
       const readKey = actionId + ":" + (item.state === "waiting" ? revision + 2 : revision);
       const composing = () => turn.hasDraft() || state.composerAttachments?.length || state.composerSkillChoice
         || state.composerSkillTrial || state.turnNeedsReview;
@@ -624,7 +633,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
           undefined, [], undefined, undefined, undefined, undefined, undefined, context);
       }
       async function decide(decision) {
-        if (!current() || state.activeStreams.size || choices.some(b => b.disabled)) return;
+        if (!current() || state.activeStreams.size || decisionLocks.has(lock) || choices.some(b => b.disabled)) return;
         if (kind === "card" && !confirm("确认取消「" + task.title + " · " + task.code + "」？本卡将失效，无法恢复。不会提交业务。")) return;
         choices.forEach(b => { b.disabled = true; });
         const scope = getScope();
@@ -657,11 +666,22 @@ export function createConversations({document, $, state, api, getScope, reload, 
             return;
           }
         }
+        let submitted = false;
         if (!manual && !recovered) try {
+          decisionLocks.add(lock);
           const action = kind === "confirm" ? "decideAction" : "cancelItem";
           const read = item.oaRead && decision === "confirm";
+          const viewId = state.conversation.context?.viewId;
+          const fields = await control.fields();
+          const ctx = fields.context;
+          if (!current() || !scope.current() || state.activeStreams.size ||
+              (!historyPage && state.conversation.context?.viewId !== viewId) || !ctx.page ||
+              !ctx.seen?.some(pair => pair[0] === ticket) ||
+              !ctx.items?.some(ref => ref[0] === ticket && ref[1] === actionId &&
+                ref[2] === position && ref[3] === revision && ref[4] === proof)) throw new Error("Stale decision");
+          submitted = true;
           const response = await api(path, {method:"POST", scope, csrf:true, timeoutMs:read ? 90000 : 60000,
-            body:{action, decision, ...await control.fields(), ...(read ? {resumeAnswer:true} : {}),
+            body:{action, decision, ...fields, ...(read ? {resumeAnswer:true} : {}),
               ...(read && notifyOrigin ? {notifyOrigin:true} : {})}});
           if (scope.current() && response?.state === "unknown")
             toast("结果未知，请先核验原业务状态，勿重复操作。",true);
@@ -669,8 +689,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
               && response?.state === "completed" && response?.autoContinue === true
               && response.resultRevision === revision + 2)
             completed = response.resultRevision;
-        } catch {
-          if (scope.current()) toast("未能确认处理结果，请核对该项状态，勿重复操作。",true);
+        } catch (error) {
+          if (!submitted || error?.status === 409 && error.code === "CONVERSATION_CHANGED") {
+            retryOnRefresh.add(lock);
+            if (scope.current()) toast("事项状态已变化，请核对刷新后的事项再选择。", true);
+          } else if (scope.current()) toast("未能确认处理结果，请核对该项状态，勿重复操作。",true);
         }
         if (scope.current()) {
           if (historyPage && current()) $("#conversation-history").close();
@@ -735,6 +758,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
         } else if (kind === "card" && task?.canCancel) {
           choices.push(button("取消原任务", () => decide("confirm")));
         }
+        if (decisionLocks.has(lock)) {
+          choices.forEach(b => { b.disabled = true; });
+          if (notify) notify.disabled = true;
+        }
       }
       if (validTaskRef(task)) {
         if (resumable(task.status) && card?.action === "submit")
@@ -755,7 +782,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
 
   // Only central messages belong in this view. Never merge the host's private
   // timeline, task cards or dispatch history into the shared conversation.
-  function render() {
+  function render(refreshedDecisions) {
     if (!selected()?.available) {
       clearNodes();
       turn.suspend();
@@ -806,8 +833,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const use = message.role === "assistant" && message.skillUse;
       const skillKey = use ? use.event_id + "/" + (use.feedback?.receipt?.feedback_id || "") : "";
       const timeline = "shared:" + state.conversation.activeId + ":" + selected().epoch + ":" + message.seq + ":" + (message.readOnlyHistory ? message.text : "") + JSON.stringify([origins,message.oaRows]) + ":" + (versions.get(Math.ceil(message.seq/2)) || "") + cancelKey + fileKey + skillKey + (message.document ? JSON.stringify(message.document) : "") + (task ? ":" + JSON.stringify([task.code, task.card, task.status, task.cardRevision, task.canRestore, task.canCancel, task.hostType, task.instanceId]) : "");
-      const key = message.items ? timeline + JSON.stringify(message.items) : timeline;
+      const key = message.items ? timeline + JSON.stringify([state.conversation.revision, message.items]) : timeline;
       keys.add(key);
+      if (refreshedDecisions?.size && message.items?.some(item =>
+          refreshedDecisions.has(decisionKey(message.seq / 2, item)))) releaseNode(key);
       if (!nodes.has(key)) {
         const channel = message.channel === "telegram" ? "Telegram" : "网页";
         const skill = message.role === "assistant" && message.skill;
@@ -847,7 +876,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
           node.append(button);
         }
         if (task) appendTaskActions(node, task, message);
-        if (message.items) appendItems(node, message);
+        if (message.items) appendItems(node, message, undefined, key);
         if (hasFiles) sharedFiles({node,message,document,state,api,getScope,refresh,toast,confirm,executeChatMessage});
         turn.actions(node, message);
         node.dataset.timelineKey = timeline;
@@ -1062,6 +1091,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
     const recovering = state.conversationBlocked;
     if (recovering && (!state.conversation?.activeId || !state.hostChoices)) return false;
     const scope = getScope().replace("conversation-read");
+    // Only a read started after an explicit rejection may replace those
+    // controls. Failed or superseded reads leave the locks intact.
+    const rejected = new Set(retryOnRefresh);
     try {
       const result = await request(scope);
       if (!scope.current() || busy() || (state.activeStreams.size && turn.owns(result))) return false;
@@ -1087,7 +1119,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
       if (oldPreference !== selected()?.preferenceRevision) refreshPicker?.();
       sync();
       if (result.activeId || result.capabilities?.unified) {
-        render();
+        for (const key of rejected) {
+          decisionLocks.delete(key);
+          retryOnRefresh.delete(key);
+        }
+        render(rejected);
         if (result.messages.at(-1)?.seq !== previous.messages.at(-1)?.seq) scrollChat();
       }
       return true;
