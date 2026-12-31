@@ -572,9 +572,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
       if (progress && !expired) {
         const note = document.createElement("span");
         note.className = "item-summary";
-        note.textContent = "同一事项已读取 " + progress.completed + "/" + progress.total + " 项。" +
+        note.textContent = "本次问题已取得 " + progress.completed + "/" + progress.total + " 项。" +
           (progress.pending ? "请分别核对，最后一项确认后按原问题合并整理。" :
-            progress.completed < progress.total ? "仅可整理已取得的内容。" : "已按原问题收齐确认结果。");
+            progress.completed < progress.total ? "仅可整理已取得的内容。" : "各项均已返回结果，实际读取范围见各项说明。");
         group.append(note);
       }
       let notify;

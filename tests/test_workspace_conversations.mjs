@@ -2040,6 +2040,7 @@ for (const opt of ["declined","unchecked","checked","not-offered"]) test("OA con
     readProgress:{completed:0, total:2, pending:2}}));
   scopedResponse(f);
   f.ui.render();
+  assert.match(f.$("#chat-messages").textContent, /本次问题已取得 0\/2 项/);
   const check = descendants(f.$("#chat-messages")).find(e=>e.tag==="input" && e.type==="checkbox");
   assert.equal(!!check, opt!=="not-offered");
   if (check) {
