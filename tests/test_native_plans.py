@@ -334,8 +334,17 @@ def _preview_page(client, monkeypatch):
     visible = {t["name"] for t in opened["toolSession"]["tools"]}
     assert {plans.CATALOG, plans.PREVIEW} <= visible and not visible & plans.SINGLE_ONLY
     assert "oa_workflow_history_query" not in visible
+    spec = next(t["parameters"] for t in opened["toolSession"]["tools"] if t["name"] == plans.PREVIEW)
+    for window in (spec["properties"]["constraints"], spec["properties"]["windows"]["items"]):
+        assert window["required"] == ["temporal"]
+        assert "$ref" in window["properties"]["temporal"]
     summary, = client.call((plans.CATALOG, {}))
     assert "text" not in summary and not summary["result"]["hasMore"]
+    guide = summary["result"]["prepareInputGuide"]
+    assert guide["requiredFields"] == spec["required"]
+    assert guide["v2RequireOneOf"] == ["constraints.temporal", "windows[].temporal"]
+    assert guide["untilExample"]["constraints"]["temporal"] == dict(
+        kind="until", end="YYYY-MM-DD", date_basis="processed_at")
     return summary["result"]
 
 
@@ -359,10 +368,19 @@ def test_preview_only_one_catalog_one_compile_with_no_oa_read(client, monkeypatc
     assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
 
 
-@pytest.mark.parametrize("invalid,hint", [
-    ("single", "stepsExamples"), ("camel", "date_basis"), ("version", "catalogRevision"),
+@pytest.mark.parametrize("invalid,reason,fields,hint", [
+    ("single", "step_schema", ["steps"], "stepsExamples"),
+    ("camel", "temporal_schema", ["constraints"], "date_basis"),
+    ("missing", "temporal_schema", ["constraints", "windows"], "windows"),
+    ("null", "temporal_schema", ["constraints"], "temporal"),
+    ("both", "temporal_schema", ["constraints", "windows"], "不能同时"),
+    ("version", "missing_fields", ["expected_revision"], "catalogRevision"),
+    ("revision", "revision_format", ["expected_revision"], "catalogRevision"),
+    ("schema", "version_format", ["schema_version"], "省略"),
+    ("extra", "unknown_field", [], "顶层字段"),
 ])
-def test_preview_schema_hints_allow_repair_without_fetching_catalog_again(client, monkeypatch, invalid, hint):
+def test_preview_schema_hints_allow_repair_without_fetching_catalog_again(
+        client, monkeypatch, invalid, reason, fields, hint):
     page = _preview_page(client, monkeypatch)
     args = dict(goal="核对范围", expected_revision=page["catalogRevision"],
                 steps=page["prepareInputGuide"]["stepsExamples"][0],
@@ -372,13 +390,43 @@ def test_preview_schema_hints_allow_repair_without_fetching_catalog_again(client
         bad["steps"].pop()
     elif invalid == "camel":
         bad["constraints"]["temporal"]["dateBasis"] = "private-fixture"
-    else:
+    elif invalid == "missing":
+        bad.pop("constraints")
+    elif invalid == "null":
+        bad["constraints"]["temporal"] = None
+    elif invalid == "both":
+        bad["windows"] = [bad["constraints"]]
+    elif invalid == "version":
         bad.pop("expected_revision")
+    elif invalid == "revision":
+        bad["expected_revision"] = "private-fixture"
+    elif invalid == "schema":
+        bad["schema_version"] = "v2"
+    else:
+        bad["private-fixture"] = "private-fixture"
     failed, = client.call((plans.PREVIEW, bad))
     assert failed["status"] == "invalid_arguments" and not failed["executed"]
+    assert failed["reason"] == reason and failed["reviseFields"] == fields
+    assert (page["catalogRevision"] in failed["constraint"]) == ("expected_revision" in fields)
     assert hint in failed["constraint"] and "private-fixture" not in str(failed)
     preview, = client.call((plans.PREVIEW, args))
     assert preview["result"]["compiled"] and not preview["result"]["started"]
+    assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
+
+
+def test_catalog_error_hints_only_return_revision_seen_this_turn(client, monkeypatch):
+    page = _preview_page(client, monkeypatch)
+    invalid = (plans.CATALOG, dict(expected_revision="private-fixture"))
+    broken, = client.call(invalid)
+    assert broken["reason"] == "revision_format" and page["catalogRevision"] in broken["constraint"]
+    assert "private-fixture" not in str(broken)
+    wrong, = client.call((plans.CATALOG, dict(view="private-fixture")))
+    assert wrong["reason"] == "catalog_schema" and wrong["reviseFields"] == ["view"]
+    assert "private-fixture" not in str(wrong)
+    client.finish("尚未执行。")
+    client.open("新的任务计划预览，不启动。", turn_limits={"previewOnly": True})
+    fresh, = client.call(invalid)
+    assert fresh["reason"] == "revision_format" and page["catalogRevision"] not in str(fresh)
     assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
 
 

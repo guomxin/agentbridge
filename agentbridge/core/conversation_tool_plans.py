@@ -14,7 +14,8 @@ from .conversation_worklog import _authority as plan_authority
 from .planning_catalog import discover_planning_catalog, filter_planning_examples
 from .planning_policy import compile_temporal_constraints
 from .store_transactions import store_transaction
-from .task_plan_validation import TaskPlanConstraintsInput, TaskPlanStepInput, serialize_task_plan_steps
+from .task_plan_validation import (TaskPlanConstraintsInput, TaskPlanStepInput, TaskPlanTemporalConstraintInput,
+                                   serialize_task_plan_steps)
 from .task_plans import ACTIVE_PLAN_STATES, TaskPlanNotFound
 
 
@@ -38,12 +39,20 @@ _VERSION = "agentbridge.task-plan.proposal.v2"
 _REV = dict(type="string", pattern=r"^sha256:[0-9a-f]{64}$")
 _GRAPH = ("steps 为 2–12 步。按目录 prepareInputGuide.stepsExamples 选择或组合来源与终点，"
           "单个只读来源也要有转换，保留 dependsOn 和 bindings，pointer 为空字符串表示整个输出。")
-_TIME = ("v2 单窗传 constraints.temporal，日期用 YYYY-MM-DD，按上海日期含边界。"
+_TIME = ("默认 v2，省略 schema_version。单窗必传 constraints.temporal，多窗改传 windows，每项含 temporal。"
+         "日期用 YYYY-MM-DD，按上海日期含边界。"
          "kind=until 只给 end，不填 start，since 只给 start，absolute_range 给 start 和 end。"
          "date_basis 用 processed_at（处理）或 initiated_at（发起），不在步骤重复填日期。")
+
+
+class PlanWindowInput(TaskPlanConstraintsInput):
+    """A window supplied to the native compiler must have an explicit time constraint."""
+    temporal: TaskPlanTemporalConstraintInput
+
+
 _STEPS = TypeAdapter(list[TaskPlanStepInput])
 _STEP_SCHEMA = _STEPS.json_schema()
-_CONSTRAINTS = TaskPlanConstraintsInput.model_json_schema()
+_CONSTRAINTS = PlanWindowInput.model_json_schema()
 _DEFS = {**_STEP_SCHEMA.pop("$defs"), **_CONSTRAINTS.pop("$defs")}
 _TOOLS = {t["name"]: t for t in (
     _tool(SELECTED_PREVIEW, "核对本人从工作台带入统一会话的原勾选及草稿。保持原顺序，不重查、不建卡。"
@@ -82,7 +91,8 @@ _TOOLS[PREPARE]["parameters"]["$defs"] = _DEFS
 
 _TOOLS[PREVIEW] = {**_TOOLS[PREPARE], "name": PREVIEW, "description":
     "只编译，不启动、不查业务、不建卡。先用 agentbridge_task_plan_catalog({})，"
-    "将 result.catalogRevision 原样传 expected_revision。按目录范式填 steps、goal、constraints.temporal。"
+    "将 result.catalogRevision 原样传 expected_revision。直接复制所需 stepsExamples 中的一组到 steps，"
+    "填写 goal 和 constraints.temporal。默认 v2 省略 schema_version。"
     "多个独立时间窗传 windows 代替 constraints。以 result.compiled 判断通过，"
     "核对 dateRange（start=null 无起始日）和各步 dateBasis，不能凭 status 判断。"
     "启动须本人确认，仅读取并标已读无需额外确认。",
@@ -184,33 +194,58 @@ def _native_summary(catalog, page):
         examples.append([step, dict(stepKey="summary", kind="transform", transformName=terminal,
                                     dependsOn=["read"], bindings=bindings)])
     page["prepareInputGuide"] = dict(
-        requiredFields=["goal", "steps", "expected_revision"], stepsExamples=examples,
-        rules=[_GRAPH, _TIME, "按目标选取或调整样例。done 表示已办、sent 表示已发。多来源分别命名并同步更新依赖及绑定，"
-               "many 最多 8 项。完整汇总按合同核对覆盖范围，禁止由不完整来源派生写入。"])
-    page["instructions"] = ("expected_revision 复制 catalogRevision。常规预览直接传整组步骤。"
-                            "更多参数可按需查 detail，翻页用 nextCursor 保持 system/kind。")
+        requiredFields=_TOOLS[PREVIEW]["parameters"]["required"], stepsExamples=examples,
+        v2RequireOneOf=["constraints.temporal", "windows[].temporal"],
+        untilExample=dict(constraints=dict(temporal=dict(kind="until", end="YYYY-MM-DD", date_basis="processed_at"))),
+        rules=[_TIME, "按目标选择整组步骤。done 已办，sent 已发。多来源同步修改依赖及绑定，many 最多 8 项。"
+               "禁止由不完整来源派生写入。"])
+    page["instructions"] = ("expected_revision 原样复制 catalogRevision。额外参数查 detail，翻页用 nextCursor 保持 system/kind。")
 
 
-def invalid_hint(key, args):
-    """Return a schema hint without echoing arguments or a Pydantic error payload."""
+_CATALOG_HINT = ("摘要只需 {}。详情传 view=detail、kind=capability 或 transform、name 和 "
+                 "section=input/output/planning，不带 system 或 cursor。expected_revision 须原样复制 catalogRevision。")
+
+
+def invalid_input(key, args, private):
+    """Only return known field names and a previously issued public revision. Never repair the request."""
+    spec = _TOOLS[key]["parameters"]
+    fields = spec["properties"]
+    missing = sorted(set(spec["required"]) - args.keys())
+    if missing or "expected_revision" in args and not _valid_string(_REV, args["expected_revision"]):
+        names = missing or ["expected_revision"]
+        text = "请补全 " + "、".join(names) + "。" if missing else ""
+        if "expected_revision" in names:
+            text += "原样复制目录的 catalogRevision，含 sha256: 前缀和 64 位小写十六进制串。"
+            if revision := private.get("planCatalogRevision"):
+                text += "本轮上次取得的 expected_revision 为 " + revision + "。"
+        return "missing_fields" if missing else "revision_format", names, text
+    if args.keys() - fields.keys():
+        return "unknown_field", [], "移除未定义的顶层字段，仅可使用 " + "、".join(fields) + "。"
     if key == CATALOG:
-        return ("摘要只需 {}。详情传 view=detail、kind=capability 或 transform、name 和 "
-                "section=input/output/planning，不带 system 或 cursor。expected_revision 须原样复制 catalogRevision。")
-    if not isinstance(args.get("expected_revision"), str) or not re.fullmatch(_REV["pattern"], args["expected_revision"]):
-        return "expected_revision 原样复制目录结果的 catalogRevision（含 sha256: 前缀及 64 位小写十六进制串）。"
-    if not isinstance(args.get("goal"), str) or not 1 <= len(args["goal"]) <= 500:
-        return "用 goal 说明计划目标，1–500 字。" + _GRAPH
-    if not isinstance(args.get("steps"), list) or not 2 <= len(args["steps"]) <= 12:
-        return _GRAPH
+        return "catalog_schema", [k for k, v in args.items() if not _valid_string(fields[k], v)], _CATALOG_HINT
+    if not _valid_string(fields["goal"], args["goal"]):
+        return "goal_format", ["goal"], "用 goal 说明计划目标，1–500 字。"
+    if "schema_version" in args and args["schema_version"] not in fields["schema_version"]["enum"]:
+        return "version_format", ["schema_version"], "省略 schema_version 即为 v2，显式版本须填完整标识。"
+    if not isinstance(args["steps"], list) or not 2 <= len(args["steps"]) <= 12:
+        return "step_schema", ["steps"], _GRAPH
     try:
         _STEPS.validate_python(args["steps"], strict=True)
     except ValidationError as error:
         first = error.errors(include_input=False, include_context=False, include_url=False)[0]["loc"]
         prefix = f"检查 steps[{first[0]}]。" if first and isinstance(first[0], int) else ""
-        return prefix + _GRAPH + "每步用 stepKey 和 kind。capability 填 capabilityName，transform 填 transformName。"
-    if set(args) - _TOOLS[PREVIEW]["parameters"]["properties"].keys() or "schema_version" in args:
-        return "v2 顶层传 goal、steps、expected_revision、constraints 或 windows，可省略 schema_version。" + _TIME
-    return _TIME + "多窗用 windows 传含 temporal 的对象数组，不能与 constraints 同传。"
+        return "step_schema", ["steps"], prefix + _GRAPH + "每步用 stepKey 和 kind，另填 capabilityName 或 transformName。"
+    names = [k for k in ("constraints", "windows") if k in args]
+    if args.get("schema_version") == _V1:
+        return "temporal_schema", names, "v1 仅在步骤中按合同传显式日期，不传 constraints 或 windows。"
+    return "temporal_schema", names or ["constraints", "windows"], _TIME + "不能同时传 constraints 和 windows。"
+
+
+def _valid_string(rule, value):
+    return (isinstance(value, str) and public_mirror_text(value) == value
+            and rule.get("minLength", 1) <= len(value) <= rule.get("maxLength", 256)
+            and ("enum" not in rule or value in rule["enum"])
+            and ("pattern" not in rule or re.fullmatch(rule["pattern"], value) is not None))
 
 
 def validate(key, args):
@@ -232,10 +267,7 @@ def validate(key, args):
             if type(value) is not int or not rule["minimum"] <= value <= rule["maximum"]:
                 raise ValueError
             continue
-        if (not isinstance(value, str) or public_mirror_text(value) != value
-                or len(value) > rule.get("maxLength", 256) or len(value) < rule.get("minLength", 1)
-                or "enum" in rule and value not in rule["enum"]
-                or "pattern" in rule and not re.fullmatch(rule["pattern"], value)):
+        if not _valid_string(rule, value):
             raise ValueError
     if key in (GET, CANCEL) and not re.fullmatch("[a-zA-Z0-9_-]{16,128}", args["plan_id"]):
         raise ValueError
@@ -253,14 +285,15 @@ def validate(key, args):
         if "windows" in args:
             windows = args["windows"]
             if ("constraints" in args or args.get("schema_version") == _V1
-                    or not isinstance(windows, list) or not 1 <= len(windows) <= 12
-                    or not all(TaskPlanConstraintsInput.model_validate(w, strict=True).temporal for w in windows)):
+                    or not isinstance(windows, list) or not 1 <= len(windows) <= 12):
                 raise ValueError
+            for window in windows:
+                PlanWindowInput.model_validate(window, strict=True)
         elif args.get("schema_version") == _V1:
             if "constraints" in args:
                 raise ValueError
-        elif not TaskPlanConstraintsInput.model_validate(args.get("constraints"), strict=True).temporal:
-            raise ValueError
+        else:
+            PlanWindowInput.model_validate(args.get("constraints"), strict=True)
 
 
 def _window(row, args, constraints):
@@ -557,8 +590,9 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         result = discover_planning_catalog(catalog, **args)
         if result.get("view") == "summary":
             _native_summary(catalog, result)
+            private["planCatalogRevision"] = result["catalogRevision"]
         elif result.get("error", {}).get("code") == "PLANNING_CATALOG_INVALID_QUERY":
-            result["error"]["message"] = invalid_hint(key, args)
+            result["error"]["message"] = _CATALOG_HINT
         return {"status": "succeeded", "result": result}
     try:
         if key == PREPARE:

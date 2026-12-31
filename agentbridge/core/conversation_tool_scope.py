@@ -69,7 +69,7 @@ def _invalid(state, call):
         reason, text = "result_unavailable", "核对可用的 resultRef、字段和续读位置。"
     if call["key"] in ("agentbridge_task_plan_catalog", "agentbridge_task_plan_preview"):
         from . import conversation_tool_plans
-        text = conversation_tool_plans.invalid_hint(call["key"], args)
+        reason, revise, text = conversation_tool_plans.invalid_input(call["key"], args, state["private"])
     return dict(status="invalid_arguments", executed=False, canRevise=True, constraint=text,
                 reason=reason, reviseFields=revise)
 
