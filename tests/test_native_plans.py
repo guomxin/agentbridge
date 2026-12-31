@@ -103,6 +103,8 @@ def test_catalog_hides_ungranted_sources_and_management(client, monkeypatch):
     assert not set(t["name"] for t in opened["toolSession"]["tools"]) & plans.SINGLE_ONLY
     summary, = client.call((plans.CATALOG, {}))
     assert summary["result"]["entries"] == []
+    assert summary["result"]["prepareInputGuide"]["stepsExamples"] == []
+    assert "oa.workflow." not in json.dumps(summary)
 
 
 def test_plan_rejects_hidden_commit_and_incompatible_source(client):
@@ -324,6 +326,73 @@ def test_model_graph_uses_the_real_compiler_without_a_canned_source_or_detail_wa
     plan = approved["result"]["plan"]
     assert plan["state"] == "succeeded"
     assert [step["stepKey"] for step in plan["steps"]] == ["requests", "outline"]
+
+
+def _preview_page(client, monkeypatch):
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
+    opened = client.open("核对只读计划的编译结果，不启动。", turn_limits={"previewOnly": True})
+    visible = {t["name"] for t in opened["toolSession"]["tools"]}
+    assert {plans.CATALOG, plans.PREVIEW} <= visible and not visible & plans.SINGLE_ONLY
+    assert "oa_workflow_history_query" not in visible
+    summary, = client.call((plans.CATALOG, {}))
+    assert "text" not in summary and not summary["result"]["hasMore"]
+    return summary["result"]
+
+
+@pytest.mark.parametrize("source,basis", [
+    ("oa.workflow.done.list", "processed_at"),
+    ("oa.workflow.history.query", "processed_at"),
+    ("oa.workflow.sent.list", "initiated_at"),
+])
+def test_preview_only_one_catalog_one_compile_with_no_oa_read(client, monkeypatch, source, basis):
+    page = _preview_page(client, monkeypatch)
+    examples = page["prepareInputGuide"]["stepsExamples"]
+    steps = next(graph for graph in examples if graph[0]["capabilityName"] == source)
+    temporal = dict(kind="until", end="2026-11-30", date_basis=basis)
+    args = dict(goal="核对日期", expected_revision=page["catalogRevision"],
+                steps=steps, constraints=dict(temporal=temporal))
+    reply, = client.call((plans.PREVIEW, args))
+    result = reply["result"]
+    assert result["compiled"] and not result["started"] and result["timeZone"] == "Asia/Shanghai"
+    assert result["dateRange"] == {"start": None, "end": "2026-11-30"}
+    assert result["dateBasis"] == {steps[0]["stepKey"]: basis}
+    assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
+
+
+@pytest.mark.parametrize("invalid,hint", [
+    ("single", "stepsExamples"), ("camel", "date_basis"), ("version", "catalogRevision"),
+])
+def test_preview_schema_hints_allow_repair_without_fetching_catalog_again(client, monkeypatch, invalid, hint):
+    page = _preview_page(client, monkeypatch)
+    args = dict(goal="核对范围", expected_revision=page["catalogRevision"],
+                steps=page["prepareInputGuide"]["stepsExamples"][0],
+                constraints=dict(temporal=dict(kind="until", end="2026-11-30", date_basis="processed_at")))
+    bad = deepcopy(args)
+    if invalid == "single":
+        bad["steps"].pop()
+    elif invalid == "camel":
+        bad["constraints"]["temporal"]["dateBasis"] = "private-fixture"
+    else:
+        bad.pop("expected_revision")
+    failed, = client.call((plans.PREVIEW, bad))
+    assert failed["status"] == "invalid_arguments" and not failed["executed"]
+    assert hint in failed["constraint"] and "private-fixture" not in str(failed)
+    preview, = client.call((plans.PREVIEW, args))
+    assert preview["result"]["compiled"] and not preview["result"]["started"]
+    assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
+
+
+def test_preview_rechecks_catalog_and_preserves_incompatible_date_basis(client, monkeypatch):
+    page = _preview_page(client, monkeypatch)
+    args = dict(goal="核对范围", expected_revision=page["catalogRevision"],
+                steps=next(graph for graph in page["prepareInputGuide"]["stepsExamples"]
+                           if graph[0]["capabilityName"] == "oa.workflow.sent.list"),
+                constraints=dict(temporal=dict(kind="until", end="2026-11-30", date_basis="processed_at")))
+    stale, = client.call((plans.PREVIEW, dict(args, expected_revision="sha256:" + "0" * 64)))
+    assert not stale["result"]["compiled"] and stale["result"]["reason"] == "catalog_changed"
+    incompatible, = client.call((plans.PREVIEW, args))
+    assert not incompatible["result"]["compiled"] and "date_basis" in incompatible["result"]["constraint"]
+    assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
 
 
 @pytest.mark.parametrize("legacy", [False, True])

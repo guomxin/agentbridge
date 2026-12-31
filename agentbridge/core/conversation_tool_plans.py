@@ -4,7 +4,7 @@ import json
 import re
 from copy import deepcopy
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from .chat_mirror import public_mirror_text
 from . import conversation_tool_plan_log as log
@@ -36,6 +36,11 @@ _ID = dict(type="string", minLength=16, maxLength=128)
 _V1 = "agentbridge.task-plan.proposal.v1"
 _VERSION = "agentbridge.task-plan.proposal.v2"
 _REV = dict(type="string", pattern=r"^sha256:[0-9a-f]{64}$")
+_GRAPH = ("steps 为 2–12 步。按目录 prepareInputGuide.stepsExamples 选择或组合来源与终点，"
+          "单个只读来源也要有转换，保留 dependsOn 和 bindings，pointer 为空字符串表示整个输出。")
+_TIME = ("v2 单窗传 constraints.temporal，日期用 YYYY-MM-DD，按上海日期含边界。"
+         "kind=until 只给 end，不填 start，since 只给 start，absolute_range 给 start 和 end。"
+         "date_basis 用 processed_at（处理）或 initiated_at（发起），不在步骤重复填日期。")
 _STEPS = TypeAdapter(list[TaskPlanStepInput])
 _STEP_SCHEMA = _STEPS.json_schema()
 _CONSTRAINTS = TaskPlanConstraintsInput.model_json_schema()
@@ -49,8 +54,9 @@ _TOOLS = {t["name"]: t for t in (
           log_date=dict(type="string", pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}$"),
           hours=dict(type="number", minimum=0.5, maximum=16, multipleOf=0.5),
           project=dict(type="string", minLength=1, maxLength=255)),
-    _tool(CATALOG, "查看本人可编排的只读来源和转换。摘要按 nextCursor 翻页。可按需查 detail，"
-          "大合同按 input、output、planning 分节读取，沿用 catalogRevision。",
+    _tool(CATALOG, "用 {} 一次取得有权目录、result.catalogRevision 及 prepareInputGuide.stepsExamples。"
+          "常规计划按范式直接预览，无需逐个读详情。续页用 nextCursor。额外参数才按需查 "
+          "view=detail、kind、name、section=input/output/planning，expected_revision 沿用目录版本。",
           view=dict(type="string", enum=["summary", "detail"]),
           kind=dict(type="string", enum=["capability", "transform"]),
           section=dict(type="string", enum=["all", "input", "output", "planning"]),
@@ -66,17 +72,20 @@ _TOOLS = {t["name"]: t for t in (
           "默认 v2 传 constraints.temporal，rolling_days 按受理日含当天。"
           "v1 使用显式日期。OA 统计区间与日志填写日 log_date 分开指定。末步仅可准备核对卡，禁止提交。", ["goal", "steps", "expected_revision"],
           goal=dict(type="string", minLength=1, maxLength=500), expected_revision=_REV,
-          steps={**_STEP_SCHEMA, "minItems": 2, "maxItems": 12}, schema_version=dict(type="string", enum=[_V1, _VERSION]),
-          constraints=_CONSTRAINTS),
+          steps={**_STEP_SCHEMA, "minItems": 2, "maxItems": 12, "description": _GRAPH},
+          schema_version=dict(type="string", enum=[_V1, _VERSION]),
+          constraints={**_CONSTRAINTS, "description": _TIME}),
 )}
 _TOOLS[CATALOG]["parameters"]["properties"]["name"] = dict(type="string", maxLength=160)
 _TOOLS[PREPARE]["parameters"]["$defs"] = _DEFS
 
 
 _TOOLS[PREVIEW] = {**_TOOLS[PREPARE], "name": PREVIEW, "description":
-    "仅在本地编译候选计划，检查来源、节点、依赖与日期，返回可执行性和缺项。不会启动、查业务或建卡。"
-    "先从目录取得 expected_revision。启动须本人确认，仅读取并标已读无需额外确认。"
-    "编排多个时间窗时传 windows 代替 constraints，逐窗编译同一组步骤，互相独立。",
+    "只编译，不启动、不查业务、不建卡。先用 agentbridge_task_plan_catalog({})，"
+    "将 result.catalogRevision 原样传 expected_revision。按目录范式填 steps、goal、constraints.temporal。"
+    "多个独立时间窗传 windows 代替 constraints。以 result.compiled 判断通过，"
+    "核对 dateRange（start=null 无起始日）和各步 dateBasis，不能凭 status 判断。"
+    "启动须本人确认，仅读取并标已读无需额外确认。",
     "parameters": deepcopy(_TOOLS[PREPARE]["parameters"])}
 _TOOLS[PREVIEW]["parameters"]["properties"]["windows"] = dict(
     type="array", minItems=1, maxItems=12, items=_CONSTRAINTS)
@@ -141,6 +150,67 @@ def _catalog(service, subject, credential, route):
             transform["description"] += "读取可能标为已读。启动持久计划仍需本人确认。"
     filter_planning_examples(catalog)
     return catalog
+
+
+def _native_summary(catalog, page):
+    """Expose copyable binding shapes for this authorized page within a native result."""
+    entries = {e["name"]: e for e in page["entries"]}
+    examples = []
+    for entry in entries.values():
+        # Keep the full contracts in detail. A split summary would hide the guide.
+        for field in ("description", "descriptionComplete"):
+            entry.pop(field, None)
+    for cap in catalog["capabilities"]:
+        name = cap["name"]
+        if name not in entries:
+            continue
+        source = cap["planningDescriptor"].get("sourceContract", {})
+        step = dict(stepKey="read", kind="capability", capabilityName=name)
+        if name == _HISTORY:
+            entries[name]["supportedDateBasesByCollection"] = source["supportedDateBasesByCollection"]
+            terminal = "oa_history_report.v1"
+            if name not in entries.get(terminal, {}).get("allowedSourceCapabilities", []):
+                continue
+            step["arguments"] = {"collection": "done"}
+            bindings = dict(report=dict(mode="single", step="read", pointer=""))
+        elif name in ("oa.workflow.done.list", "oa.workflow.sent.list"):
+            entries[name]["dateBasis"] = source["dateBasis"]
+            terminal = "merge_work_items.v1"
+            if terminal not in entries:
+                continue
+            bindings = dict(sources=dict(mode="many", items=[dict(step="read", pointer="")]))
+        else:
+            continue
+        examples.append([step, dict(stepKey="summary", kind="transform", transformName=terminal,
+                                    dependsOn=["read"], bindings=bindings)])
+    page["prepareInputGuide"] = dict(
+        requiredFields=["goal", "steps", "expected_revision"], stepsExamples=examples,
+        rules=[_GRAPH, _TIME, "按目标选取或调整样例。done 表示已办、sent 表示已发。多来源分别命名并同步更新依赖及绑定，"
+               "many 最多 8 项。完整汇总按合同核对覆盖范围，禁止由不完整来源派生写入。"])
+    page["instructions"] = ("expected_revision 复制 catalogRevision。常规预览直接传整组步骤。"
+                            "更多参数可按需查 detail，翻页用 nextCursor 保持 system/kind。")
+
+
+def invalid_hint(key, args):
+    """Return a schema hint without echoing arguments or a Pydantic error payload."""
+    if key == CATALOG:
+        return ("摘要只需 {}。详情传 view=detail、kind=capability 或 transform、name 和 "
+                "section=input/output/planning，不带 system 或 cursor。expected_revision 须原样复制 catalogRevision。")
+    if not isinstance(args.get("expected_revision"), str) or not re.fullmatch(_REV["pattern"], args["expected_revision"]):
+        return "expected_revision 原样复制目录结果的 catalogRevision（含 sha256: 前缀及 64 位小写十六进制串）。"
+    if not isinstance(args.get("goal"), str) or not 1 <= len(args["goal"]) <= 500:
+        return "用 goal 说明计划目标，1–500 字。" + _GRAPH
+    if not isinstance(args.get("steps"), list) or not 2 <= len(args["steps"]) <= 12:
+        return _GRAPH
+    try:
+        _STEPS.validate_python(args["steps"], strict=True)
+    except ValidationError as error:
+        first = error.errors(include_input=False, include_context=False, include_url=False)[0]["loc"]
+        prefix = f"检查 steps[{first[0]}]。" if first and isinstance(first[0], int) else ""
+        return prefix + _GRAPH + "每步用 stepKey 和 kind。capability 填 capabilityName，transform 填 transformName。"
+    if set(args) - _TOOLS[PREVIEW]["parameters"]["properties"].keys() or "schema_version" in args:
+        return "v2 顶层传 goal、steps、expected_revision、constraints 或 windows，可省略 schema_version。" + _TIME
+    return _TIME + "多窗用 windows 传含 temporal 的对象数组，不能与 constraints 同传。"
 
 
 def validate(key, args):
@@ -231,7 +301,8 @@ def _compile(service, owner, credential, row, state, key, args):
     catalog = _catalog(service, owner, credential, state["route"])
     if discover_planning_catalog(catalog)["catalogRevision"] != args["expected_revision"]:
         if preview:
-            return dict(started=False, compiled=False, reason="catalog_changed")
+            return dict(started=False, compiled=False, reason="catalog_changed",
+                        constraint="目录版本不符。用 {} 重新查目录，核对有权步骤后原样传 catalogRevision。")
         raise ValueError
     if "windows" in args:
         if not state["route"].get("autonomy") or log.requested(args):
@@ -248,7 +319,8 @@ def _compile(service, owner, credential, row, state, key, args):
         entries = catalog["capabilities" if "capabilityName" in step else "transforms"]
         if not any(e["name"] == name for e in entries):
             if preview:
-                return dict(compiled=False, reason="unsupported_step", step=step["stepKey"], started=False)
+                return dict(compiled=False, reason="unsupported_step", step=step["stepKey"], started=False,
+                            constraint="用目录 entries 中完整 name 作为步骤名称，不用宿主工具名。")
             raise ValueError
         if "confirmedSelection" in step.get("arguments", {}) or "confirmedSelection" in step.get("bindings", {}):
             raise PermissionError
@@ -277,9 +349,14 @@ def _compile(service, owner, credential, row, state, key, args):
         except ValueError as err:
             if not preview:
                 raise
-            results.append(dict(compiled=False, started=False, reason=getattr(err, "code", "invalid_plan")))
+            code = getattr(err, "code", "invalid_plan")
+            constraint = _GRAPH
+            if code in ("invalid_plan", "PLAN_TEMPORAL_CONSTRAINT_REQUIRED"):
+                constraint = "核对来源参数与支持的日期口径，不能自行替换口径。" + _TIME
+            results.append(dict(compiled=False, started=False, reason=code, constraint=constraint))
             continue
         results.append(dict(compiled=True, started=False, steps=stages,
+                            timeZone=context.get("timeZone"),
                             dateRange=context.get("absoluteRange"), dateBasis=context.get("stepDateBasis", {}),
                             requiresTrustedCard=log.requested(args),
                             requiresReadConsent=False,
@@ -478,6 +555,10 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     if key == CATALOG:
         catalog = _catalog(service, owner, credential, state["route"])
         result = discover_planning_catalog(catalog, **args)
+        if result.get("view") == "summary":
+            _native_summary(catalog, result)
+        elif result.get("error", {}).get("code") == "PLANNING_CATALOG_INVALID_QUERY":
+            result["error"]["message"] = invalid_hint(key, args)
         return {"status": "succeeded", "result": result}
     try:
         if key == PREPARE:

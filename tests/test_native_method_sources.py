@@ -52,6 +52,9 @@ def test_method_source_choice_then_query_same_question(sources, sid, profile):
     method, = result["items"]
     assert method["source_id"] == SID and method["id"] == sid and method["profile"] == profile
     assert method["content"] and QUERY in method["read_paths"] and not sources.sql.queries
+    assert "不提供当前账号到库内人员的本人映射" in method["scope"]
+    catalog_tool = next(t for t in view["toolSession"]["tools"] if t["name"] == "database_capabilities")
+    assert "本人映射" in catalog_tool["description"]
     args = dict(source_id=method["source_id"], capability=QUERY, arguments=dict(WINDOW, user_id=17))
     view, result = _step(op, view, "database_execute", args)
     assert "完成联调" in str(result) and "需跟进" not in str(result)
@@ -109,6 +112,7 @@ def test_reviewed_task_method_is_guidance_only(sources, sid, profile):
     view, result = _step(op, view, "search_context", dict(kind="method", query=sid, profile=profile))
     method, = result["items"]
     assert method["profile"] == profile and method["id"] == sid and method["content"]
+    assert "本人映射" not in method["scope"]
     _finish(op, view, "已说明方法。")
     with sources.service.workspace._connect() as db:
         assert not db.execute("SELECT 1 FROM operations").fetchall()

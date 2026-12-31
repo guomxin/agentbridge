@@ -67,6 +67,9 @@ def _invalid(state, call):
             reason, text = "row_unavailable", "请核对同一清单的有序原行，不能混用其他版本的行。"
     elif "resultRef" in args:
         reason, text = "result_unavailable", "核对可用的 resultRef、字段和续读位置。"
+    if call["key"] in ("agentbridge_task_plan_catalog", "agentbridge_task_plan_preview"):
+        from . import conversation_tool_plans
+        text = conversation_tool_plans.invalid_hint(call["key"], args)
     return dict(status="invalid_arguments", executed=False, canRevise=True, constraint=text,
                 reason=reason, reviseFields=revise)
 

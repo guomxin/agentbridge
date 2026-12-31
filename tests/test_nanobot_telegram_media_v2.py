@@ -9,6 +9,7 @@ import secrets
 import sys
 import re
 import sqlite3
+from threading import Event
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -87,13 +88,14 @@ def test_caption_survives_refused_attachment_without_fake_assistant_history(tmp_
         state["updates"]=[incoming(1,caption="这段说明仍应保留",document=document,**extra)]
         pilot.poll_once()
         drain_media(pilot)
+        settle(pilot, reconcile=False)
         assert list(state["timeline"].values()) == ["这段说明仍应保留"]
         receipt,=state["media_receipts"].values()
         assert receipt["state"]=="unavailable" and receipt["failure"]==kind and receipt["attachmentId"] is None
         assert receipt["fileName"]=="附件" and receipt["sha256"] is None and receipt["byteSize"]==0
         assert not state["admissions"] and len(state["deliveries"])==1
         assert len(state["downloads"]) == (1 if kind=="unreadable" else 0)
-        pilot.db.close()
+        close(pilot)
 
 
 def test_lost_append_receipt_recovers_original_after_restart_without_download_or_model(tmp_path):
@@ -130,10 +132,11 @@ def test_unknown_model_admission_does_not_discard_original_caption_or_file(tmp_p
         monkeypatch.setattr(pilot.gateway,"send_dispatch",unavailable)
         monkeypatch.setattr(pilot.gateway,"dispatch_evidence",lambda *_:{"prompt_observed":False})
         pilot.poll_once(); drain_media(pilot); pilot.poll_once()
+        settle(pilot, reconcile=False)
         assert len(admitted)==len(state["downloads"])==len(state["media_receipts"])==1
         assert list(state["timeline"].values())==["已接收的文字"] and not state["deliveries"]
         assert pilot._record(501,1)["state"]=="admission_unknown"
-        pilot.db.close()
+        close(pilot)
 
 
 def test_crash_during_file_read_preserves_received_caption_without_replaying_model(tmp_path, monkeypatch):
@@ -146,12 +149,30 @@ def test_crash_during_file_read_preserves_received_caption_without_replaying_mod
         pilot.db.close()
         pilot=create()
         state["updates"]=[value]
-        pilot.poll_once(); drain_media(pilot)
+        # Reproduce the ordering where the media receipt wins the race with the
+        # independent timeline worker. Neither worker should replay the model.
+        allow_caption = Event()
+        publish = pilot.gateway.publish_telegram_timeline
+
+        def delayed_caption(*args, **kwargs):
+            assert allow_caption.wait(timeout=8)
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(pilot.gateway, "publish_telegram_timeline", delayed_caption)
+        try:
+            pilot.poll_once()
+            drain_media(pilot)
+            assert next(iter(state["media_receipts"].values()))["failure"]=="unreadable"
+            assert not state["timeline"]
+        finally:
+            allow_caption.set()
+        settle(pilot, reconcile=False)
         assert pilot._record(501,1)["state"]=="media_interrupted"
         assert list(state["timeline"].values())==["下载中断仍保留"]
         assert not state["admissions"] and not state["downloads"] and not state["deliveries"]
-        assert next(iter(state["media_receipts"].values()))["failure"]=="unreadable"
-        pilot.db.close()
+        assert [tuple(r) for r in pilot.db.execute(
+            "SELECT role,status FROM telegram_projection_outcomes")] == [("user", "acknowledged")]
+        close(pilot)
 
 
 @pytest.fixture

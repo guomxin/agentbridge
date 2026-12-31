@@ -530,8 +530,10 @@ def method_reference(service, subject, agent, turn, sid, *, profile=None, versio
     guide = dict(id=sid, version=item["version"], profile=profile,
                  scope="只参考已分配的方法及必读资料，不改变本轮业务权限。", content=content)
     if source:
+        from .conversation_tool_database import PERSON_SCOPE
         proof.update(capability=path, source_revision=revision)
         guide.update(source_id=source, read_paths=mode["read_paths"][source])
+        guide["scope"] += PERSON_SCOPE
     return proof, guide
 
 

@@ -28,6 +28,10 @@ COMMENTS = "database.comments.analyze"
 FREE = "database.free.read"
 READS = {SCHEMA, DIRECTORY, ANALYZE, "database.logs.query", "database.logs.content_analyze", COMMENTS, FREE}
 _SOURCE = {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"}
+PERSON_SCOPE = (
+    "独立数据库不提供当前账号到库内人员的本人映射。库权限、人员目录和业务系统登录状态均不能证明本人身份。"
+    "若要查本人但没有明确的库内人员条件，直接说明缺口并请用户补充，不要为此反复查目录、尝试登录或改查其他系统。"
+)
 
 
 def _digest(value):
@@ -109,7 +113,8 @@ def definitions(service, subject, credential, route):
     if reports.EXPORT in names:
         description += reports.GUIDE
     return [
-        dict(name=CATALOG, description="首次用空参数 {} 列出本人获准的数据库。不要将库名填为 source_id，不传空字符串。用 next_after_source_id 续页，传返回的 source_id 与 capability 查看单项参数。",
+        dict(name=CATALOG, description="用空参数 {} 列出获准数据库，按 next_after_source_id 续页。"
+             "已知 source_id 和 capability 可直接查看单项参数。勿用库名或空字符串作为 source_id。" + PERSON_SCOPE,
              parameters=dict(type="object", properties={**fields, "after_source_id": _SOURCE},
                              required=[], additionalProperties=False)),
         dict(name=EXECUTE, description=description,
