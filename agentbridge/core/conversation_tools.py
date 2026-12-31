@@ -66,6 +66,9 @@ def _single_approval_keys():
 def _tool_tier(key, pin=()):
     if key in _TIER0_BASE or key in pin:
         return 0
+    # Plan status is an independent read. It needs none of the planning schemas.
+    if key == display_tools.PLAN:
+        return 1
     dom = catalog.domain(key)
     if dom in catalog.ASSISTANT_DOMAINS:
         return 4
@@ -395,8 +398,7 @@ def _initial_catalog(view, budget, *, pin=()):
             keep.add(key)
             remaining -= costs[key]
     for key in sorted(costs, key=lambda k: (_tool_tier(k, pin_set), costs[k])):
-        # When paging is active, defer management domains (authoring/plans) cleanly unless explicitly pinned
-        # so partial domain fragments never mislead callers and maximum room stays available for data.
+        # Keep the larger authoring and management contracts discoverable on demand.
         if _tool_tier(key, pin_set) >= 4:
             continue
         if key not in keep and len(keep) < 128 and costs[key] <= remaining:

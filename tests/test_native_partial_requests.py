@@ -136,11 +136,27 @@ def test_listing_only_request_has_full_catalog_and_only_calls_selected_lists(con
     names = {s["name"] for s in session["tools"]}
     assert not session["history"]
     assert {"oa_workflow_detail_get", "smartlight_asset_detail", "yuque_document_search"} <= names
+    assert "agentbridge_task_plan_get" in names
+    assert "database_capabilities" not in names  # No configured source in this fixture.
     view, rows = _group(op, opened, ("oa_addressbook_organization_tree", {}),
                         ("smartlight_rtu_status_list", dict(page=1, size=3)))
     assert all(r["status"] == "succeeded" for r in rows)
     _finish(op, view, "有下级，本页一条。")
     assert sorted(calls) == ["oa.addressbook.organization.tree", "smartlight.rtu.status.list"]
+
+
+@pytest.mark.parametrize("end", ENDS)
+def test_full_route_exposes_authorized_short_reads_before_discovery(conversation, monkeypatch, end):
+    from tests.test_native_direct_delivery import _fixtures
+    service, start, _ = conversation
+    _fixtures(service, monkeypatch, "T106")
+    rules = [dict(r, **dict.fromkeys(catalog.SWITCHES, True)) for r in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
+    _, opened = start(end, "把这句话翻译成英文。", capture_open=True)
+    names = {tool["name"] for tool in opened["toolSession"]["tools"]}
+    assert {"oa_workflow_pending_list", "smartlight_alarm_list", "taihua_work_log_my_list",
+            "yuque_document_search", "database_capabilities", "agentbridge_task_plan_get",
+            "agentbridge_skill_catalog", "smartlight_alarm_remark_get"} <= names
 
 
 @pytest.mark.parametrize("text", ["不要访问任何系统，查询 OA 列表，不查详情。", "不查详情。", "翻译“查询 OA”，不读详情。"])
