@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import json
 import re
 from copy import deepcopy
+from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -37,6 +38,8 @@ _ID = dict(type="string", minLength=16, maxLength=128)
 _V1 = "agentbridge.task-plan.proposal.v1"
 _VERSION = "agentbridge.task-plan.proposal.v2"
 _REV = dict(type="string", pattern=r"^sha256:[0-9a-f]{64}$")
+_PREVIEW_REV = dict(type="string", pattern=r"^(?:ref:[0-9a-f]{12}|sha256:[0-9a-f]{64})$",
+                    description="预览请复制本轮目录的 previewRevision，例如 ref: 后跟 12 位十六进制。也兼容完整 catalogRevision。")
 _GRAPH = ("steps 为 2–12 步。按目录 prepareInputGuide.stepsExamples 选择或组合来源与终点，"
           "单个只读来源也要有转换，保留 dependsOn 和 bindings，pointer 为空字符串表示整个输出。")
 _TIME = ("默认 v2，省略 schema_version。单窗必传 constraints.temporal，多窗改传 windows，每项含 temporal。"
@@ -63,7 +66,7 @@ _TOOLS = {t["name"]: t for t in (
           log_date=dict(type="string", pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}$"),
           hours=dict(type="number", minimum=0.5, maximum=16, multipleOf=0.5),
           project=dict(type="string", minLength=1, maxLength=255)),
-    _tool(CATALOG, "用 {} 一次取得有权目录、result.catalogRevision 及 prepareInputGuide.stepsExamples。"
+    _tool(CATALOG, "用 {} 一次取得有权目录、预览用 previewRevision、完整 catalogRevision 及 prepareInputGuide.stepsExamples。"
           "常规计划按范式直接预览，无需逐个读详情。续页用 nextCursor。额外参数才按需查 "
           "view=detail、kind、name、section=input/output/planning，expected_revision 沿用目录版本。",
           view=dict(type="string", enum=["summary", "detail"]),
@@ -91,12 +94,13 @@ _TOOLS[PREPARE]["parameters"]["$defs"] = _DEFS
 
 _TOOLS[PREVIEW] = {**_TOOLS[PREPARE], "name": PREVIEW, "description":
     "只编译，不启动、不查业务、不建卡。先用 agentbridge_task_plan_catalog({})，"
-    "将 result.catalogRevision 原样传 expected_revision。直接复制所需 stepsExamples 中的一组到 steps，"
+    "将 result.previewRevision 原样传 expected_revision。直接复制所需 stepsExamples 中的一组到 steps，"
     "填写 goal 和 constraints.temporal。默认 v2 省略 schema_version。"
     "多个独立时间窗传 windows 代替 constraints。以 result.compiled 判断通过，"
     "核对 dateRange（start=null 无起始日）和各步 dateBasis，不能凭 status 判断。"
     "启动须本人确认，仅读取并标已读无需额外确认。",
     "parameters": deepcopy(_TOOLS[PREPARE]["parameters"])}
+_TOOLS[PREVIEW]["parameters"]["properties"]["expected_revision"] = _PREVIEW_REV
 _TOOLS[PREVIEW]["parameters"]["properties"]["windows"] = dict(
     type="array", minItems=1, maxItems=12, items=_CONSTRAINTS)
 
@@ -199,7 +203,16 @@ def _native_summary(catalog, page):
         untilExample=dict(constraints=dict(temporal=dict(kind="until", end="YYYY-MM-DD", date_basis="processed_at"))),
         rules=[_TIME, "按目标选择整组步骤。done 已办，sent 已发。多来源同步修改依赖及绑定，many 最多 8 项。"
                "禁止由不完整来源派生写入。"])
-    page["instructions"] = ("expected_revision 原样复制 catalogRevision。额外参数查 detail，翻页用 nextCursor 保持 system/kind。")
+    page["instructions"] = ("expected_revision 预览用 previewRevision，准备和详情用完整 catalogRevision。"
+                            "翻页用 nextCursor 保持 system/kind。")
+
+
+def _preview_args(private, args):
+    """Resolve an explicit turn-local reference only. The compiler still compares the full revision."""
+    seen = private.get("planCatalog")
+    if seen and args["expected_revision"] == seen["ref"]:
+        return dict(args, expected_revision=seen["revision"])
+    return args
 
 
 _CATALOG_HINT = ("摘要只需 {}。详情传 view=detail、kind=capability 或 transform、name 和 "
@@ -211,13 +224,19 @@ def invalid_input(key, args, private):
     spec = _TOOLS[key]["parameters"]
     fields = spec["properties"]
     missing = sorted(set(spec["required"]) - args.keys())
-    if missing or "expected_revision" in args and not _valid_string(_REV, args["expected_revision"]):
+    if missing or "expected_revision" in args and not _valid_string(fields["expected_revision"], args["expected_revision"]):
         names = missing or ["expected_revision"]
         text = "请补全 " + "、".join(names) + "。" if missing else ""
         if "expected_revision" in names:
-            text += "原样复制目录的 catalogRevision，含 sha256: 前缀和 64 位小写十六进制串。"
-            if revision := private.get("planCatalogRevision"):
-                text += "本轮上次取得的 expected_revision 为 " + revision + "。"
+            seen = private.get("planCatalog")
+            if key == PREVIEW:
+                text += "预览原样复制本轮目录的 previewRevision，或完整 catalogRevision。"
+                if seen:
+                    text += "本轮可直接传 expected_revision=" + seen["ref"] + "。"
+            else:
+                text += "详情原样复制目录的 catalogRevision，含 sha256: 前缀和 64 位小写十六进制串。"
+                if seen:
+                    text += "本轮上次取得的 expected_revision 为 " + seen["revision"] + "。"
         return "missing_fields" if missing else "revision_format", names, text
     if args.keys() - fields.keys():
         return "unknown_field", [], "移除未定义的顶层字段，仅可使用 " + "、".join(fields) + "。"
@@ -335,7 +354,7 @@ def _compile(service, owner, credential, row, state, key, args):
     if discover_planning_catalog(catalog)["catalogRevision"] != args["expected_revision"]:
         if preview:
             return dict(started=False, compiled=False, reason="catalog_changed",
-                        constraint="目录版本不符。用 {} 重新查目录，核对有权步骤后原样传 catalogRevision。")
+                        constraint="目录版本不符。用 {} 重新查目录，核对有权步骤后原样传 previewRevision。")
         raise ValueError
     if "windows" in args:
         if not state["route"].get("autonomy") or log.requested(args):
@@ -420,6 +439,8 @@ def preflight(service, subject, credential, row, state, key, args):
     if key in (PREVIEW, PREPARE):
         if not state["route"].get("oa") or (key == PREVIEW or "windows" in args) and not state["route"].get("autonomy"):
             raise PermissionError
+        if key == PREVIEW:
+            args = _preview_args(state["private"], args)
         return _compile(service, subject, credential, row, state, key, args)
 
 
@@ -579,7 +600,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     private = state["private"]
     if key == PREVIEW:
         if "windows" in args and validated["compiled"] and state["route"].get("planManage"):
-            validated["previewRef"] = digest([owner, row["id"], args])
+            validated["previewRef"] = digest([owner, row["id"], _preview_args(private, args)])
             previous = private.setdefault("planPreviews", [])
             if validated["previewRef"] not in previous:
                 previous.append(validated["previewRef"])
@@ -590,7 +611,10 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
         result = discover_planning_catalog(catalog, **args)
         if result.get("view") == "summary":
             _native_summary(catalog, result)
-            private["planCatalogRevision"] = result["catalogRevision"]
+            # Repeated reads of the same catalog must not create new apparent progress.
+            if private.get("planCatalog", {}).get("revision") != result["catalogRevision"]:
+                private["planCatalog"] = dict(revision=result["catalogRevision"], ref="ref:" + uuid4().hex[:12])
+            result["previewRevision"] = private["planCatalog"]["ref"]
         elif result.get("error", {}).get("code") == "PLANNING_CATALOG_INVALID_QUERY":
             result["error"]["message"] = _CATALOG_HINT
         return {"status": "succeeded", "result": result}

@@ -407,7 +407,7 @@ def test_preview_schema_hints_allow_repair_without_fetching_catalog_again(
     failed, = client.call((plans.PREVIEW, bad))
     assert failed["status"] == "invalid_arguments" and not failed["executed"]
     assert failed["reason"] == reason and failed["reviseFields"] == fields
-    assert (page["catalogRevision"] in failed["constraint"]) == ("expected_revision" in fields)
+    assert (page["previewRevision"] in failed["constraint"]) == ("expected_revision" in fields)
     assert hint in failed["constraint"] and "private-fixture" not in str(failed)
     preview, = client.call((plans.PREVIEW, args))
     assert preview["result"]["compiled"] and not preview["result"]["started"]
@@ -427,6 +427,43 @@ def test_catalog_error_hints_only_return_revision_seen_this_turn(client, monkeyp
     client.open("新的任务计划预览，不启动。", turn_limits={"previewOnly": True})
     fresh, = client.call(invalid)
     assert fresh["reason"] == "revision_format" and page["catalogRevision"] not in str(fresh)
+    assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
+
+
+def test_preview_revision_is_turn_local_and_only_accepted_for_preview(client, monkeypatch):
+    page = _preview_page(client, monkeypatch)
+    ref = page["previewRevision"]
+    assert ref.startswith("ref:") and ref != page["catalogRevision"]
+    args = dict(goal="仅核对时间", expected_revision=ref, steps=page["prepareInputGuide"]["stepsExamples"][0],
+                constraints=dict(temporal=dict(kind="until", end="2026-11-30")))
+    with pytest.raises(ValueError):
+        plans.validate(plans.PREPARE, args)
+    with pytest.raises(ValueError):
+        plans.validate(plans.CATALOG, dict(expected_revision=ref))
+    reply, = client.call((plans.PREVIEW, args))
+    assert reply["result"]["compiled"] and reply["result"]["dateRange"] == {"start": None, "end": "2026-11-30"}
+    same, = client.call((plans.CATALOG, {}))
+    assert same["result"]["previewRevision"] == ref
+    client.finish("已核对，计划没有启动。")
+    other = _preview_page(client, monkeypatch)
+    assert other["previewRevision"] != ref
+    denied, = client.call((plans.PREVIEW, args))
+    assert not denied["result"]["compiled"] and denied["result"]["reason"] == "catalog_changed"
+    assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
+
+
+def test_preview_reference_does_not_authorize_a_changed_catalog(client, monkeypatch):
+    page = _preview_page(client, monkeypatch)
+    discover = plans.discover_planning_catalog
+    monkeypatch.setattr(plans, "discover_planning_catalog",
+                        lambda catalog, **kw: dict(discover(catalog, **kw), catalogRevision="sha256:" + "a" * 64))
+    args = dict(goal="检查换版", expected_revision=page["previewRevision"],
+                steps=page["prepareInputGuide"]["stepsExamples"][0],
+                constraints=dict(temporal=dict(kind="until", end="2026-11-30")))
+    blocked, = client.call((plans.PREVIEW, args))
+    assert not blocked["result"]["compiled"] and blocked["result"]["reason"] == "catalog_changed"
+    newer, = client.call((plans.CATALOG, {}))
+    assert newer["result"]["previewRevision"] != page["previewRevision"]
     assert not client.rows("SELECT * FROM task_plans") and not client.rows("SELECT * FROM operations")
 
 
@@ -497,7 +534,8 @@ def test_until_through_native_preview_confirmation_and_actual_request(client, mo
     assert actual["end_date"] == dates["end"] and "start_date" not in actual
 
 
-def test_overlapping_windows_recover_and_late_progress_never_restart(client, monkeypatch):
+@pytest.mark.parametrize("use_reference", [False, True])
+def test_overlapping_windows_recover_and_late_progress_never_restart(client, monkeypatch, use_reference):
     from unittest.mock import patch
     from agentbridge.core.task_plan_runtime import TaskPlanRuntime
 
@@ -506,7 +544,11 @@ def test_overlapping_windows_recover_and_late_progress_never_restart(client, mon
     args.pop("constraints")
     args["windows"] = [dict(temporal=dict(kind="absolute_range", start=start, end=end))
                        for start, end in (("2026-08-29", DAY), (DAY, "2026-08-31"))]
-    preview, = client.call((plans.PREVIEW, args))
+    preview_args = args
+    if use_reference:
+        page, = client.call((plans.CATALOG, {}))
+        preview_args = dict(args, expected_revision=page["result"]["previewRevision"])
+    preview, = client.call((plans.PREVIEW, preview_args))
     args = dict(args, previewRef=preview["result"]["previewRef"])
     service = client.service
     start = service.task_plan_runtime.start
