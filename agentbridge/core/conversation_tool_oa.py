@@ -280,6 +280,39 @@ def preflight(service, subject, credential, row, state, key, args):
     return data
 
 
+def history_stop(service, row, state, args):
+    """Check execution ownership before offering a decision and again at consumption."""
+    obj = results.resolve(state, args["cursorRef"], "cursorRef")
+    task, origin = obj.get("task"), obj.get("origin")
+    owner = row["subject"]
+    if task:
+        from .host_contract import HostLeaseConflict
+        try:
+            original = service.tasks.get_task(task["task_id"], user_subject=owner)
+            endpoint = original["origin_endpoint_id"]
+            from . import conversations as conv
+            with service.tasks._connect() as db:
+                route = conv.endpoints(db, owner).get(endpoint)
+            if not route or route["hostType"] != "pi":
+                raise PermissionError
+            service.host_contract.assert_coordinator_lease(
+                task_id=task["task_id"], user_subject=owner, host_instance_id=route["instanceId"],
+                expected_version=task["expected_lease_version"])
+        except (HostLeaseConflict, PermissionError, ValueError, KeyError, TypeError):
+            return dict(status="unavailable", executed=False, submitted=False,
+                        message="原历史查询的执行期限已过或入口不可用，未读取。请核对已有结果，重新查询需另行确认。")
+        if endpoint == row["endpoint"] and row["host"] == "pi":
+            return None
+    elif row["host"] != "pi":
+        return None
+    name = "原查询入口"
+    if origin:
+        name = {"nanobot": "NanoBot", "openclaw": "OpenClaw", "pi": "Pi"}.get(origin[0], "原宿主")
+        name += " 私聊" if origin[1] == "telegram" else " 网页"
+    return dict(status="unavailable", executed=False, submitted=False,
+                message=f"此次未读取。请回到 {name} 的原会话继续这次历史查询，无需重新查询。")
+
+
 def _query_task(service, host, row, key, state, args, call_id):
     """Use an owner-bound task and coordinator lease, never accept model-supplied task IDs."""
     subject = row["subject"]

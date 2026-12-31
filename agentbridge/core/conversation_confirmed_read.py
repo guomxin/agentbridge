@@ -112,12 +112,104 @@ def check(db, service, row, target, token, route, options):
                 definitions = {t["name"] for t in catalog.definitions(service, row["subject"], token, route)}
             if source not in definitions or not actions.current_oa_result(db, service, row, a, value):
                 raise PermissionError
+        if value.get("priorRead"):
+            value = _resume_read(db, service, row, parent, value, definitions, grant, route, token)
         values.append(value)
     if frozen:
         anchor = values[frozen["confirmedItems"].index(target)]
         return dict(source=anchor["source"], expires=min(v["expires"] for v in values),
                     originalQuestion=parent["prompt"], result=groups.combine(parent, frozen, values))
-    return dict(values[0], originalQuestion=parent["prompt"])
+    return dict(values[0], originalQuestion=values[0].get("originalQuestion", parent["prompt"]))
+
+
+def _resume_read(db, service, row, parent, value, definitions, grant, route, token):
+    """Reconstruct only the verified predecessor chain of this exact cursor or text version."""
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from . import conversation_decisions, conversation_tool_store as store
+    tools = catalog.definitions(service, row["subject"], token, route)
+    audience = catalog.audience(service, token, tools, route)
+    recent, before = value, parent["ticket"]
+    latest = value["result"]
+    original, until = parent["prompt"], value["expires"]
+    merged = latest
+    for _ in range(16):
+        pair = recent.get("priorRead")
+        if not pair:
+            break
+        try:
+            earlier = _parent(db, row, pair)
+        except WorkspaceConflictError:
+            break
+        if (earlier["ticket"] >= before or not store.can_receive(db, earlier["id"], audience)
+                or not conversation_decisions.permitted(db, service, earlier,
+                      dict(audience="web", strictSelf=True, strictTurn=earlier["id"]))):
+            break
+        a = next((a for a in actions.rows(db, earlier["id"]) if a["action_id"] == pair[0]), None)
+        if not a or not a["output"]:
+            break
+        prior = actions._result(service, a)
+        if (prior["source"] not in definitions or prior["grant"] != grant or prior["expires"] <= time.time()
+                or not actions.current_oa_result(db, service, row, a, prior)):
+            break
+        joined = _join_read(prior["result"], merged)
+        if not joined or len(catalog.encode(joined)) > 320_000:
+            break
+        merged = joined
+        original, before, recent = earlier["prompt"], earlier["ticket"], prior
+        until = min(until, prior["expires"])
+    if recent.get("priorRead"):
+        scope = merged.get("readThrough", {})
+        warning = (scope.get("notice") or scope_note(value["source"], merged)) + (
+            "较早片段或原题已无法完整核实，只能据现有片段回答，不能作全量汇总。")
+        merged = dict(merged, readThrough=dict(scope, notice=warning, complete=False))
+    return dict(value, result=merged, originalQuestion=original, continuationQuestion=parent["prompt"], expires=until)
+
+
+def _join_read(first, last):
+    # priorRead is attached to the private continuation handle on restoration.
+    # OA independently checks revision/query_id and offset on every next page.
+    if first.get("collection") != last.get("collection"):
+        return
+    out = dict(last)
+    progress = last.get("readThrough", {})
+    if "detail" in first and "detail" in last:
+        from .conversation_tool_yuque import _project
+        a, b = first["detail"], last["detail"]
+        start, mid = a.get("textOffset"), b.get("textOffset")
+        if (type(start) is not int or type(mid) is not int or a.get("nextTextOffset") != mid
+                or first.get("rowRef") != last.get("rowRef") or a.get("textLength") != b.get("textLength")
+                or start + a["returnedTextLength"] != mid):
+            return
+        count = a["returnedTextLength"] + b["returnedTextLength"]
+        done = start == 0 and count == b["textLength"] and b.get("nextTextOffset") is None
+        text = _project({"text": a["text"] + b["text"]}, "text")["text"]
+        out["detail"] = dict(b, text=text, textOffset=start, returnedTextLength=count, textTruncated=not done)
+        unit = "字"
+    elif first.get("cursorRef") and "items" in last:
+        start = first.get("delivery", {}).get("offset", 0)
+        mid = last.get("delivery", {}).get("offset", 0)
+        if (start + len(first["items"]) != mid or not first.get("has_more")
+                or first.get("total") is not None and first["total"] != last.get("total")):
+            return
+        out["items"] = first["items"] + last["items"]
+        count = len(out["items"])
+        out["delivery"] = dict(last.get("delivery", {}), offset=start)
+        done = (start == 0 and not last.get("has_more") and last.get("state") == "complete"
+                and last.get("coverage", {}).get("status") == "complete" and count == last.get("total")
+                and last.get("coverage", {}).get("scan_complete") is not False
+                and last.get("coverage", {}).get("details_complete") is not False
+                and last.get("selection", {}).get("selection_complete") is not False)
+        unit = "条"
+    else:
+        return
+    note = f"按原题累计核实 {count} {unit}。" + ("已连续覆盖全部。" if done else
+            progress.get("notice", "仍有未核实部分，请按实际覆盖范围回答。"))
+    out["readThrough"] = dict(progress, start=start, count=count, complete=done, notice=note)
+    if done:
+        out["readThrough"]["stopReason"] = "complete"
+        if unit == "条":
+            out["delivery"]["complete"] = True
+    return out
 
 
 def scope_note(source, result):
@@ -166,7 +258,7 @@ def _group_note(steps):
         note = (scope_note(source, step["result"]) or "已取回") if "result" in step else status.get(
             step["status"], "未完成，无可用结果")
         notes.append(groups.LABELS[source] + "：" + note)
-    return ("同一事项的独立确认结果在 result.steps。按各项实际范围回答，明确缺项及原因。"
+    return ("原题各项独立确认结果在 result.steps。按各自单据标题和日期区分，按各项实际范围回答，明确缺项及原因。"
             "正文内附的意见不能证明已另行核对意见清单。"
             + "。".join(notes))
 
@@ -221,7 +313,8 @@ def load(db, service, row, state, value):
     ref = uuid4().hex
     # Preserve the host-verified user prompt. Deliver the original question as
     # data alongside the confirmed result, never as a system instruction.
-    state["refs"][ref] = catalog.encode(dict(originalQuestion=value["originalQuestion"],
+    follow = {k: value[k] for k in ("continuationQuestion",) if k in value}
+    state["refs"][ref] = catalog.encode(dict(originalQuestion=value["originalQuestion"], **follow,
                                              result=projection(value["result"]), status="succeeded")).decode()
     state["confirmedRead"] = dict(ref=ref, spans=[])
     resources.restored(state, [dict(resultRef=ref, source=value["source"], version=state["confirmedItem"][1])])

@@ -1,6 +1,7 @@
 """Bounded reads of one owner-approved OA item or history query."""
 from copy import deepcopy
 import time
+from threading import Lock
 
 from . import conversation_actions as actions, conversation_tool_catalog as catalog
 from . import conversation_tool_oa as oa, conversation_tool_store as store
@@ -233,17 +234,26 @@ def _result(state, progress, reason):
             notice += "仅取得查询进度，不能判断没有匹配项。"
         elif result["has_more"]:
             notice += "仍有结果页未取回。"
-    notice += _MESSAGES[reason]
+    at_end = (reason == SOURCE_PARTIAL and start and (
+        ("detail" in result and start + count == total)
+        or (result.get("state") == "complete" and not result.get("has_more")
+            and result.get("coverage", {}).get("status") == "complete"
+            and result.get("coverage", {}).get("scan_complete") is not False
+            and result.get("coverage", {}).get("details_complete") is not False
+            and result.get("selection", {}).get("selection_complete") is not False)))
+    notice += "已到末尾，本次仅包含续读部分。" if at_end else _MESSAGES[reason]
     if reason in (UNKNOWN, SOURCE_CHANGED, SCOPE_CHANGED, UNAVAILABLE):
         # A potentially consumed cursor is not a fresh continuation capability.
         result.pop("cursorRef", None)
         for obj in progress["objects"].values():
             obj.pop("next", None)
         notice += "请先到 OA 核对缺项。"
-    elif reason != COMPLETE:
+    elif reason != COMPLETE and not at_end:
         notice += "请在原查询下另行请求核对缺项并确认。"
     result["readThrough"] = dict(pages=progress["pages"], stopReason=reason, notice=notice,
                                  start=start, count=count, complete=reason == COMPLETE)
+    if at_end:
+        result["readThrough"].update(atEnd=True, stopReason="range_end")
     return dict(status="succeeded" if reason == COMPLETE else "partial", result=result,
                 effectUnknown=reason == UNKNOWN)
 
@@ -316,7 +326,25 @@ def _posted(service, row, state, token, aid, progress):
     return accepted, _next(accepted, state["private"]["oaPages"])[2] or INTERRUPTED
 
 
+# The watchdog and the decision handler share a service process. A long
+# response is not an abandoned checkpoint. A restart clears this set.
+_ACTIVE = set()
+_LOCK = Lock()
+
+
 def execute(service, host, token, row, state, key, args, aid, check_current):
+    with _LOCK:
+        if aid in _ACTIVE:
+            raise PermissionError
+        _ACTIVE.add(aid)
+    try:
+        return _execute(service, host, token, row, state, key, args, aid, check_current)
+    finally:
+        with _LOCK:
+            _ACTIVE.discard(aid)
+
+
+def _execute(service, host, token, row, state, key, args, aid, check_current):
     policy = state["private"]["oaPages"]
     expected = plan(state, key, args)
     if (not expected or not state.get("confirmed") or state.get("actionId") != aid
@@ -417,6 +445,9 @@ def recover(service):
                 action = db.execute("""SELECT a.*,t.subject FROM conversation_actions a
                     JOIN conversation_turns t ON t.id=a.turn WHERE a.action_id=? AND a.state='executing'
                     AND a.updated<=? AND a.expires>?""", (aid, now - STALE_SECONDS, time.time())).fetchone()
+                with _LOCK:
+                    if aid in _ACTIVE:
+                        continue
                 if action and _freeze(db, service, action):
                     count += 1
         except Exception as exc:

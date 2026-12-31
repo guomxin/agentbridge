@@ -13,6 +13,15 @@ def _proof(db, turn, action, revision):
                         action["revision"], action["kind"], action["state"], action["request_hash"],
                         action["expires"], action["task_id"], action["interaction_id"],
                         context._task_version(db, action["task_id"]))
+    if action["kind"] == "card":
+        authority = db.execute("""SELECT g.revision,s.session_id,s.authority_generation FROM user_business_grants g
+            JOIN sessions s ON s.user_subject=g.user_subject AND s.system_id='oa'
+            JOIN conversation_business_tasks b ON b.subject=s.user_subject
+            WHERE g.user_subject=? AND b.task_id=? AND (b.kind IN ('single','batch')
+              OR (b.kind='controlled' AND b.request_hash LIKE 'oa.%'))""",
+            (turn["subject"], action["task_id"])).fetchone()
+        if authority:
+            scope = conv.digest(scope, tuple(authority))
     return hmac.digest(key, scope.encode(), "sha256").hex()
 
 
@@ -66,7 +75,7 @@ def projection(db, service, turn, revision, manifest):
                     proof=_proof(db, turn, a, revision))
         if a["task_id"] and a["kind"] in ("card", "login", "cancellation"):
             try:
-                item["task"] = conversation_tasks.describe(db, service, turn, task_id=a["task_id"])
+                item["task"] = conversation_tasks.describe(db, service, turn, task_id=a["task_id"], review=a["kind"] == "card")
             except PermissionError:
                 item.update(title="原任务不可用", summary="请核对原任务权限。")
         if a["kind"] == "login" and a["state"] == "waiting" and a["interaction_id"]:

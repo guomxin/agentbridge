@@ -242,7 +242,8 @@ def _confirmed_followup(db, service, row, state, audience):
         return False
     summary = db.execute("""SELECT t.*, r.name AS read_source
         FROM conversation_turns t JOIN conversation_turn_contexts c ON c.turn=t.id
-        JOIN conversation_actions a ON a.action_id=json_extract(c.options,'$.confirmedItem[0]')
+        JOIN conversation_actions a ON a.action_id=coalesce(json_extract(c.options,'$.confirmedItem[0]'),
+            json_extract(c.options,'$.historyReturn[0]'))
         JOIN conversation_tool_calls r ON r.turn=a.turn AND r.call_id=a.call_id
         WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket=? AND t.ticket<? AND t.state='answered'""",
         (row["subject"], row["conversation"], row["epoch"], ticket, row["ticket"])).fetchone()
@@ -256,10 +257,11 @@ def _confirmed_followup(db, service, row, state, audience):
                               (row["id"], summary["id"], compact._hash(summary))).fetchone()):
         return True
     options = context.options_for(db, summary)
-    targets = options.get("confirmedItems", [options["confirmedItem"]])
+    anchor = options.get("confirmedItem") or options["historyReturn"]
+    targets = options.get("confirmedItems", [anchor])
     try:
-        parent = confirmed._parent(db, summary, options["confirmedItem"])
-        if any(pair != options["confirmedItem"] and confirmed._parent(db, summary, pair)["id"] != parent["id"]
+        parent = confirmed._parent(db, summary, anchor)
+        if any(pair != anchor and confirmed._parent(db, summary, pair)["id"] != parent["id"]
                for pair in targets):
             return True
     except WorkspaceConflictError:

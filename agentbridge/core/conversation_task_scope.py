@@ -45,6 +45,44 @@ def requires_presentation(db, subject, kind, resource):
     )
 
 
+def renew_input(db, subject, endpoint, action, iid):
+    """A verified workbench click may renew one input, never an authorization or private link."""
+    import secrets
+    from .conversation_task_import import _identity
+    from . import conversations as conv
+
+    if iid != action["interaction_id"]:
+        conv.changed()
+    source = db.execute("""SELECT resource_id FROM interactions WHERE interaction_id=? AND user_subject=?
+        AND interaction_type='business_input' AND system_id='oa' AND EXISTS (SELECT 1 FROM field_submissions f
+            WHERE f.submission_id=resource_id AND f.user_subject=? AND f.state='pending')""", (iid, subject, subject)).fetchone()
+    if not source:
+        conv.changed()
+    stamp = conv.digest(_identity(db, subject, action["task_id"], "oa"), endpoint, iid)
+    path = "$.oaReview." + action["action_id"]
+    if not db.execute("""UPDATE conversation_turn_contexts SET options=json_set(options,?,?)
+        WHERE turn=? AND json_extract(options,?) IS NOT ?""", (path, stamp, action["turn"], path, stamp)).rowcount:
+        return
+    # An existing web URL and its editing session must not acquire the fresh authority.
+    old = db.execute("""SELECT presentation_id,card_url FROM field_submission_presentations
+        WHERE submission_id=? AND user_subject=? AND endpoint_id=? AND state='active'""",
+        (source[0], subject, endpoint)).fetchone()
+    if old:
+        fresh = secrets.token_urlsafe(32)
+        db.execute("UPDATE field_submission_card_sessions SET state='expired' WHERE presentation_id=? AND state='pending'",
+                   (old[0],))
+        db.execute("""UPDATE field_submission_presentations SET presentation_id=?,card_url=?,opened_at=NULL
+            WHERE presentation_id=?""", (fresh, old[1].rsplit("/", 1)[0] + "/" + fresh, old[0]))
+
+
+def _review_stamp(db, task):
+    return db.execute("""SELECT json_extract(c.options,'$.oaReview.' || a.action_id) FROM conversation_actions a
+        JOIN conversation_turn_contexts c ON c.turn=a.turn
+        WHERE a.task_id=? AND a.interaction_id=? AND a.kind='card'
+        AND json_extract(c.options,'$.oaReview.' || a.action_id) IS NOT NULL""",
+        (task["task_id"], task["interaction_id"])).fetchone()
+
+
 def presentation_allowed(db, subject, endpoint, kind, resource, *, read_result=False):
     """Recheck membership on use, including a link delivered before a revoke."""
     if not _available(db):
@@ -76,10 +114,16 @@ def presentation_allowed(db, subject, endpoint, kind, resource, *, read_result=F
         if task["endpoint"] not in conv.members(db, cid) or not db.execute(
                 "SELECT 1 FROM conversation_directory WHERE conversation=? AND archived=0", (cid,)).fetchone():
             return False
-        if task["kind"] == "controlled":
+        stamp = _review_stamp(db, task) if kind == "business_input" and task["system_id"] == "oa" else None
+        if task["kind"] == "controlled" or stamp:
             from .conversation_task_import import _identity
             try:
-                if _identity(db, subject, task["task_id"], task["system_id"]) != task["content_hash"]:
+                current = _identity(db, subject, task["task_id"], task["system_id"])
+                if stamp:
+                    if (routes[endpoint]["channel"] != "web"
+                            or stamp[0] != conv.digest(current, endpoint, task["interaction_id"])):
+                        return False
+                elif current != task["content_hash"]:
                     return False
             except PermissionError:
                 return False

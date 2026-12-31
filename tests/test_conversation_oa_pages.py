@@ -334,3 +334,41 @@ def test_history_discloses_source_access_separately(client, through, rows, detai
     (item, _), = present(client.service, OWNER)
     assert f"扫描 {rows} 条" in item["summary"] and f"最多 {details} 条详情" in item["summary"]
     assert "已发" in item["summary"] and "sent" not in item["summary"]
+
+
+def test_recovery_does_not_finalize_slow_inflight_read(client):
+    button = _offer(client, text_limit=4)
+    invoke = client.service.invoke
+    replies = [_part("首段中间"), _part("末尾", 4)]
+
+    def delayed(**kwargs):
+        _age(client)
+        assert pages.recover(client.service) == 0
+        reply = invoke(**kwargs)
+        assert pages.recover(client.service) == 0
+        return reply
+
+    with patch.object(client.service, "invoke", side_effect=delayed):
+        result, calls = _confirm(client, button, replies)
+    assert len(calls) == 2 and result["result"]["detail"]["text"] == "首段中间末尾"
+    assert pages.recover(client.service) == 0
+
+
+def test_new_confirmation_recovers_only_contiguous_text_and_original_question(client):
+    first = _offer(client, readThrough=False)
+    _confirm(client, first, [_part("首段")])
+    assert _saved(client)["detail"]["text"] == "首段"
+    with patch.object(base, "_signed_web_view", return_value=present(client.service, OWNER)[0][1]["context"]):
+        client.open("请继续。")
+    listing, = client.call(("list_results", {}))
+    entry, = listing["result"]["items"]
+    ref = json.loads(_read(client, entry["resultRef"])["text"])["result"]["rowRef"]
+    offer, = client.call((DETAIL, dict(rowRef=ref, continueText=True, readThrough=True)))
+    assert offer["status"] == "confirmation_required"
+    client.finish("请确认续读。")
+    _confirm(client, present(client.service, OWNER)[-1][1], [_part("中间末尾", 2)])
+    saved = _local(client, *present(client.service, OWNER)[-1])
+    data = json.loads(_read(client, saved["resultRef"])["text"])
+    assert data["originalQuestion"] == "请逐段核对同一版正文"
+    assert data["result"]["detail"]["text"] == "首段中间末尾"
+    assert data["result"]["readThrough"]["complete"]

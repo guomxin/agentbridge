@@ -205,8 +205,8 @@ def _check(db, service, task):
     return binding
 
 
-def describe(db, service, row, cache=None, *, task_id=None):
-    key = ("task", row["id"], task_id)
+def describe(db, service, row, cache=None, *, task_id=None, review=False):
+    key = ("task", row["id"], task_id, review)
     if cache is not None and key in cache:
         return cache[key]
     link = (task_id,) if task_id else db.execute(
@@ -220,7 +220,15 @@ def describe(db, service, row, cache=None, *, task_id=None):
             (link[0], row["subject"], row["conversation"], row["epoch"]),
         ).fetchone()
         _require(task)
-        _check(db, service, task)
+        reentered = False
+        try:
+            _check(db, service, task)
+        except PermissionError:
+            if not review or not task_id:
+                raise
+            from .conversation_tool_operations import renewed_review
+            renewed_review(db, service, task)
+            reentered = True
         from . import conversation_lifecycle
 
         lifecycle = conversation_lifecycle.describe(db, task)
@@ -257,6 +265,9 @@ def describe(db, service, row, cache=None, *, task_id=None):
         if task["kind"] in ("single", "batch", "fill", "login", "controlled"):
             from . import conversation_cards
             result["card"] = conversation_cards.describe(db, task, status)
+            if reentered:
+                _require(result["card"].get("action") == "open")
+                result.update(canCancel=False, canRestore=False, canModify=False, renewedReview=True)
             if task["kind"] == "fill" and (status in ACTIVE_TASK_STATUSES or result.get("canRestore")):
                 # An older active card must not keep offering a write after
                 # a different entry point lost its result. Preserve its own status.

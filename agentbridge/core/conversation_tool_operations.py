@@ -174,7 +174,7 @@ def history_source(state, key, args, result):
 
 
 def _oa_text_binding(db, service, task, grant):
-    """Recover the original authority for an already sealed status answer, never a card."""
+    """Validate the principal and permissions bound to a sealed task. Confer no authority."""
     from . import actionable_results as actions, conversation_pending as pending
     from . import conversation_task_import as imported, conversation_tool_store as store
     from .business_content_identity import principal_binding
@@ -224,6 +224,46 @@ def _oa_text_binding(db, service, task, grant):
     return binding, original
 
 
+def renewed_review(db, service, task):
+    """Revalidate a still-pending input for a fresh review, never an authorization."""
+    from .conversation_history_catalog import capability
+    from .conversation_tool_revalidation import continuous
+    from .write_catalog import _TRUSTED_WRITE_DEFINITIONS
+
+    owner, tid = task["subject"], task["task_id"]
+    controlled = task["kind"] == "controlled" and task["request_hash"].startswith("oa.")
+    tasks._require(task["status"] == "waiting_user" and (controlled or task["kind"] in ("single", "batch")))
+    original = db.execute("""SELECT g.revision,g.after_json FROM agent_tasks t
+        JOIN user_business_grant_events g ON g.user_subject=t.user_subject AND g.created_at<=t.created_at
+        JOIN interactions i ON i.interaction_id=t.current_interaction_id AND i.user_subject=t.user_subject
+        JOIN conversation_actions a ON a.task_id=t.task_id AND a.interaction_id=i.interaction_id
+        JOIN conversation_turns o ON o.id=a.turn AND o.subject=t.user_subject AND o.state='answered'
+        WHERE t.task_id=? AND t.user_subject=? AND o.conversation=? AND o.epoch=?
+          AND a.kind='card' AND a.state='waiting' AND a.expires>?
+          AND i.interaction_type='business_input' AND julianday(i.expires_at)>julianday('now')
+        ORDER BY g.revision DESC LIMIT 1""",
+        (tid, owner, task["conversation"], task["epoch"], time.time())).fetchone()
+    session = service.sessions.find(user_subject=owner, system_id="oa")
+    tasks._require(original and session and session["state"] == "active")
+    revision, permissions = original[0], digest(json.loads(original[1]))
+    # The original revision must also match the immutable command / task hash.
+    binding, identity = _oa_text_binding(db, service, task, (revision, permissions))
+    if controlled:
+        required = set()
+        name = task["request_hash"]
+        capability(service, owner, name, {}, required)
+        if name == "oa.workflow.pending.batch.prepare":
+            for (summary,) in db.execute("""SELECT i.display_summary_json FROM task_batch_items i
+                    JOIN task_batches b USING(batch_id) WHERE b.parent_task_id=? AND b.user_subject=?""",
+                    (tid, owner)):
+                for field in ("prepare_capability", "commit_capability"):
+                    capability(service, owner, json.loads(summary)[field], {}, required)
+        else:
+            capability(service, owner, _TRUSTED_WRITE_DEFINITIONS[name]["commit_capability"], {}, required)
+        tasks._require(continuous(db, owner, service.user_grants.get(owner), revision, permissions, required))
+    return binding, identity
+
+
 def _task_authority(db, service, row, tid, version, required, text_grant):
     from .conversation_context import _task_version
     from .conversation_history_catalog import capability
@@ -236,10 +276,16 @@ def _task_authority(db, service, row, tid, version, required, text_grant):
     controlled_oa = task["kind"] == "controlled" and task["request_hash"].startswith("oa.")
     original = None
     if text_grant is not None and (controlled_oa or task["kind"] in ("single", "batch")):
-        binding, original = _oa_text_binding(db, service, task, text_grant)
+        try:
+            binding, original = _oa_text_binding(db, service, task, text_grant)
+        except PermissionError:
+            binding, original = renewed_review(db, service, task)
     else:
         tasks._require(digest(_task_version(db, tid)) == version)
-        binding = tasks._check(db, service, task)
+        try:
+            binding = tasks._check(db, service, task)
+        except PermissionError:
+            binding, original = renewed_review(db, service, task)
     if task["kind"] == "controlled":
         prepare = task["request_hash"]
         capability(service, owner, prepare, {}, required)
@@ -324,7 +370,7 @@ def _interactions(service, row, state, key, args):
             ORDER BY t.created_at DESC,b.task_id"""
         for task_id, turn, ticket, day in db.execute(query, (row["subject"], row["conversation"], row["epoch"], tid, tid)):
             try:
-                task = tasks.describe(db, service, row, task_id=task_id)
+                task = tasks.describe(db, service, row, task_id=task_id, review=key == INTERACTION)
             except (KeyError, PermissionError):
                 continue
             if skip:

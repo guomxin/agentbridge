@@ -1,4 +1,4 @@
-"""Link independently confirmed OA reads of the same row on a single user request."""
+"""Link independently confirmed OA reads on one user request without pooling their authority."""
 import json
 import time
 
@@ -54,6 +54,9 @@ def _entries(db, tid, aid):
     selected = next((p for p in plan if p["id"] == aid), None)
     if not selected:
         return []
+    if (len(plan) == 2 and {p["key"] for p in plan} ==
+            {"oa_workflow_detail_get", "oa_workflow_opinions_list"}):
+        return plan
     return [p for p in plan if (p["identity"], p["ordinal"]) == (selected["identity"], selected["ordinal"])]
 
 
@@ -90,20 +93,20 @@ def snapshot(db, parent, action, *, at):
                 raise PermissionError
             items.append([a["action_id"], a["revision"]])
         steps.append([p["key"], status])
-    return dict(confirmedItems=items, confirmedSteps=steps, confirmedIdentity=entries[0]["identity"])
+    return dict(confirmedItems=items, confirmedSteps=steps, confirmedIdentity=[e["identity"] for e in entries])
 
 
 def combine(parent, frozen, values):
-    """Join only verified same-row results. Missing or declined steps carry no material."""
+    """Verify each independent decision against its own original item."""
     scope = []
     current = iter(values)
-    for key, status in frozen["confirmedSteps"]:
+    for (key, status), identity in zip(frozen["confirmedSteps"], frozen["confirmedIdentity"], strict=True):
         step = dict(source=key, status=status)
         if status == "completed":
             value = next(current)
             ref = value["result"].get("rowRef")
             if (value["source"] != key or
-                    _identity(parent["id"], ref, value.get("objects", {}).get(ref, {})) != frozen["confirmedIdentity"]):
+                    _identity(parent["id"], ref, value.get("objects", {}).get(ref, {})) != identity):
                 raise PermissionError
             step["result"] = value["result"]
         scope.append(step)

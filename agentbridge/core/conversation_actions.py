@@ -508,6 +508,22 @@ def reserve(db, service, row, state, call, args, token):
         summary = _summary(row, key, args, state)
     aid = uuid4().hex
     from . import conversation_oa_pages, conversation_read_groups
+    from . import conversation_tool_oa as oa
+    if key == oa._NEXT or key == oa._DETAIL and args.get("continueText"):
+        name = "cursorRef" if key == oa._NEXT else "rowRef"
+        source = oa.results.resolve(state, args[name], name)
+        if key == oa._NEXT:
+            if reason_to_stop := oa.history_stop(service, row, state, args):
+                if source.get("priorRead"):
+                    # Keep only the requested cursor across this non-executing turn.
+                    db.execute("""UPDATE conversation_turn_contexts
+                        SET options=json_set(options,'$.historyReturn',json(?)) WHERE turn=?""",
+                        (catalog.encode(source["priorRead"]).decode(), row["id"]))
+                return reason_to_stop
+            if source.get("origin"):
+                private["historyOrigin"] = source["origin"]
+        if source.get("priorRead"):
+            private["priorRead"] = source["priorRead"]
     response = dict(status="confirmation_required", submitted=False, executed=False,
                     nextStep="请本人到原会话工作台核对后确认或拒绝。" + reason + "。")
     if conversation_read_groups.reserve(db, row, state, key, args, aid):
@@ -518,7 +534,7 @@ def reserve(db, service, row, state, call, args, token):
             raise PermissionError
         private["oaPages"] = pages
         summary += "\n" + pages["notice"]
-    if key in (conversation_oa_pages.oa._HISTORY, conversation_oa_pages.oa._NEXT):
+    if key in (oa._HISTORY, oa._NEXT):
         limits = service.oa_history_query_service.limits
         calls = pages["calls"] if pages else 1
         summary += (f"\n本次最多扫描 {min(limits.total_rows, calls * limits.call_rows)} 条来源记录，"
@@ -729,7 +745,10 @@ def decide(workspace, service, subject, body):
     try:
         recheck()
         execute = conversation_oa_pages.execute if state["private"].get("oaPages") else catalog.execute
-        output = execute(service, state["binding"], token, row, state, key, args, aid, recheck)
+        from . import conversation_tool_oa as oa
+        output = (oa.history_stop(service, row, state, args) if key == oa._NEXT else None)
+        if not output:
+            output = execute(service, state["binding"], token, row, state, key, args, aid, recheck)
         outcome = "completed" if output["status"] in ("succeeded", "partial") else "failed"
         if output["status"] in ("unknown", "outcome_unknown"):
             outcome = "unknown"
@@ -769,6 +788,10 @@ def decide(workspace, service, subject, body):
     with store_transaction(workspace) as db:
         current = db.execute("SELECT * FROM conversation_actions WHERE action_id=?", (aid,)).fetchone()
         if not current or current["state"] not in ("executing", "waiting"):
+            # A recovery can win after the operation has already been verified.
+            if (current and current["state"] == "completed" and state["private"].get("oaPages")
+                    and current["expires"] > time.time()):
+                return dict(state="completed", result={})
             return dict(state="unknown", result={})
         publish = outcome == "completed" or bool(output.get("result", {}).get("plans"))
         if publish and current["state"] == "executing":
@@ -828,6 +851,9 @@ def _publish(db, service, row, state, token, action, key, result):
     aid, version = action["action_id"], action["revision"] + 1
     grant = service.user_grants.get(row["subject"])
     value = dict(result=result, source=key, grant=grant["revision"], expires=action["expires"])
+    for name in ("priorRead", "historyOrigin"):
+        if name in private:
+            value[name] = private[name]
     if state.get("resumeAnswer"):
         value["resumeAnswer"] = True
     if state.get("oaNotice"):
@@ -888,22 +914,37 @@ def restore(db, service, row, state, original, *, reports_only=False, selected_i
         if reports_only:
             continue
         source = value["source"]
+        local = False
         if source not in state["index"]:
-            continue
+            from .conversation_confirmed_read import OA_SOURCES
+            limits = state.get("limits", {})
+            if (source not in OA_SOURCES or not state["route"].get("autonomy") or limits.get("noHistory")
+                    or not (limits.get("noFetch") or limits.get("previewOnly"))):
+                continue
+            from . import conversations as conv
+            token = conv.endpoints(db, row["subject"])[row["endpoint"]]["credential"]
+            if source not in {t["name"] for t in catalog.definitions(service, row["subject"], token, state["route"])}:
+                continue
+            local = True
         domain = catalog.domain(source)
         if domain != "platform" and not state["route"].get(domain):
             continue
         from . import conversation_tool_resources as resources
         ref = uuid4().hex
-        state["refs"][ref] = catalog.encode(dict(status="succeeded", result=value["result"])).decode()
+        payload = resume.projection(value["result"]) if local else value["result"]
+        state["refs"][ref] = catalog.encode(dict(status="succeeded", result=payload)).decode()
         if state["route"].get("autonomy"):
             resources.restored(state, [dict(resultRef=ref, source=source, version=a["revision"])])
         p = state["private"]
-        if value.get("objects") and state["route"].get("oa"):
+        if not local and value.get("objects") and state["route"].get("oa"):
             hints = {r: {k: obj[k] for k in ("title", "date", "collection", "kind", "version") if k in obj}
                      for r, obj in value["objects"].items()}
             text = catalog.encode(dict(resultRef=ref, objects=hints)).decode()
             for obj_ref, obj in value["objects"].items():
+                if obj["kind"] == "cursorRef" or obj.get("next"):
+                    obj = dict(obj, priorRead=[a["action_id"], a["revision"]])
+                    if obj["kind"] == "cursorRef":
+                        obj["origin"] = value.get("historyOrigin", [original["host"], original["channel"], original["endpoint"]])
                 previous = p.setdefault("oa", {}).get(obj_ref, {})
                 if (source != "oa_workflow_detail_get" and obj["kind"] == "rowRef" and previous.get("next")
                         and obj.get("affair_id") and obj["affair_id"] == previous.get("affair_id")

@@ -224,9 +224,9 @@ def open_card(store, service, account, body):
 
     subject = account["user_subject"]
 
-    def checked():
+    def checked(*, renew=False):
         with store._connect() as db:
-            db.execute("BEGIN")
+            db.execute("BEGIN IMMEDIATE" if renew else "BEGIN")
             if not db.execute(
                 """SELECT 1 FROM workspace_accounts WHERE account_id=? AND user_subject=?
                 AND state='active'""",
@@ -257,7 +257,7 @@ def open_card(store, service, account, body):
             if "actionId" in body:
                 from . import conversation_web_items
                 action = conversation_web_items.verify(db, service, subject, body)
-                task = conversation_tasks.describe(db, service, row, task_id=action["task_id"])
+                task = conversation_tasks.describe(db, service, row, task_id=action["task_id"], review=True)
             else:
                 view = body.get("context")
                 seen = dict(conversation_context._validate(db, subject, cid, row["epoch"], status["revision"], view))
@@ -275,9 +275,12 @@ def open_card(store, service, account, body):
                 "SELECT current_interaction_id FROM agent_tasks WHERE task_id=? AND user_subject=?",
                 (task["taskId"], subject),
             ).fetchone()[0]
+            if renew and task.get("renewedReview"):
+                from .conversation_task_scope import renew_input
+                renew_input(db, subject, host["endpoint_id"], action, iid)
             return task["taskId"], iid, host["host_type"], host["endpoint_key"]
 
-    tid, iid, host, key = checked()
+    tid, iid, host, key = checked(renew=True)
     service.require_task_result_access(user_subject=subject, task_id=tid)
     item = service.present_interaction(
         user_subject=subject, agent_host=host, endpoint_key=key, interaction_id=iid, continuous_flow=True

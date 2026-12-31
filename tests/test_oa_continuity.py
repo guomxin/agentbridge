@@ -127,3 +127,36 @@ def test_status_visibility_preserves_only_continuously_granted_item(lab, open_pr
     for removed, allowed in [({"smartlight.energy.read"}, True), ({"oa.leave.approve"}, False), (set(), False)]:
         grant_permissions(service.user_grants, OWNER, perms - removed)
         assert _visible(service, turn) == [allowed]
+
+
+@pytest.mark.parametrize("meeting", [True, False])
+@pytest.mark.parametrize("change", ["login", "unrelated", "revoked"])
+def test_only_fresh_receipt_reopens_original_waiting_review(lab, open_proposals, monkeypatch, meeting, change):
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from tests.authorization_fixtures import grant_permissions
+    from tests.support.web_items import _workspace
+
+    svc = lab.service
+    tid, sid, old = _create(lab, open_proposals, monkeypatch, meeting=meeting)
+    initial = post(svc, OWNER, old, action="openCard")["url"].rsplit("/", 1)[-1]
+    if change == "login":
+        session = svc.sessions.find(user_subject=OWNER, system_id="oa")
+        svc.sessions.mark_expired(session["session_id"])
+        svc.sessions.activate(session["session_id"], observed_principal_ref=session["downstream_principal_ref"])
+    else:
+        perms = set(svc.user_grants.get(OWNER)["permissions"])
+        removed = {"smartlight.energy.read"} if change == "unrelated" else {p for p in perms if p.startswith("oa.")}
+        grant_permissions(svc.user_grants, OWNER, perms - removed)
+        if change == "revoked":
+            grant_permissions(svc.user_grants, OWNER, perms)
+    with pytest.raises(WorkspaceConflictError):
+        post(svc, OWNER, old, action="openCard")
+    if change == "revoked":
+        assert not any(m.get("items") for m in _workspace(svc, OWNER)["messages"])
+        return
+    (item, new), = present(svc, OWNER)
+    assert new["proof"] != old["proof"]
+    pid = post(svc, OWNER, new, action="openCard")["url"].rsplit("/", 1)[-1]
+    assert pid != initial
+    assert BusinessDraftService(svc).open(sid, presentation_id=pid)["state"]
+    assert not lab.oa.writes

@@ -17,14 +17,14 @@ QUESTION = "核对合成流程正文及审批意见，对照说明。"
 OTHER = dict(ITEM, affair_id="secret-other", date="2026-11-04")
 
 
-def _ask(client, *, split=False, extra=False):
+def _ask(client, *, split=False, extra=False, separate=False):
     view = client.open(QUESTION)["toolSession"]
     assert "分别申请" in view["system"]
     with patch.object(client.service, "invoke", return_value=_ok(collection="sent", items=[ITEM, OTHER])) as oa:
         listing, = client.call((SENT, {}))
         first, second = listing["result"]["items"]
         args = dict(rowRef=first["rowRef"])
-        requests = [(DETAIL, args), (OPINIONS, args)]
+        requests = [(DETAIL, args), (OPINIONS, dict(rowRef=second['rowRef']) if separate else args)]
         if extra:
             requests += [(DETAIL, args), (OPINIONS, dict(rowRef=second["rowRef"]))]
         offers = [client.call(c)[0] for c in requests] if split else client.call(*requests)
@@ -212,3 +212,28 @@ def test_same_history_row_all_three_reads_including_status(client):
 def test_service_read_through_notice_takes_precedence():
     note = "已按原版本读至末尾。"
     assert confirmed.scope_note(DETAIL, dict(readThrough=dict(notice=note), detail=dict(textTruncated=True))) == note
+
+
+def test_detail_and_opinions_on_distinct_rows_keep_separate_decisions(client):
+    (_, detail), (_, opinions) = _ask(client, separate=True)
+    assert not _accept(client, opinions, OPINIONS, item=OTHER)
+    assert _accept(client, detail, DETAIL)
+    data = _summary(client, present(client.service, OWNER)[0])
+    assert [d["result"]["source_item"]["date"] for d in data] == [ITEM["date"], OTHER["date"]]
+
+
+@pytest.mark.parametrize("constraint", ["previewOnly", "noFetch"])
+def test_confirmed_followup_reuses_material_without_capabilities(client, constraint):
+    (_, detail), (_, opinions) = _ask(client)
+    _accept(client, detail, DETAIL)
+    _accept(client, opinions, OPINIONS)
+    _summary(client, present(client.service, OWNER)[-1])
+    rendered = present(client.service, OWNER)[0][1]["context"]
+    with patch.object(base, "_signed_web_view", return_value=rendered):
+        client.open("只引用已取得的正文和审批意见。", turn_limits={constraint: True})
+    with patch.object(client.service, "invoke", side_effect=AssertionError("local only")):
+        listed, = client.call(("list_results", {}))
+        entries = listed["result"]["items"]
+        assert [e["source"] for e in entries] == [DETAIL, OPINIONS]
+        text = "".join(_read(client, e["resultRef"])["text"] for e in entries)
+        assert "请补附件" in text and "合成正文" in text and "rowRef" not in text
