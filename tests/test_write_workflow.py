@@ -17,6 +17,14 @@ from agentbridge.core.write_workflow import WriteWorkflowDefinition
 WORKFLOW = taihua.TAIHUA_WORK_LOG_CREATE_WORKFLOW
 CONTRACT = json.loads((Path(__file__).parent / "fixtures/taihua_work_log_contract.json").read_text(encoding="utf-8"))
 SMARTLIGHT_CONTRACT = json.loads((Path(__file__).parent / "fixtures/smartlight_alarm_remark_contract.json").read_text(encoding="utf-8"))
+# Keep the migration fixture intact. Only the explicit empty value and the
+# read-only check of the original alarm extend its field and handler contracts.
+for _schema in (SMARTLIGHT_CONTRACT["field_schema"], SMARTLIGHT_CONTRACT["definition"]["field_schema"]):
+    (_remark,) = _schema["fields"]
+    assert _remark["name"] == "remark"
+    _remark["preserve_empty"] = True
+SMARTLIGHT_CONTRACT["definition"].update(preflight_function="preflight_smartlight_alarm_remark",
+                                         preflight_profile="alarm_remark")
 SMARTLIGHT_ACTION_CONTRACT = json.loads((Path(__file__).parent / "fixtures/smartlight_alarm_actions_contract.json").read_text(encoding="utf-8"))
 ACTION_CONTRACTS = SMARTLIGHT_ACTION_CONTRACT["workflows"]
 DECLARATIONS = [
@@ -158,6 +166,7 @@ def test_smartlight_capabilities_and_field_card_match_frozen_contract():
     assert declaration.prepare_spec.input_schema["required"] == ["alarm_id"]
     assert declaration.prepare_spec.effect == declaration.commit_spec.effect == "reversible_write"
     assert declaration.prepare_function is smartlight.prepare_smartlight_alarm_remark_update
+    assert declaration.preflight_function is smartlight.preflight_smartlight_alarm_remark
     assert declaration.commit_function is smartlight.commit_smartlight_alarm_remark_update
 
 

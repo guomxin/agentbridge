@@ -181,7 +181,8 @@ for _prepare in ("oa.missed_punch.approval.prepare", "oa.missed_punch.approval.b
                  "oa.workflow.pending.batch.prepare"):
     DEFINITIONS[_prepare].update(preflight_function="preflight_missed_punch_approval",
                                  preflight_profile="missed_punch")
-FUNCTION_NAMES = sorted([*CONTRACT["function_names"], "preflight_missed_punch_approval"])
+FUNCTION_NAMES = sorted([*CONTRACT["function_names"], "preflight_missed_punch_approval",
+                         "preflight_smartlight_alarm_remark"])
 # Explicit batch metadata is additive; retain every other frozen capability field.
 for spec in CONTRACT['capabilities']:
     if spec['name'] in {'oa.missed_punch.approval.batch.prepare', 'oa.workflow.pending.batch.prepare'}:

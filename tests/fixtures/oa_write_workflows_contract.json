@@ -3285,7 +3285,6 @@
     "create_meeting",
     "create_meeting_room_application",
     "preflight_pending_action",
-    "preflight_smartlight_alarm_remark",
     "prepare_attendance_confirmation",
     "prepare_business_trip_approval",
     "prepare_business_trip_draft",

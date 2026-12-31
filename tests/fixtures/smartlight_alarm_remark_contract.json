@@ -69,7 +69,6 @@
         "label": "告警备注（留空表示清除）",
         "control": "textarea",
         "required": false,
-        "preserve_empty": true,
         "max_length": 500,
         "rows": 5
       }
@@ -90,7 +89,6 @@
           "label": "告警备注（留空表示清除）",
           "control": "textarea",
           "required": false,
-          "preserve_empty": true,
           "max_length": 500,
           "rows": 5
         }
@@ -100,8 +98,6 @@
       "alarm_id"
     ],
     "prepare_function": "prepare_smartlight_alarm_remark_update",
-    "preflight_function": "preflight_smartlight_alarm_remark",
-    "preflight_profile": "alarm_remark",
     "commit_function": "commit_smartlight_alarm_remark_update",
     "contract_error": "agentbridge.adapters.smartlight.SmartlightAlarmRemarkContractMismatch",
     "outcome_error": "agentbridge.adapters.smartlight.SmartlightAlarmRemarkOutcomeUnknown",
