@@ -37,7 +37,7 @@ def _common(raw):
         coverage = raw["coverage"]
         public["coverage"] = _project(coverage, "status dateBasis dateBasisProven scannedCount matchedCount hasMore completionReason "
             "observedAt queryApplied serverFilterApplied sourceQueryTotal sourceQueryPages pagesFetched scanBudget "
-            "scan_complete details_complete details_scope output_truncated source_exhausted")
+            "scan_complete details_complete details_scope output_truncated source_exhausted source_pages_loaded")
         if coverage.get("requestedRange"):
             public["coverage"]["requestedRange"] = _project(coverage["requestedRange"], "start end")
     return public
@@ -113,6 +113,9 @@ def _directory(state, key, args, data, raw):
             private = state["private"]["oa"][entry[ref]]
             if private.setdefault("parentRef", entry.get(parent)) != entry.get(parent):
                 private["parentRef"] = None
+    public["count"] = len(items)
+    if key in {"oa_addressbook_group_list", "oa_addressbook_organization_tree"}:
+        public["truncated"] = public.get("matched_count") != len(items)
     return {**public, "items": items}
 
 
@@ -236,8 +239,20 @@ def _workflow_detail(state, key, args, data, raw):
     if key == "oa_workflow_opinions_list":
         items = _opinions(raw["items"])
         available = raw.get("available_count")
-        if type(available) is int and available >= len(items):
-            public.update(available_count=available, has_more=available > len(items))
+        offset = data.get("opinion_offset", 0)
+        revision = raw.get("opinion_revision")
+        if (raw.get("opinion_offset", 0) != offset
+                or offset and data.get("expected_opinion_revision") != revision):
+            raise PermissionError
+        source.pop("nextOpinions", None)
+        end = offset + len(items)
+        if offset:
+            public["offset"] = offset
+        if type(available) is int and available >= end:
+            public.update(available_count=available, has_more=available > end)
+            if available > end and items and revision:
+                source["nextOpinions"] = dict(opinion_offset=end, expected_opinion_revision=revision)
+                public["canContinueOpinions"] = True
         return {**public, "count": len(items), "items": items}
     detail = raw["detail"]
     if detail.get("textOffset", 0) != data.get("text_offset", 0) or (

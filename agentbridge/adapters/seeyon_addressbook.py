@@ -534,7 +534,7 @@ def group_list(worker, *, base_url: str, arguments: dict) -> dict:
                 "has_children": bool(node.get("has_children")),
                 "account_id": account_id,
             }
-            if keyword and keyword.casefold() not in " ".join(item["path"]).casefold():
+            if keyword and keyword.casefold() not in " ".join([name, *item["path"]]).casefold():
                 continue
             items.append(item)
     matched_count = len(items)
@@ -867,15 +867,18 @@ def _list_result(
     extra: dict,
 ) -> dict:
     source_total = raw.get("total")
-    if not isinstance(source_total, int):
-        source_total = len(items)
+    if type(source_total) is not int or source_total < len(items):
+        source_total = None
+    complete = source_total == len(items)
     return {
         "schema_version": schema_version,
         **extra,
         "source_total": source_total,
         "count": len(items),
         "limit": limit,
-        "truncated": source_total > len(items),
+        "truncated": not complete,
+        "coverage": {"status": "complete" if complete else "partial",
+                     "source_exhausted": complete, "output_truncated": not complete},
         "items": items,
         "masked_values_preserved": True,
         "transport": raw.get("transport", "central_browser_session"),

@@ -77,12 +77,16 @@ def _schema(key, group_types=_GROUP_TYPES, *, autonomous=False):
     schema["additionalProperties"] = False
     fields = schema["properties"]
     if key in {_DETAIL, _OPINIONS}:
-        for field in ("collection", "text_offset", "expected_text_revision"):
+        for field in ("collection", "text_offset", "expected_text_revision", "opinion_offset",
+                      "expected_opinion_revision"):
             fields.pop(field, None)
         schema["required"] = ["affair_id"]
         if key == _DETAIL:
             fields["text_limit"].update(minimum=0, maximum=20000)
             fields["continueText"] = {"type": "boolean"}
+        elif autonomous:
+            fields["continueOpinions"] = dict(type="boolean", description=(
+                "本轮意见返回 canContinueOpinions 时，传 true 和原 rowRef 读取同版下一页。"))
     for name, alias in _RENAME.items():
         if name in fields:
             fields.pop(name)
@@ -257,6 +261,13 @@ def _arguments(row, state, key, args):
                     if not source.get("next"):
                         raise ValueError
                     data.update(source["next"])
+                if key == _OPINIONS and state["route"].get("autonomy"):
+                    if data.pop("continueOpinions", False):
+                        if not source.get("nextOpinions"):
+                            raise ValueError
+                        data.update(source["nextOpinions"])
+                    else:
+                        data["opinion_offset"] = 0
         if name == "group_id" and source["group_type"] != data.get("group_type", "private"):
             raise PermissionError
         if not source.get(name):
@@ -272,7 +283,7 @@ def preflight(service, subject, credential, row, state, key, args):
     limits = state.get("limits", {})
     if ((limits.get("noFetch") and key != _PROGRESS)
             or (limits.get("previewOnly") and key in _MAY_MARK_READ)
-            or (args.get("readThrough") and not state["route"].get("autonomy"))):
+            or ((args.get("readThrough") or "continueOpinions" in args) and not state["route"].get("autonomy"))):
         raise PermissionError
     if state["route"].get("oa") is not True or row["subject"] != subject:
         raise PermissionError

@@ -12,6 +12,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
+from agentbridge.adapters.timing import stage, timed
 from agentbridge.browser.navigation import is_navigation_race
 from agentbridge.browser.session_http import BrowserSessionHttp
 from agentbridge.browser.read_budget import (
@@ -379,12 +380,14 @@ class CentralBrowserWorker:
     ) -> dict:
         timeout_seconds = remaining_seconds(timeout_seconds)
         deadline = time.monotonic() + timeout_seconds if readiness is not None else None
-        page = self.goto(url, timeout_seconds=timeout_seconds)
         if readiness is not None:
+            with stage("oa.detail_navigation"):
+                page = self.goto(url, timeout_seconds=timeout_seconds)
             return _wait_for_detail_snapshot(
                 page, self._validate_url, readiness,
                 include_frames=include_frames, timeout_seconds=deadline - time.monotonic(),
             )
+        page = self.goto(url, timeout_seconds=timeout_seconds)
         if settle_ms > 0:
             page.wait_for_timeout(remaining_ms(settle_ms))
             check_read_deadline()
@@ -865,12 +868,14 @@ class CentralBrowserPageWorker:
     ) -> dict:
         timeout_seconds = remaining_seconds(timeout_seconds)
         deadline = time.monotonic() + timeout_seconds if readiness is not None else None
-        page = self.goto(url, timeout_seconds=timeout_seconds)
         if readiness is not None:
+            with stage("oa.detail_navigation"):
+                page = self.goto(url, timeout_seconds=timeout_seconds)
             return _wait_for_detail_snapshot(
                 page, self._owner._validate_url, readiness,
                 include_frames=include_frames, timeout_seconds=deadline - time.monotonic(),
             )
+        page = self.goto(url, timeout_seconds=timeout_seconds)
         if settle_ms > 0:
             page.wait_for_timeout(remaining_ms(settle_ms))
             check_read_deadline()
@@ -983,6 +988,7 @@ _DETAIL_STATE_SCRIPT = r"""
 """
 
 
+@timed("oa.detail_material_wait")
 def _wait_for_detail_snapshot(
     page, validate_url, readiness, *, include_frames, timeout_seconds,
 ):

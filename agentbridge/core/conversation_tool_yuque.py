@@ -187,7 +187,7 @@ def _result(key, raw):
             raise PermissionError
         result["structure"] = _structure(raw.get("structure") or {}, result["content"])
     else:
-        result = _project(raw, "booksScanned booksSearched page limit total count hasMore sort documentType")
+        result = _project(raw, "booksScanned booksSearched page limit total count hasMore truncated sort documentType")
         if raw.get("book") is not None:
             result["book"] = _book(raw["book"])
         project = _book if key == "yuque_public_books_list" else _document

@@ -193,10 +193,21 @@ def test_opinion_proposal_requires_this_original_observation(lab, shared_oa, edi
     items = listing["result"]["items"]
     assert len(items) == (2 if fault == "other_card" else 1)
     result, = client.call((INTERACTION, dict(taskRef=items[-1]["taskRef"], action="adoptOpinion", opinion="建议另核。")))
-    assert result["status"] == "invalid_arguments"
+    if fault == "personal":
+        assert result["code"] == "opinion_compare_only" and result["result"]["comparisonOnly"]
+        assert "本人已改" not in json.dumps(result, ensure_ascii=False)
+    else:
+        assert result["status"] == "invalid_arguments"
     client.finish("未回填。")
+    if fault == "personal":
+        from agentbridge.workspace.stores import WorkspaceConflictError
+        (notice, body), = present(lab.service, prior.cases.OWNER)
+        assert notice["kind"] == "notice" and "仅供对照" in notice["summary"] and "建议另核。" in notice["summary"]
+        assert "本人已改" not in notice["summary"]
+        with pytest.raises(WorkspaceConflictError):
+            post(lab.service, prior.cases.OWNER, body, decision="confirm")
     with lab.service.tasks._connect() as db:
-        assert not db.execute("SELECT 1 FROM conversation_actions WHERE turn=?", (tid,)).fetchone()
+        assert not db.execute("SELECT 1 FROM conversation_actions WHERE turn=? AND kind!='notice'", (tid,)).fetchone()
         draft = db.execute("SELECT values_json FROM business_drafts WHERE source_submission_id=?", (sid,)).fetchone()
         if fault == "personal":
             assert json.loads(draft[0]) == {"opinion": "本人已改"}
@@ -225,14 +236,17 @@ def test_choose_visible_approvals_out_of_order_and_adopt_only_the_observed_card(
     assert [v["taskRef"] for v in read["result"]["items"]] == [last, first]
     assert sid not in str(read) and task["task_id"] not in str(read)
     opinion = "建议补充核实。"
-    for ref, status in ((middle, "invalid_arguments"), (first, "confirmation_required")):
+    for ref, status in ((middle, "invalid_arguments"), (first, "confirmation_required"), (last, "confirmation_required")):
         result, = client.call((INTERACTION, dict(taskRef=ref, action="adoptOpinion", opinion=opinion)))
         assert result["status"] == status, result
     client.finish("请核对拟定意见。")
     owner = prior.cases.OWNER
-    (item, body), = present(lab.service, owner)
+    (item, body), (sibling, _) = present(lab.service, owner)
     assert task["code"] in item["summary"]
     assert post(lab.service, owner, body, decision="confirm")["state"] == "completed"
+    _, (other, fresh) = present(lab.service, owner)
+    assert other["actionId"] == sibling["actionId"] and other["state"] == "waiting"
+    assert post(lab.service, owner, fresh, decision="confirm")["state"] == "completed"
     issued = lab.service.field_submissions.create_presentation(
         sid, user_subject=owner, endpoint_id=lab.account["endpoint_id"])
     assert app.open(sid, presentation_id=issued["presentation_id"])["state"]["values"]["opinion"] == opinion

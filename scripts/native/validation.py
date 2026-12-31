@@ -40,6 +40,7 @@ SHARED_TOOL_TESTS = (
     'tests/test_native_opinion_context.py', 'tests/test_native_host_queries.py',
     'tests/test_native_partial_requests.py', 'tests/test_native_form_proposals.py',
     'tests/test_native_workflow_lists.py', 'tests/test_conversation_confirmed_oa_read.py',
+    'tests/test_native_alarm_receipts.py',
     'tests/test_oa_continuity.py',
     'tests/test_native_material_selection.py',
     'tests/test_native_refactor_chain.py', 'tests/test_native_execution_constraints.py',
@@ -71,6 +72,7 @@ LOG_REVIEW_TESTS = (
 )
 
 SHARED_FILE_TESTS = (
+    'tests/test_native_file_handoff.py',
     'tests/test_native_nanopi_files.py', 'tests/test_native_delivery.py',
     'tests/test_nanobot_telegram.py', 'tests/test_nanobot_telegram_presentation.py',
     'tests/test_nanobot_telegram_artifacts.py', 'tests/test_telegram_reception_epoch.py',
@@ -133,12 +135,19 @@ NATIVE_TESTS = {
     'agentbridge/core/conversation_tool_evidence.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_revalidation.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_proposal.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_alarm.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_operation_receipt.py': (
+        'tests/test_native_tool_operations.py', 'tests/test_native_reports.py', 'tests/test_native_alarm_receipts.py',
+    ),
+    'agentbridge/core/workspace_media_delivery.py': SHARED_FILE_TESTS,
     'agentbridge/core/conversation_tool_targets.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_display.py': (
+        'tests/test_native_form_proposals.py', 'tests/test_native_effect_boundaries.py',
         'tests/test_native_ordered_display.py', 'tests/test_native_direct_delivery.py',
         'tests/test_native_result_isolation.py', 'tests/test_native_workflow_lists.py',
     ),
     'tests/support/native_display.py': (
+        'tests/test_native_form_proposals.py', 'tests/test_native_effect_boundaries.py',
         'tests/test_native_ordered_display.py', 'tests/test_native_workflow_lists.py',
     ),
     'agentbridge/adapters/field_dates.py': ('tests/test_native_field_dates.py',),

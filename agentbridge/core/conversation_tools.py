@@ -47,7 +47,7 @@ _CORE_TOOLS = frozenset({
     "smartlight_asset_search", "smartlight_asset_detail", "smartlight_maintenance_record_list",
     "smartlight_energy_analysis", "smartlight_energy_record_list",
     "smartlight_inspection_log_list", "smartlight_inspection_task_list",
-    "smartlight_alarm_remark_update_prepare", "smartlight_rtu_alarm_dispose_prepare",
+    "smartlight_alarm_remark_get", "smartlight_alarm_remark_update_prepare", "smartlight_rtu_alarm_dispose_prepare",
     "smartlight_alarm_work_area_submit_prepare", "smartlight_alarm_work_area_revoke_prepare",
     "smartlight_session_status", "smartlight_session_login",
 })
@@ -484,6 +484,10 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
             view["system"] += ("\n只需列清单时可在查询中传 display=list，直接呈现并结束本轮。"
                                "需要比较、筛选、解释或继续办理时先取结果。可用 read_result 按原行号 positions 排序后直接展示。"
                                "已展示清单按 displayPosition 定位，复用原引用。仅标已读的授权阅读无需另行确认。")
+            if route.get("trustedPrepare") or route.get("planManage") or route.get("authoringManage"):
+                view["system"] += ("\n明确要求办理且对象可证时直接准备，勿先预览或重查清单。"
+                                   "只需本人核对时各项均用 display=card，全部出卡即结束。需继续分析时省略 display。"
+                                   "仅查询、预览或目标不明时不得办理。")
     if "bodyHash" in options:
         state["bodyHash"] = options["bodyHash"]
     if autonomy:
@@ -1071,6 +1075,8 @@ def _advance(db, service, state, claim, outputs):
         text = f"需要本人登录{label}。请发送“登录{label}”，在安全卡片中完成登录后再查询。请勿在聊天中提供凭据。"
     else:
         text = progress.pause(db, state, claim, outputs) if state.get("analysis") else None
+    if autonomous and not text and not claim.errors:
+        text = display_tools.ready_card(db, tid, claim.calls, outputs)
     if autonomous and not text and not claim.errors:
         delivery_result = display_tools.prepare(state, claim.calls, outputs)
         if delivery_result:

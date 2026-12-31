@@ -485,7 +485,7 @@ def test_visible_report_by_display_position_after_intervening_turn_no_fetch(clie
             actions = present(client.service, OWNER)
             item, body = next((a, b) for a, b in actions if a["state"] == "waiting")
             accepted = post(client.service, OWNER, body, decision="confirm")
-            issued.append((item["position"], accepted["result"]["result"]["reportRef"]))
+            issued.append((len(issued) + 1, accepted["result"]["result"]["reportRef"]))
         present(client.service, OWNER)
         assert len(fixture.queries) == 3
         client.open("说一件无关的事")
@@ -502,3 +502,89 @@ def test_visible_report_by_display_position_after_intervening_turn_no_fetch(clie
         assert invoke(DOWNLOAD, reportRef=reports[0]["reportRef"])["status"] == "confirmation_required"
         assert decide(client)["result"]["result"]["delivery"] == "pending"
         assert len(fixture.queries) == 3
+
+
+def test_export_confirmation_uses_full_sealed_filters_without_internal_refs():
+    from agentbridge.core import conversation_tool_reports as reports, conversation_actions as actions
+    state = {"private": {}}
+    ref = uuid4().hex
+    filters = dict(**WINDOW, user_id="17", project_id="63", keyword="验收范围")
+    reports._save(state, "queries", ref, dict(arguments=filters, query_capability=QUERY,
+                  public=dict(queryRef=ref, query_capability=QUERY, source_id=SID, row_count=10, partial=True)))
+    text = actions._summary({}, EXECUTE, dict(capability=EXPORT, arguments=dict(queryRef=ref, mode="refresh")), state)
+    assert all(v in text for v in filters.values()) and ref not in text
+    assert "原已取行数：10" in text and "全部匹配行数未知" in text and "重新查询" in text
+
+
+def test_seen_executing_revision_cannot_attest_completed_report(client, monkeypatch):
+    from agentbridge.core import conversation_tool_reports as reports
+
+    route = dict(client.rule, database=True, reports=True, freeSql=True, autonomy=True, links=True)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([route]))
+    with closing(sqlite3.connect(":memory:")) as conn:
+        fixture = _Logs(conn)
+        monkeypatch.setattr("agentbridge.database.sources.connect",
+                            lambda _, config: fixture.connect(_, dict(config, source_id=SID)))
+        original, seen = reports.execute, []
+
+        def while_running(*args, **kwargs):
+            (item, _), = present(client.service, OWNER)
+            assert item["state"] == "executing"
+            seen.append(item["revision"])
+            return original(*args, **kwargs)
+
+        client.open("按原查询生成合成报表")
+        query, = client.call((EXECUTE, dict(capability=FREE, arguments={"sql": SQL}, source_id=SID)))
+        proposal, = client.call((EXECUTE, dict(capability=EXPORT,
+            arguments={"queryRef": query["result"]["queryRef"]}, source_id=SID)))
+        assert proposal["status"] == "confirmation_required"
+        monkeypatch.setattr(reports, "execute", while_running)
+        ref = decide(client)["result"]["result"]["reportRef"]
+        assert seen == [2]
+        next_view = client.open("上一份报表", turn_limits={"noFetch": True})
+        assert ref not in str(next_view)
+        assert len(fixture.queries) == 2
+
+
+def test_unseen_file_cannot_renumber_a_previously_rendered_report(client, monkeypatch):
+    route = dict(client.rule, database=True, reports=True, freeSql=True, autonomy=True, links=True)
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([route]))
+    with closing(sqlite3.connect(":memory:")) as conn:
+        fixture = _Logs(conn)
+        monkeypatch.setattr("agentbridge.database.sources.connect",
+                            lambda _, config: fixture.connect(_, dict(config, source_id=SID)))
+
+        def invoke(cap, **args):
+            result, = client.call((EXECUTE, dict(capability=cap, arguments=args, source_id=SID)))
+            return result
+
+        client.open("导出工时表")
+        query = invoke(FREE, sql=SQL)["result"]["queryRef"]
+        assert invoke(EXPORT, queryRef=query)["status"] == "confirmation_required"
+        first = decide(client)["result"]["result"]["reportRef"]
+        present(client.service, OWNER)
+
+        client.open("领取旧表，并按最新数据导出工时表")
+        assert invoke(DOWNLOAD, reportRef=first)["status"] == "confirmation_required"
+        query = invoke(FREE, sql=SQL)["result"]["queryRef"]
+        assert invoke(EXPORT, queryRef=query, mode="refresh")["status"] == "confirmation_required"
+        client.finish("两份工时表已提议。")
+        _, (_, export) = present(client.service, OWNER)
+        second = post(client.service, OWNER, export, decision="confirm")["result"]["result"]["reportRef"]
+        (waiting, download), (completed, _) = present(client.service, OWNER)
+        assert (waiting["state"], completed["state"]) == ("waiting", "completed")
+
+        # The first action now has a child file. The last render still had only two items.
+        assert post(client.service, OWNER, download, decision="confirm")["result"]["result"]["delivery"] == "pending"
+        assert client.rows("SELECT state FROM conversation_item_receipts WHERE kind='file'") == [{"state": "pending"}]
+        before = len(fixture.queries)
+        opened = client.open("取第二项工时表", turn_limits={"noFetch": True})
+        hints = [json.loads(line[line.index('{"database":'):])["database"]
+                 for line in opened["toolSession"]["system"].splitlines() if '{"database":' in line and second in line]
+        found, = client.call(("search_context", dict(query="两份工时表")))
+        item, = found["result"]["items"]
+        old, = client.call(("read_context", dict(contextRef=item["contextRef"], fields=["results"])))
+        hint, = hints
+        for reports in (hint["reports"], old["result"]["reports"]):
+            assert [(r["displayPosition"], r["reportRef"]) for r in reports] == [(2, second)]
+        assert len(fixture.queries) == before

@@ -146,3 +146,42 @@ def test_legacy_catalog_never_advertises_unavailable_effect_arguments(editor, mo
         if not autonomous:
             assert author.PREVIEW not in tools and plans.PREVIEW not in tools
             assert all("Ref" not in tools[key]["description"] for key in expected)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_review_of_ten_recipients_includes_owner_and_last_account(editor, monkeypatch, changed):
+    from tests.support.native_display import direct
+    from tests.support.web_items import present, post
+    from tests.test_workspace import _create_account
+    from agentbridge.workspace.stores import WorkspaceConflictError
+
+    c = editor
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(c.rule, autonomy=True)]))
+    owners = {f"reader{i:02}": f"synthetic-{i:02}" for i in range(10)}
+    for name, uid in owners.items():
+        _create_account(c.service, user_subject=uid, username=name, endpoint_key=f"web:{name}")
+    target = seed(c)
+    manager = c.service.skill_authoring
+    trial = manager.test_start(OWNER, **target, request_key="fixture:review", profile="use", prompt="合成输入")
+    manager.test_result(OWNER, test_id=trial["test_id"], output="合成输出")
+    c.open("送审助手草稿，共享给 " + "、".join(owners))
+    result, = c.call((prefs.RECIPIENTS, {}))
+    refs = {p["name"]: p["recipientRef"] for p in result["result"]["items"]}
+    c.call((author.INSPECT, dict(draft_id=target["draft_id"])))
+    direct(c, c.op, c.reply, author.SUBMIT, dict(**target, audienceRefs=[refs[n] for n in owners],
+           reason="多人送审验收", expected_report_job_id=None), False, display="card")
+    (item, body), = present(c.service, OWNER)
+    assert "共享范围：共 11 项" in item["overview"] and "〔1〕本人" in item["summary"]
+    assert "〔11〕reader09" in item["summary"] and all(name in item["summary"] for name in owners)
+    assert not any(r in item["summary"] for r in refs.values())
+    if changed:
+        with c.service.tasks._connect() as db:
+            db.execute("UPDATE workspace_accounts SET username='renamed' WHERE username='reader09'")
+        with pytest.raises(WorkspaceConflictError):
+            post(c.service, OWNER, body, decision="confirm")
+        assert not c.rows("SELECT * FROM skill_review_requests WHERE reason='多人送审验收'")
+        return
+    post(c.service, OWNER, body, decision="confirm")
+    review, = c.rows("SELECT audience_json FROM skill_review_requests WHERE reason='多人送审验收'")
+    assert set(json.loads(review["audience_json"])) == {OWNER, *owners.values()}
+    assert not c.rows("SELECT * FROM skill_publications JOIN skill_review_requests USING(request_id) WHERE reason='多人送审验收'")

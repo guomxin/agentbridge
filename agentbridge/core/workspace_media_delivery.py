@@ -201,7 +201,11 @@ def _shared_tool_file(db, service, row, read_body):
     from . import conversation_decisions as decisions, conversation_tool_delivery as tool_delivery
     aid = row["question_id"][9:]
     f = db.execute("SELECT * FROM conversation_tool_files WHERE id=?", (row["attachment_id"],)).fetchone()
-    if not f or f["state"] not in ("ready", "claimed") or f["expires"] <= actions._now().timestamp():
+    if not f or f["state"] not in ("ready", "media") or f["expires"] <= actions._now().timestamp():
+        return
+    job = tool_delivery.media_job(db, f)
+    if (not job or job["delivery_id"] != row["delivery_id"] or row["state"] == "retry_wait"
+            or f["state"] == "media" and row["state"] != "leased"):
         return
     turn = db.execute(
         """SELECT t.* FROM conversation_turns t
@@ -219,6 +223,13 @@ def _shared_tool_file(db, service, row, read_body):
         ):
             return
         entry = tool_delivery._entry(service, turn, f)
+        if (entry.get("fileGroup", aid) != aid or not db.execute("""
+            SELECT 1 FROM conversation_item_receipts r JOIN conversation_actions a USING(action_id,turn,revision)
+            WHERE r.turn=? AND r.endpoint=? AND r.generation=? AND r.file_id=? AND r.kind='file'
+              AND r.state='pending' AND r.expires>? AND a.request_hash=?""",
+            (turn["id"], row["endpoint_id"], dest["generation"], f["id"],
+             actions._now().timestamp(), entry["digest"])).fetchone()):
+            return
         material = tool_delivery._materialize(db, service, turn, f, entry["host"])
         mime = str(material["contentType"] or "").split(";", 1)[0].strip().lower()
         if mime not in _TOOL_FILE_MIMES.get(row["host"], frozenset()):
@@ -229,6 +240,11 @@ def _shared_tool_file(db, service, row, read_body):
             expires_at=datetime.fromtimestamp(entry["expires"], timezone.utc).isoformat(),
         ))
         if row["resource_json"] != json.dumps(manifest, sort_keys=True):
+            return
+        # claim/issue/begin hold the writer lock. Reserve the file at the
+        # first lease, or on resuming a pre-upgrade lease, before issuing bytes.
+        if f["state"] == "ready" and not db.execute("""UPDATE conversation_tool_files SET state='media'
+                WHERE id=? AND state='ready'""", (f["id"],)).rowcount:
             return
         if read_body:
             manifest["contentBase64"] = material["contentBase64"]
@@ -250,10 +266,15 @@ def _receipt(db, did):
     # Only settle() may promote the exact attempt to sent. Never reissue bytes.
     now_ts = actions._now().timestamp()
     if row["question_id"].startswith("toolfile:"):
+        from . import conversation_tool_delivery
+        file = db.execute("SELECT * FROM conversation_tool_files WHERE id=?", (row["attachment_id"],)).fetchone()
+        job = file and conversation_tool_delivery.media_job(db, file)
+        if not job or job["delivery_id"] != did or file["state"] == "claimed":
+            return
         if row["state"] == "sent" and row["receipt"] is not None:
             db.execute(
                 """UPDATE conversation_tool_files SET state='sent',receipt=?
-                   WHERE id=? AND state IN ('ready','claimed')""",
+                   WHERE id=? AND state IN ('ready','media')""",
                 (str(row["receipt"]), row["attachment_id"]),
             )
             db.execute(
@@ -262,6 +283,8 @@ def _receipt(db, did):
                 (row["receipt"], now_ts, row["attachment_id"], row["endpoint_id"]),
             )
         else:
+            db.execute("UPDATE conversation_tool_files SET state='media' WHERE id=? AND state='ready'",
+                       (row["attachment_id"],))
             db.execute(
                 """UPDATE conversation_item_receipts SET state=?,updated=?
                    WHERE file_id=? AND endpoint=? AND kind='file' AND state IN ('pending','issued')""",
@@ -398,6 +421,13 @@ def claim(service,subject,host,instance,endpoint,token,limit,lease,*,pairing_pro
         for row in rows:
             if _legacy_predecessor_pending(db,row):
                 continue
+            if row["question_id"].startswith("toolfile:") and db.execute("""SELECT 1 FROM conversation_tool_files
+                    WHERE id=? AND state IN ('claimed','sent')""", (row["attachment_id"],)).fetchone():
+                # Pre-upgrade direct sends may still lack their acknowledgement.
+                # A losing unstarted job cannot settle the direct receipt as failed.
+                from . import conversation_tool_delivery
+                if conversation_tool_delivery.retire_media_job(db, row, prior_claim=True):
+                    continue
             if row['attempt']>=5 or not _current(db,row,read_body=False,service=service):
                 db.execute("UPDATE workspace_media_deliveries SET state='unavailable' WHERE delivery_id=?",(row['delivery_id'],))
                 if row["question_id"].startswith(("original:", "toolfile:")):
@@ -423,6 +453,15 @@ def handle(service,*,subject,host,instance,endpoint_key,token_id,pairing_ref,del
             return {key:False}
         if action=='ack':
             shared = row["question_id"].startswith(("original:", "toolfile:"))
+            if row["question_id"].startswith("toolfile:"):
+                if row["state"] == "unknown" and outcome not in ("sent", "delivery_unknown"):
+                    return {key: False}
+                if outcome == "retry_after":
+                    # This grant permits one begin. A definitive rate-limit
+                    # rejection closes it rather than authorizing a second begin.
+                    if type(retry_after_seconds) is not int or not 1 <= retry_after_seconds <= 86400:
+                        return {key: False}
+                    outcome, retry_after_seconds = "rejected", None
             if shared and row["state"] == "leased" and outcome == "delivery_unknown":
                 # A lease or an issued payload alone is not permission to send.
                 return {key: False}
@@ -432,6 +471,8 @@ def handle(service,*,subject,host,instance,endpoint_key,token_id,pairing_ref,del
                 if row["question_id"].startswith("toolfile:"):
                     # File receipts use a per-item proof. Match the actual file, not that proof.
                     if (any(r["kind"] != "file" or r["file_id"] != row["attachment_id"] for r in existing)
+                            or db.execute("""SELECT 1 FROM conversation_presentations
+                                WHERE surface=? AND message_id=?""", (row["endpoint_id"], receipt)).fetchone()
                             or db.execute("""SELECT 1 FROM conversation_tool_files f
                                WHERE f.id=? AND ((f.receipt IS NOT NULL AND f.receipt<>?) OR EXISTS
                                (SELECT 1 FROM conversation_tool_files p WHERE p.turn=f.turn

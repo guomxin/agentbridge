@@ -615,6 +615,8 @@ _WORKFLOW_OPINIONS_INPUT_SCHEMA = {
         "collection": {"type": "string"},
         "affair_id": {"type": "string"},
         "limit": {"type": "integer"},
+        "opinion_offset": {"type": "integer"},
+        "expected_opinion_revision": {"type": "string"},
     },
     "required": ["collection", "affair_id"],
     "additionalProperties": False,
@@ -1381,6 +1383,11 @@ class SeeyonCentralAdapter:
         collection = _validated_collection(arguments.get("collection"))
         affair_id = _validated_identifier(arguments.get("affair_id"), "affair_id")
         limit = _validated_integer(arguments.get("limit"), "limit", default=100, minimum=1, maximum=100)
+        offset = _validated_integer(arguments.get("opinion_offset"), "opinion_offset",
+                                    default=0, minimum=0, maximum=10000000)
+        expected = arguments.get("expected_opinion_revision")
+        if offset and not expected:
+            raise ValueError("A continuation requires the previous opinion revision.")
         source_item = self._workflow_source(worker, collection=collection, affair_id=affair_id)
         workflow = None
         if (getattr(worker, "request_only", False) is True and getattr(worker, "expected_principal_ref", None)
@@ -1396,14 +1403,22 @@ class SeeyonCentralAdapter:
         if workflow is None:
             workflow = self._render_workflow_source_detail(worker, source_item).get("workflow")
         visible = _public_opinions(workflow)
-        opinions = visible[:limit]
+        opinions = visible[offset:offset + limit]
+        page = {}
+        if "opinion_offset" in arguments or expected:
+            revision = hashlib.sha256(json.dumps(visible, ensure_ascii=False, sort_keys=True,
+                                                  separators=(",", ":")).encode()).hexdigest()
+            if expected and (expected != revision or offset >= len(visible)):
+                raise ValueError("OA opinions changed during pagination.")
+            page = {"opinion_offset": offset, "opinion_revision": revision}
         return {
             "schema_version": "agentbridge.oa_workflow_opinions.v1",
             "collection": collection,
             "source_item": _public_workflow_item(source_item, collection),
             "count": len(opinions),
             "available_count": len(visible) if isinstance(workflow, list) else None,
-            "has_more": len(visible) > limit if isinstance(workflow, list) else None,
+            "has_more": len(visible) > offset + limit if isinstance(workflow, list) else None,
+            **page,
             "items": opinions,
             "transport": ("central_http_session" if getattr(worker, "request_only", False) is True
                           else "central_browser_session"),
@@ -2077,7 +2092,8 @@ class SeeyonCentralAdapter:
         if not detail_url:
             raise SeeyonReadContractMismatch("The selected workflow does not expose a detail page.")
         if getattr(worker, "request_only", False) is True:
-            worker.ensure_browser()
+            with stage("oa.detail_browser_start"):
+                worker.ensure_browser()
         try:
             snapshot = worker.rendered_snapshot(
                 detail_url, settle_ms=0, include_frames=True, timeout_seconds=remaining_seconds(30),
@@ -2099,6 +2115,7 @@ class SeeyonCentralAdapter:
         check_read_deadline()
         return self._parse_workflow_detail_snapshot(worker, snapshot, detail_url)
 
+    @timed("oa.detail_parse")
     def _parse_workflow_detail_snapshot(self, worker, snapshot: dict, detail_url: str) -> dict:
         final_url = str(snapshot.get("url") or detail_url)
         if _looks_like_login_url(final_url):

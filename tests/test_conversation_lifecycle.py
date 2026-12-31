@@ -398,3 +398,36 @@ def test_recheck_scopes_at_swap_after_worklog_source_read(shared, monkeypatch):
     assert "已修改" not in shared.ask("换成两个小时")["text"]
     assert blocked and current(service, tid)[2] == sid
     assert_no_write(service)
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_expired_later_input_requires_verified_prefix(lab, uncertain):
+    from agentbridge.core.store_transactions import store_transaction
+
+    service, tid = lab.service, prepare_oa(lab, oa.TWO)
+    task, _, first = current(service, tid)
+    app = BusinessDraftService(service)
+    csrf = app.open(first)["csrfToken"]
+    args = dict(source_submission_id=first, csrf_token=csrf, csrf_cookie=csrf)
+    saved = app.save(**args, expected_revision=1, values={"opinion": "核对第一项"})
+    app.confirm(**args, expected_revision=saved["revision"], review_id=saved["confirmation"]["reviewId"],
+                request_key="synthetic-first-approval")
+    lab.ask("继续原任务 " + task["code"])
+    _, state, second = current(service, tid)
+    assert len(lab.oa.writes) == 1 and first != second and not state["canCancel"]
+    expire(service, tid)
+    if uncertain:
+        with store_transaction(service.tasks) as db:
+            db.execute("UPDATE conversation_resumptions SET state='uncertain' WHERE task_id=?", (tid,))
+        assert not current(service, tid)[1]["canRestore"]
+    else:
+        assert current(service, tid)[1]["canRestore"]
+    message = lab.ask("恢复原任务 " + task["code"])["reply"]
+    _, state, restored = current(service, tid)
+    if uncertain:
+        assert "已恢复" not in message and restored == second
+    else:
+        assert "已恢复" in message and restored not in {first, second}
+        assert state["status"] == "waiting_user" and not state["canCancel"]
+        assert app.open(restored)["state"]["batch"]["ordinal"] == 2
+    assert len(lab.oa.writes) == 1

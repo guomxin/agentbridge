@@ -186,7 +186,7 @@ def summary(row, args):
         proposal, context = _window(row, args, constraints)
         windows.append(dict(范围=proposal.get("constraints", "按步骤中指定的日期"),
                             日期口径=context.get("stepDateBasis", {})))
-    return dict(目标=args["goal"], 步骤=args["steps"], 窗口=windows)
+    return dict(目标=args["goal"], 目录版本=args["expected_revision"], 步骤=args["steps"], 窗口=windows)
 
 
 def _compile(service, owner, credential, row, state, key, args):

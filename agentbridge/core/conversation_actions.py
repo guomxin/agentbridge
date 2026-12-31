@@ -177,6 +177,17 @@ def erase(db, cid):
     db.execute(f"DELETE FROM conversation_result_versions WHERE turn IN ({turns})", (cid,))
 
 
+def _confirmation_hash(payload):
+    # Bind the full displayed scope and consequences for these operations.
+    # Pending offers with the old, incomplete proof must be reviewed afresh.
+    from . import conversation_tool_authoring as authoring, conversation_tool_plans as plans
+    key = payload["key"]
+    if key in (plans.PREPARE, authoring.SUBMIT, authoring.evaluations.GENERATE,
+               authoring.evaluations.RETRY, "database_execute"):
+        return catalog.digest(payload)
+    return catalog.digest([key, payload["args"]])
+
+
 def _risk(key, args, state):
     if key == "send_original":
         return "发送完整原件，收件人仅限本人已配对私聊"
@@ -214,7 +225,9 @@ def _risk(key, args, state):
             "save": "保存助手草稿", "archive": "归档草稿", "restore": "从旧修订恢复为新修订",
             "export": "导出指定修订，限本人领取", "export_standard": "导出指定修订的标准包，限本人领取",
             "import_standard": "导入标准包为新草稿", "adopt": "采纳生成结果并保存草稿",
-            "generate": "提交生成任务", "cancel_job": "取消指定后台任务", "retry_job": "重新发起后台任务",
+            "generate": ("提交生成任务，成功后可能自动更新指定私有草稿" if args.get("draft_id")
+                         else "提交生成任务，成功后可能自动新建私有草稿"),
+            "cancel_job": "取消指定后台任务", "retry_job": "重新发起后台任务，成功后可能自动新建或更新私有草稿",
             "sample": "隔离试用并记录结果", "evaluate": "启动评测并保存报告", "feedback": "记录评价",
             "save_pending_cases": "保存待测题", "set_regression": "更改回归基线",
             "preferences_set": "修改自动沉淀总开关", "scopes_set": "修改工作台自动沉淀范围",
@@ -273,6 +286,9 @@ _FIELD_LABELS = {
     "count": "数量", "items": "项目", "detail": "详情", "text": "正文", "fields": "字段",
     "textOffset": "起始位置", "textLength": "总字数", "returnedTextLength": "已取字数",
     "textTruncated": "仅含部分正文", "nextTextOffset": "下次读取位置",
+    "start_date": "起始日期", "end_date_exclusive": "截止日期（不含）",
+    "project_id": "项目编号", "user_id": "人员编号", "department_id": "部门编号",
+    "draft_id": "草稿", "expected_revision": "修订版本", "reason": "原因",
 }
 
 
@@ -310,9 +326,8 @@ def _scalar_text(value):
     if isinstance(value, str):
         return value.strip()
     if isinstance(value, list):
-        parts = [_scalar_text(v) for v in value[:10]]
-        text = "、".join(p for p in parts if p)
-        return text + (" 等" if len(value) > 10 else "")
+        parts = [f"〔{n}〕{_scalar_text(v) or '（空）'}" for n, v in enumerate(value, 1)]
+        return f"共 {len(value)} 项\n" + "、\n".join(parts) if parts else ""
     if isinstance(value, dict):
         parts = []
         for k, v in value.items():
@@ -423,7 +438,7 @@ def _failure_summary(key, output):
     return "操作未完成，请核对条件后重试。"
 
 
-def _summary(row, key, args, state):
+def _summary(row, key, args, state, *, overview=None):
     from . import conversation_tool_plans as plans
     from . import conversation_tool_files as files, conversation_tool_oa as oa
     from . import conversation_tool_watches as watches, conversation_tool_authoring as authoring
@@ -449,17 +464,18 @@ def _summary(row, key, args, state):
     data = oa._arguments(row, state, key, args) if key == oa._HISTORY else args
     if key == "database_execute":
         from . import conversation_tool_reports as reports
-        target = reports.original(state, args)["public"]
-        data = dict(target, operation=args["capability"])
-        if args["capability"] == reports.EXPORT:
-            data["scope"] = {"reuse": "只复用有效 CSV，不重查", "refresh": "按原条件重新查询并生成全部匹配行的 CSV",
-                             "auto": "优先复用，缺失时按原条件重查并生成 CSV"}[reports.mode(state, args)] + "，不投递"
+        data = reports.summary(state, args)
     elif key in watches.SINGLE_ONLY:
         data = watches.summary(state, args)
     elif key in authoring.SINGLE_ONLY:
         data = authoring.summary(state, key, args)
     elif key == plans.PREPARE:
         data = plans.summary(row, args)
+    if overview is not None and key in (plans.PREPARE, authoring.SUBMIT):
+        overview["overview"] = _format_mapping({
+            k: f"共 {len(v)} 项" if isinstance(v, list) else v for k, v in data.items()
+            if k in {"目标", "目录版本", "步骤", "窗口", "draft_id", "expected_revision", "共享范围"}
+        })
     if public:
         data = {k: v for k, v in data.items() if k not in {"candidateRef", "candidateRefs", "rowRef",
                                                            "cursorRef", "watchRef", "departmentRef", "groupRef"}}
@@ -502,6 +518,7 @@ def reserve(db, service, row, state, call, args, token):
         return
     private = {k: v for k, v in state["private"].items() if k not in {
         "delivery", "historyIndex", "historyResults", "reused", "versions", "readCache"}}
+    presentation = {}
     if key in ("inspect_material", "send_original"):
         from . import conversation_tool_materials
         try:
@@ -514,15 +531,24 @@ def reserve(db, service, row, state, call, args, token):
         if args["action"] == "adoptOpinion":
             task_id = state["private"]["taskRefs"][args["taskRef"]][0]
             try:
-                proof = conversation_opinions.proposal(db, service, row, token, task_id, args["opinion"])
+                proof = conversation_opinions.proposal(db, service, row, token, task_id, args["opinion"], call_id=cid)
             except (ValueError, PermissionError):
                 return dict(status="invalid_arguments", executed=False,
                             message="无法确认原卡建议来源或草稿版本，未覆盖意见。请回原卡核对。")
+            if proof["comparisonOnly"]:
+                # A private comparison has no confirmation button or execution payload.
+                aid = uuid4().hex
+                notice = dict(summary=f"{proof['summary']} · 仅供对照，已保留原稿，未回填、未提交。\n参考建议：{args['opinion']}")
+                _new(db, row, cid, "notice", "waiting", catalog.digest(notice), aid=aid,
+                     sealed=store.seal(service, "action/" + aid, notice))
+                return dict(status="unavailable", code="opinion_compare_only", executed=False,
+                            result=dict(comparisonOnly=True, opinion=args["opinion"], updated=False, submitted=False),
+                            message="原卡已有本人保存的内容或无法核实来源。建议仅供对照，保留原稿，由本人在原卡修改。")
             private["adoption"] = proof
             shown = {"原卡": proof["summary"], "opinion": args["opinion"], "后果": shown["后果"]}
         summary = _format_mapping(shown)
     else:
-        summary = _summary(row, key, args, state)
+        summary = _summary(row, key, args, state, overview=presentation)
     aid = uuid4().hex
     from . import conversation_oa_pages, conversation_read_groups
     if key == oa._NEXT or key == oa._DETAIL and args.get("continueText"):
@@ -552,9 +578,9 @@ def reserve(db, service, row, state, call, args, token):
                     "交付条数仅限制返回结果。")
     snapshot = {k: state[k] for k in ("route", "binding", "limits", "bodyHash", "analysisTools", "domain") if k in state}
     snapshot.update(private=private, view=dict(step=state["view"]["step"]))
-    payload = dict(reason=reason, summary=summary, key=key, args=args, state=snapshot,
+    payload = dict(reason=reason, summary=summary, key=key, args=args, state=snapshot, **presentation,
                    grant=service.user_grants.get(row["subject"])["revision"])
-    _new(db, row, cid, "confirm", "waiting", digest, aid=aid,
+    _new(db, row, cid, "confirm", "waiting", _confirmation_hash(payload), aid=aid,
          sealed=store.seal(service, "action/" + aid, payload), expires=min(time.time() + 900, private.get("resumeExpiry", float("inf"))))
     return response
 
@@ -640,7 +666,10 @@ def describe(service, action, *, db=None):
             return dict(title=title, summary=detail["failure"])
         if "key" in detail:
             title = detail["reason"] + " · " + _tool_label(detail["key"], detail.get("args"))
-        return dict(title=title, summary=detail["summary"])
+        card = dict(title=title, summary=detail["summary"])
+        if detail.get("overview"):
+            card["overview"] = detail["overview"]
+        return card
     return dict(title=title, summary=dict(canceled="已取消", rejected="本人已拒绝", executing="正在执行，请勿重复操作",
         completed="已完成", unknown="结果未知，请核验原业务状态，勿重复操作", failed="未完成").get(action["state"], ""))
 
@@ -655,7 +684,7 @@ def _check(db, service, aid, *, waiting=False):
     payload = _load(service, a)
     state, key, args = payload["state"], payload["key"], payload["args"]
     row = db.execute("SELECT * FROM conversation_turns WHERE id=? AND state='answered'", (a["turn"],)).fetchone()
-    if (not row or a["request_hash"] != catalog.digest([key, args])
+    if (not row or a["request_hash"] != _confirmation_hash(payload)
             or not decisions.permitted(db, service, row, {"audience": "web", "strictSelf": True, "strictTurn": row["id"]})):
         raise PermissionError
     subject, host = row["subject"], state["binding"]
@@ -911,12 +940,18 @@ def current_oa_result(db, service, row, action, value):
 def restore(db, service, row, state, original, *, reports_only=False, selected_items=None):
     from . import conversation_tool_resume as resume
     shown = []
-    for a in rows(db, original["id"]):
+    # Count each visible sibling once, including its older revisions. A file
+    # added by a later decision cannot shift a position until it is displayed.
+    presented = {}
+    for aid, rev in db.execute("""SELECT action_id, revision FROM conversation_item_receipts
+            WHERE turn=? AND endpoint='web' AND state='presented' AND updated<=?""",
+            (original["id"], row["created"])):
+        presented.setdefault(aid, set()).add(rev)
+    visible = (a for a in rows(db, original["id"]) if a["action_id"] in presented)
+    for position, a in enumerate(visible, 1):
         if selected_items is not None and (a["action_id"], a["revision"]) not in selected_items:
             continue
-        if (not a["output"] or a["expires"] <= time.time() or not db.execute("""SELECT 1 FROM
-                conversation_item_receipts WHERE action_id=? AND revision IN (?,?) AND endpoint='web'
-                AND state='presented' AND updated<=?""", (a["action_id"], a["revision"], a["revision"] - 1, row["created"])).fetchone()):
+        if not a["output"] or a["expires"] <= time.time() or a["revision"] not in presented[a["action_id"]]:
             continue
         value = _result(service, a)
         if value["grant"] != service.user_grants.get(row["subject"])["revision"]:
@@ -924,8 +959,9 @@ def restore(db, service, row, state, original, *, reports_only=False, selected_i
         if catalog.domain(value["source"]) == "oa" and not current_oa_result(db, service, row, a, value):
             continue
         if value.get("resume") and state["route"].get("database"):
+            from .conversation_operation_receipt import turn_number
             for report in value["hints"]["database"]["reports"]:
-                report.update(originTicket=original["ticket"], displayPosition=a["position"])
+                report.update(originTicket=turn_number(db, original), displayPosition=position)
             if resume._restore_handles(db, service, row, state, original, value, "database", explicit=reports_only):
                 shown.extend(value["hints"]["database"]["reports"])
         if reports_only:

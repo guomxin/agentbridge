@@ -3,6 +3,7 @@
 import json
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 
 from . import business_draft_confirmation as confirmation
@@ -36,6 +37,7 @@ class _Edit:
     schema_hash: str
     original: str
     scopes: frozenset
+    batch_version: int | None
     before: str | None
     opinion: str
     options: dict
@@ -84,18 +86,19 @@ def _generated(db, row, task, source, draft):
         """SELECT t.id,t.prompt,t.input_hash,t.answer,d.reply_hash,d.proof
         FROM conversation_task_turns l JOIN conversation_turns t ON t.id=l.turn
         JOIN conversation_decisions d ON d.turn=t.id
+        JOIN conversation_opinion_evidence e ON e.turn=t.id AND e.draft=? AND e.revision=?
         WHERE l.task_id=? AND t.subject=? AND t.conversation=? AND t.epoch=?
           AND t.ticket<? AND t.state='answered' AND d.proof IS NOT NULL
           AND d.reply_hash IS NOT NULL ORDER BY t.ticket DESC LIMIT 1""",
-        (task["task_id"], row["subject"], row["conversation"], row["epoch"], row["ticket"]),
+        (draft["draft_id"], draft["revision"], task["task_id"], row["subject"], row["conversation"],
+         row["epoch"], row["ticket"]),
     ).fetchone()
     if not prior:
         return False
     from .conversation_decisions import digest as text_hash
 
     return (
-        prior["answer"].startswith(OPINION_SAVED)
-        and text_hash(prior["answer"]) == prior["reply_hash"]
+        text_hash(prior["answer"]) == prior["reply_hash"]
         and text_hash(prior["prompt"].strip()) == prior["input_hash"]
         and json.loads(prior["proof"]) == _receipt(prior["id"], task, source, draft)
     )
@@ -112,7 +115,10 @@ def _editor(db, source, task):
             and draft["user_subject"] == task["subject"]
         )
         review = confirmation.latest(db, draft)
-        _require(review and review["fingerprint"] == source["form_schema"]["_agentbridge_review_fingerprint"])
+        schema = source["form_schema"]
+        _require(review and review["fingerprint"] == schema["_agentbridge_review_fingerprint"]
+                 and json.loads(review["identity_json"]) == schema["_agentbridge_content_identity"]
+                 and json.loads(review["review_json"]) == {**schema["review"], "snapshot": "source"})
     return draft
 
 
@@ -147,7 +153,7 @@ def _card_review(db, service, row, token, tid=None):
     original = tid is None
     if original:
         prior = followups.last_reference(db, row)
-        _require(prior and prior["kind"] == "single" and prior["linked_task"])
+        _require(prior and prior["kind"] in ("single", "batch") and prior["linked_task"])
         tid, ticket = prior["task_id"], prior["ticket"]
     else:
         ticket, = db.execute("""SELECT max(t.ticket) FROM conversation_turns t WHERE t.ticket<?
@@ -163,8 +169,8 @@ def _card_review(db, service, row, token, tid=None):
         WHERE b.task_id=? AND b.subject=? AND b.conversation=? AND b.epoch=?""",
         (tid, row["subject"], row["conversation"], row["epoch"])).fetchone()
     _require(task and task["kind"] in ("single", "batch") and task["status"] == "waiting_user")
-    _validate(db, service, None, task)
-    card = lifecycle._card(db, task)
+    renewed = _validate(db, service, None, task, review_endpoint=row["endpoint"])
+    card = lifecycle._card(db, task, current_item=True)
     _require(card and not card[1])
     app = BusinessDraftService(service)
     source, interaction, tid, _ = app._source(db, card[0]["submission_id"], None, _internal=True)
@@ -173,11 +179,13 @@ def _card_review(db, service, row, token, tid=None):
              and confirmation.eligible(source))
     profile, scopes, plan = lifecycle._authority(service, task, source)
     _require(not plan and enabled("opinion", kind=profile.review_kind))
-    lifecycle._verify(db, service, task, source, profile, token, scopes, None)
-    app._authority(db, source, interaction, tid)
+    lifecycle._verify(db, service, task, source, profile, token, scopes, None, renewed=renewed)
+    binding = app._authority(db, source, interaction, tid)
     draft = _editor(db, source, task)  # Reject a refreshed review on the same submission.
     stamp = digest(row["id"], receipt["id"], tid, task["current_interaction_id"],
                    source["schema_hash"], context._task_version(db, tid))
+    if renewed or binding["batch"]:
+        stamp = digest(stamp, binding.get("oaReview"), binding["batch"])
     return _Card(stamp, receipt, task, profile, source, interaction, draft)
 
 
@@ -234,7 +242,13 @@ def inspect(db, service, row, token, size, handles=()):
             _require(all(catalog.digest(context._task_version(db, tid)) == version for tid, version, _ in handles))
             size = "tasks/" + "/".join(tid for tid, _, _ in handles)
         stamp, reviews = _inspect(db, service, row, token, size)
-        result = [facts.projection(card.profile, card.source["form_schema"]["review"]) for card in reviews]
+        result = []
+        for card in reviews:
+            schema = card.source["form_schema"]
+            item = facts.projection(card.profile, schema["review"])
+            if card.task["kind"] == "batch":
+                item["currentOrdinal"] = schema["_agentbridge_business_draft_context"]["batch"]["ordinal"]
+            result.append(item)
     except _UNAVAILABLE:
         # A missing card is a local gap. Do not disclose why it was inaccessible.
         raise ValueError from None
@@ -273,44 +287,52 @@ def valid_observation(db, service, row, expected):
         return False
 
 
-def _owner_wording(value, prompts):
-    """Do not assemble short opinions from unrelated characters in the conversation."""
-    import unicodedata
+def _origin(db, turn, task_id, value, kind, action_id):
+    """Attest the event on one original card. Opening or renewing it is not an edit."""
+    source = db.execute("""SELECT i.interaction_id,i.operation_id,f.submission_id,f.schema_hash,
+            coalesce(d.revision,1) AS revision
+        FROM agent_tasks t JOIN interactions i ON i.interaction_id=t.current_interaction_id
+            AND i.user_subject=t.user_subject AND i.operation_id=t.current_operation_id
+        JOIN field_submissions f ON f.submission_id=i.resource_id AND f.user_subject=t.user_subject
+        LEFT JOIN business_drafts d ON d.source_submission_id=f.submission_id
+        WHERE t.task_id=?""", (task_id,)).fetchone()
+    _require(source and kind in ("prefill", "adopted"))
+    return dict(version=2, kind=kind, action=action_id,
+                stamp=digest(turn, task_id, value, kind, action_id, tuple(source)))
 
-    def normalized(text):
-        return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text)).casefold()
 
-    words = normalized(value)
-    phrases = [normalized(text) for text in prompts]
-    if not words or any(words in p for p in phrases):
-        return True
-    # Dictation can be split into individual words or even letters.
-    if any(re.search(r"原样|原文填|照抄|逐字|我的原话|我的意见是|按我说的|接着写|开头写|分两次说|"
-                     r"第[一二三四五六七八九十\d]+个?[句段字]|上半句|下半句", p) for p in phrases):
-        return True
-    # Preserve a sequence of supplied clauses even across turns. A clause must
-    # occur within one prompt, never span the boundary between two prompts.
-    clauses = [normalized(v) for v in re.split(r"[，,。！？；;!?\n]", value)]
-    remaining = "\n".join(phrases)
-    for clause in filter(None, clauses):
-        _, found, remaining = remaining.partition(clause)
-        if not found:
-            break
-    else:
-        return True
-    # Punctuation may have been omitted by the assistant. Protect wording made
-    # up of complete multi-character fragments, even if joined without a comma.
-    if len(words) < 4:
+def record_origin(db, turn, task_id, value, kind, *, action_id):
+    origin = _origin(db, turn, task_id, value, kind, action_id)
+    db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
+        options,'$.opinionOrigins."' || ? || '"',json(?)) WHERE turn=?""",
+        (task_id, json.dumps(origin), turn))
+
+
+def _suggestion(db, turn, task_id, value, kind):
+    saved = db.execute("""SELECT json_extract(options,'$.opinionOrigins."' || ? || '"')
+        FROM conversation_turn_contexts WHERE turn=?""", (task_id, turn)).fetchone()
+    if not saved or not isinstance(saved[0], str):
         return False
-    pairs = {p[i:i + 2] for p in phrases for i in range(len(p) - 1)}
-    covered = [words[i:i + 2] in pairs for i in range(len(words) - 1)]
-    return covered[0] and covered[-1] and all(a or b for a, b in zip(covered, covered[1:]))
+    try:
+        record = json.loads(saved[0])
+    except ValueError:
+        return False
+    if not isinstance(record, dict) or record.get("kind") != kind:
+        return False
+    if record.get("version") == 2:
+        aid = record.get("action")
+        if kind == "adopted" and not db.execute("""SELECT 1 FROM conversation_actions a
+                JOIN conversation_effects e ON e.action_id=a.action_id AND e.kind='adoptOpinion'
+                WHERE a.action_id=? AND a.turn=? AND a.kind='confirm' AND a.state='completed'
+                  AND e.state='completed'""", (aid, turn)).fetchone():
+            return False
+        if kind == "prefill" and not db.execute("""SELECT 1 FROM conversation_actions
+                WHERE action_id=? AND turn=? AND task_id=? AND kind='card'""", (aid, turn, task_id)).fetchone():
+            return False
+        return record == _origin(db, turn, task_id, value, kind, aid)
 
-
-def _origin(db, turn, task_id, value, kind):
-    """Bind the exact central edit and its user inputs, without retaining another text copy."""
+    # Preserve the original digest for old suggestions. Never reclassify protected text.
     from .conversation_decisions import digest as text_hash
-
     supplied = db.execute("""SELECT t.id,t.prompt,t.input_hash,c.sources FROM conversation_turns o
         JOIN conversation_turn_contexts c ON c.turn=o.id
         JOIN conversation_turns t ON t.subject=o.subject AND t.conversation=o.conversation
@@ -319,29 +341,12 @@ def _origin(db, turn, task_id, value, kind):
             (SELECT json_extract(value,'$[0]') FROM json_each(c.sources))) ORDER BY t.ticket""", (turn,)).fetchall()
     if (not supplied or len(supplied) != 1 + len(json.loads(supplied[-1]["sources"]))
             or any(not p or text_hash(p.strip()) != stamp for _, p, stamp, _ in supplied)):
-        return None
-    if _owner_wording(value, [r["prompt"] for r in supplied]):
-        kind = "protected"
+        return False
     evidence = [(r["id"], r["input_hash"]) for r in supplied]
-    return dict(kind=kind, stamp=digest(turn, task_id, value, kind, supplied[-1]["sources"], evidence))
+    return record == dict(kind=kind, stamp=digest(turn, task_id, value, kind, supplied[-1]["sources"], evidence))
 
 
-def record_origin(db, turn, task_id, value, kind):
-    origin = _origin(db, turn, task_id, value, kind)
-    db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
-        options,'$.opinionOrigins."' || ? || '"',json(?)) WHERE turn=?""",
-        (task_id, json.dumps(origin), turn))
-
-
-def _require_suggestion(db, turn, task_id, value, kind):
-    saved = db.execute("""SELECT json_extract(options,'$.opinionOrigins."' || ? || '"')
-        FROM conversation_turn_contexts WHERE turn=?""", (task_id, turn)).fetchone()
-    _require(saved and saved[0])
-    origin = _origin(db, turn, task_id, value, kind)
-    _require(origin and origin["kind"] == kind and json.loads(saved[0]) == origin)
-
-
-def _adoptable_value(db, row, card):
+def _opinion_source(db, row, card):
     """Opening an editor must not change whether the same suggestion can be replaced."""
     from . import actionable_results as actions, conversation_pending as pending
 
@@ -350,8 +355,11 @@ def _adoptable_value(db, row, card):
     if draft:
         _require(draft["state"] == "editing" and not draft["preview_id"])
         current = json.loads(draft["values_json"])
-        if draft["revision"] != 1 or draft["version"] != 1:
-            # A manual save (including saving identical text) changes the revision.
+        if draft["revision"] != 1:
+            if db.execute("""SELECT 1 FROM private_business_draft_contents WHERE source_submission_id=?
+                  AND source_revision=? AND source_task_id=? AND user_subject=?""",
+                  (source["submission_id"], draft["revision"], task["task_id"], row["subject"])).fetchone():
+                return "saved", None
             prior = db.execute("""SELECT t.id,coalesce(j.value,json_extract(c.options,'$.adoptedOpinion'))
                 FROM conversation_turn_contexts c JOIN conversation_turns t ON t.id=c.turn
                 LEFT JOIN json_each(c.options,'$.adoptedOpinions') j ON j.key=?
@@ -362,12 +370,16 @@ def _adoptable_value(db, row, card):
                 ORDER BY t.ticket DESC LIMIT 1""",
                 (task["task_id"], row["subject"], row["conversation"], row["epoch"], row["ticket"],
                  task["task_id"])).fetchone()
-            if prior and prior[1] == _receipt(prior[0], task, source, draft)["opinion"]:
-                _require_suggestion(db, prior[0], task["task_id"], current["opinion"], "adopted")
-            else:
-                _require(_generated(db, row, task, source, draft))
-            return current["opinion"]
-        _require(current == initial)
+            if prior and prior[1] in (
+                _receipt(prior[0], task, source, draft)["opinion"],
+                _adoption_receipt(prior[0], task, source, draft),
+            ) and _suggestion(db, prior[0], task["task_id"], current["opinion"], "adopted"):
+                return "adopted", current["opinion"]
+            if _generated(db, row, task, source, draft):
+                return "generated", current["opinion"]
+            return "unknown", None
+        if current != initial:
+            return "unknown", None
     value = initial["opinion"]
     if value:
         # Only native, frozen, single-item assistant prefills may be replaced.
@@ -379,14 +391,25 @@ def _adoptable_value(db, row, card):
               AND t.state='answered' AND c.state='done' AND c.name=?""",
             (task["task_id"], row["subject"], row["conversation"], row["epoch"],
              card.profile.prepare.replace(".", "_"))).fetchone()
-        _require(task["kind"] == "single" and origin and turn)
-        _require_suggestion(db, turn[0], task["task_id"], value, "prefill")
+        if (task["kind"] != "single" or not origin or not turn
+                or not _suggestion(db, turn[0], task["task_id"], value, "prefill")):
+            return "unknown", None
         _, command = actions._load_command(db, row["subject"], task["task_id"], origin["command"])
-        _require(command["arguments"].get("opinion") == value)
-    return value
+        if command["arguments"].get("opinion") != value:
+            return "unknown", None
+        return "prefill", value
+    return "empty", value
+
+
+def _adoption_receipt(turn, task, source, draft):
+    # Authority renewal changes version, while any save advances the content revision.
+    return digest(turn, task["task_id"], source["schema_hash"], draft["draft_id"],
+                  draft["revision"], draft["values_json"])
 
 
 def _candidate(db, service, row, token, task_id, opinion):
+    from .conversation_operation_receipt import turn_number
+
     options = context.options_for(db, row)
     limits = options.get("turnLimits", {})
     _require(not limits.get("noHistory") and not limits.get("previewOnly"))
@@ -394,21 +417,32 @@ def _candidate(db, service, row, token, task_id, opinion):
     card = next((c for cards in observed.values() for c in cards if c.task["task_id"] == task_id), None)
     _require(card and card.profile.action_kind == "approval"
              and (row["channel"] != "web" or card.receipt["ticket"] in options.get("webRendered", ())))
-    previous = _adoptable_value(db, row, card)
+    origin, previous = _opinion_source(db, row, card)
     _require(isinstance(opinion, str) and opinion.strip() and
              BusinessDraftService._schema_values(card.source, {"opinion": opinion}) == {"opinion": opinion})
-    summary = f"第 {card.receipt['ticket']} 轮 · {card.task['code']} · {card.task['title']}"
+    summary = f"第 {turn_number(db, card.receipt)} 轮 · {card.task['code']} · {card.task['title']}"
+    if card.task["kind"] == "batch":
+        batch = card.source["form_schema"]["_agentbridge_business_draft_context"]["batch"]
+        summary += f" · 第 {batch['ordinal']} 项 · {card.profile.entry_label}"
+    summary += f" · 草稿修订 {card.draft['revision'] if card.draft else 1}"
     if previous:
-        summary += f" · 确认后替换原卡建议「{previous}」，仅更新草稿"
+        label = {"prefill": "模型预填", "generated": "原卡建议", "adopted": "本人已采纳的建议"}[origin]
+        summary += f" · 确认后替换{label}「{previous}」，仅更新草稿"
     before = _revision(card.draft) if card.draft and card.draft["revision"] > 1 else None
-    proof = dict(summary=summary, stamp=digest(card.stamp, before, previous, opinion))
+    proof = dict(summary=summary, origin=origin, comparisonOnly=previous is None,
+                 stamp=digest(card.stamp, before, origin, previous, opinion))
     return proof, card, scope, observed
 
 
-def proposal(db, service, row, token, task_id, opinion):
+def proposal(db, service, row, token, task_id, opinion, *, call_id):
     """Freeze only a proposal. No OA fetch, editor creation or authority to submit."""
     try:
-        return _candidate(db, service, row, token, task_id, opinion)[0]
+        proof = _candidate(db, service, row, token, task_id, opinion)[0]
+        evidence = dict(task=task_id, stamp=proof["stamp"], origin=proof["origin"])
+        db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
+            options,'$.opinionSuggestions."' || ? || '"',json(?)) WHERE turn=?""",
+            (call_id, json.dumps(evidence), row["id"]))
+        return proof
     except _UNAVAILABLE:
         raise ValueError from None
 
@@ -420,18 +454,26 @@ def _initial_editor(db, app, source, interaction, task_id, *, initial=None):
     return draft
 
 
-def adopt(db, service, row, token, task_id, opinion, proposal):
+def adopt(db, service, row, token, task_id, opinion, proposal, *, action_id):
     """Called inside the signed owner's decision transaction. Never saves reusable content."""
     expected, card, scope, observed = _candidate(db, service, row, token, task_id, opinion)
-    _require(proposal == expected)
+    _require(proposal == expected and not expected["comparisonOnly"])
+    chosen = db.execute("""SELECT call_id FROM conversation_actions WHERE turn=? AND action_id=?
+        AND kind='confirm' AND state='executing'""", (row["id"], action_id)).fetchone()
+    suggestions = scope["options"].get("opinionSuggestions", {})
+    _require(chosen and suggestions.get(chosen[0]) == dict(task=task_id, stamp=expected["stamp"], origin=expected["origin"]))
     app = BusinessDraftService(service)
     draft = card.draft or _initial_editor(db, app, card.source, card.interaction, task_id,
                                           initial=app.initial_values(card.source))
     updated = app._replace_values(db, draft, {"opinion": opinion})
-    record_origin(db, row["id"], task_id, opinion, "adopted")
+    record_origin(db, row["id"], task_id, opinion, "adopted", action_id=action_id)
+    # Other tasks on this turn keep their proposals. This card now has a new revision.
+    db.executemany("""UPDATE conversation_actions SET state='expired',sealed=NULL,updated=?,revision=revision+1
+          WHERE turn=? AND call_id=? AND kind='confirm' AND state='waiting'""",
+          [(time.time(), row["id"], cid) for cid, item in suggestions.items() if item["task"] == task_id])
     db.execute("""UPDATE conversation_turn_contexts SET options=json_set(
         options,'$.adoptedOpinions."' || ? || '"',?) WHERE turn=?""",
-        (task_id, _receipt(row["id"], card.task, card.source, updated)["opinion"], row["id"]))
+        (task_id, _adoption_receipt(row["id"], card.task, card.source, updated), row["id"]))
 
     # Keep intake immutable. Only this opinion's observations follow this exact edit.
     versions = scope["options"].get("approvalRevisions", {})
@@ -451,7 +493,7 @@ def adopt(db, service, row, token, task_id, opinion, proposal):
 
 def _can_edit(db, row, task, source, action, draft):
     initial = not draft or (
-        draft["revision"] == draft["version"] == 1 and json.loads(draft["values_json"]) == {"opinion": ""}
+        draft["revision"] == 1 and json.loads(draft["values_json"]) == {"opinion": ""}
     )
     if draft and (draft["state"] != "editing" or draft["preview_id"]):
         return _PROTECTED
@@ -497,12 +539,12 @@ def prepare(service, token, claim, task, action, style, still_active, *, request
     def reply(message, outcome="decline", reason="opinion_unsupported"):
         return _reply(service, claim, tid, message, outcome=outcome, reason=reason)
 
-    if task["kind"] != "single":
-        return reply("请打开单项审批的原核对卡。批量办理和其他事项不能在聊天中拟写意见。")
+    if task["kind"] not in ("single", "batch"):
+        return reply("请打开当前审批的原核对卡。")
     try:
         with service.tasks._connect() as db:
             db.execute("BEGIN")
-            card = lifecycle._card(db, task)
+            card = lifecycle._card(db, task, current_item=True)
         if not card or card[1]:
             return reply("原任务没有有效的待填写核对卡，未修改意见。", "reselect", "card_inactive")
         source = service.field_submissions.get(card[0]["submission_id"])
@@ -554,6 +596,7 @@ def prepare(service, token, claim, task, action, style, still_active, *, request
             source["schema_hash"],
             original,
             frozenset(scopes),
+            card[0]["batch_version"],
             _revision(draft),
             value,
             options,
@@ -588,8 +631,9 @@ def apply(db, service, claim, edit):
     except Clarify:
         return None
     _validate(db, service, claim, task)
-    current = lifecycle._card(db, task)
-    if not current or current[1] or current[0]["submission_id"] != edit.submission:
+    current = lifecycle._card(db, task, current_item=True)
+    if (not current or current[1] or current[0]["submission_id"] != edit.submission
+            or current[0]["batch_version"] != edit.batch_version):
         return None
     if edit.preferences:
         active = memory.intake(db, row)

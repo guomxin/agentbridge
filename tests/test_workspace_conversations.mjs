@@ -1800,6 +1800,19 @@ test("an isolated last page, nonempty read or comment cannot offer an empty-log 
   }
 });
 
+test("a frozen confirmation renders every row as text under the same actionable item", async () => {
+  const summary = Array.from({length:12}, (_, i) => "时段 " + (i+1) + " <原范围>").join("\n");
+  const item = {actionId:"frozen", kind:"confirm", position:0, proof:"one", revision:1,
+    expires:Date.now()/1000+120, state:"waiting", title:"启动计划", overview:"窗口共 12 项", summary};
+  const f = await fixture({...active, messages:[{...active.messages[1], items:[item]}]});
+  f.ui.render();
+  const chat = f.$("#chat-messages");
+  assert.match(chat.textContent, /窗口共 12 项/);
+  const details = descendants(chat).find(n => n.tag === "details" && n.textContent.includes("逐项核对"));
+  assert.ok(details && details.textContent.endsWith(summary));
+  assert.equal(descendants(details).some(n => n.tag === "button"), false);
+});
+
 test("the model answer and each independently rendered action keep their own position, receipt and proof", async t => {
   const items = ["card", "card", "login", "file", "confirm", "confirm"].map((kind, i) => ({
     actionId:"action-"+i, kind, proof:"proof-"+i, position:i * 1000, revision:i+1, expires:Date.now()/1000+120,

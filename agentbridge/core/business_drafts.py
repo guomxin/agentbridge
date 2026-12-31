@@ -804,6 +804,11 @@ class BusinessDraftService:
                 adapter=adapter, worker=worker, arguments=arguments, field_submission=source,
                 definition={**_TRUSTED_WRITE_DEFINITIONS[profile.prepare],
                     **({"context_fields": ("batch_id", "affair_id")} if source["capability_name"] in BATCH_PREPARES else {})})
+            if profile.review_kind == "alarm_remark":
+                from .business_content_identity import identity_from_target, validated_identity
+                original = validated_identity(profile, source["form_schema"].get("_agentbridge_content_identity"))
+                if not original or identity_from_target(profile, prepared["plan"]["target"]) != original:
+                    raise BusinessDraftError("DRAFT_TARGET_CHANGED", "告警目标已变化，请重新核对原告警。", status=409)
             prepared["plan"]["_business_draft"] = self._plan_marker(source, task_id)
             return prepared
         return self._read_downstream(source, prepare, priority=priority, validate=validate)

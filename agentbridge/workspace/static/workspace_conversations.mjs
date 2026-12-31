@@ -565,8 +565,18 @@ export function createConversations({document, $, state, api, getScope, reload, 
       if (item.summary) {
         const summary = document.createElement("span");
         summary.className = "item-summary";
-        summary.textContent = item.summary;
+        summary.textContent = item.overview || item.summary;
         group.append(summary);
+        if (item.overview) {
+          const details = document.createElement("details");
+          const heading = document.createElement("summary");
+          heading.textContent = "逐项核对本次范围";
+          const content = document.createElement("div");
+          content.className = "item-summary";
+          content.textContent = item.summary;
+          details.append(heading, content);
+          group.append(details);
+        }
       }
       const progress = item.readProgress;
       if (progress && !expired) {

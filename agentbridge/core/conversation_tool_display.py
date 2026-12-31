@@ -45,7 +45,7 @@ LAYOUTS = {
     "oa_certificate_search": ("OA 证照", "title filename document_type requested_version certificateCode"),
     "oa_meeting_room_my_applications_list": ("会议室申请", "room_name meeting_name start_time end_time audit_status_label"),
     **{key: (name, "title sender date read") for key, name in WORKFLOWS.items()},
-    "smartlight_alarm_list": ("照明 RTU 告警", "device deviceCode type occurredAt stateLabel message"),
+    "smartlight_alarm_list": ("照明 RTU 告警", "device type occurredAt stateLabel message"),
     "smartlight_lamp_alarm_list": ("单灯告警", "lampPost lamp alarmType occurredAt stateLabel"),
     "smartlight_rtu_status_list": ("照明 RTU 状态", "name code model state"),
     "taihua_project_search": ("泰华项目", "name code status"),
@@ -60,6 +60,10 @@ LAYOUTS = {
 
 
 def fields(key):
+    from . import conversation_tool_proposal as forms, conversation_tool_plans as plans
+    from . import conversation_tool_authoring as authoring
+    if key in forms.KEYS or key in (plans.PREPARE, authoring.SUBMIT, authoring.evaluations.GENERATE):
+        return {"display": dict(type="string", enum=["card"], description="出卡即结束本轮")}
     if key not in LAYOUTS and key != "read_result":
         return {}
     spec = {"display": dict(type="string", enum=["list"], description="列出即结束")}
@@ -76,7 +80,9 @@ def arguments(call):
     if "display" not in args and not (key == "read_result" and "positions" in args):
         return args
     allowed = fields(key)
-    if not allowed or args.get("display") != "list":
+    if not allowed or args.get("display") not in allowed["display"]["enum"]:
+        raise ValueError
+    if args["display"] == "card" and args.get("mode", "prepare") != "prepare":
         raise ValueError
     if key == "read_result":
         if {"offset", "fields"} & args.keys():
@@ -116,10 +122,40 @@ def continuation_page(args):
 
 def validate(state, call, count):
     if "display" in call["args"]:
-        if count != 1 or "display" not in state["index"][call["key"]]["parameters"]["properties"]:
+        if ((count != 1 and call["args"]["display"] != "card")
+                or "display" not in state["index"][call["key"]]["parameters"]["properties"]):
             raise ValueError
         if call["key"] == "read_result":
             _selection(state, call["args"])
+        if call["args"]["display"] == "card" and (
+                state.get("limits", {}).get("previewOnly") or state.get("limits", {}).get("noFetch")):
+            raise ValueError
+
+
+def ready_card(db, turn, calls, outputs):
+    """Only end a group when every requested result is a ready terminal card."""
+    if not calls or any(c["args"].get("display") != "card" for c in calls):
+        return
+    replies = [_card_reply(db, turn, c, o) for c, o in zip(calls, outputs, strict=True)]
+    if all(replies):
+        return (replies[0] if len(replies) == 1 else
+                f"已准备 {len(replies)} 张核对卡。请逐项核对操作范围和影响，确认后才会执行。")
+
+
+def _card_reply(db, turn, call, output):
+    action = db.execute("""SELECT kind,task_id,interaction_id,expires FROM conversation_actions
+        WHERE turn=? AND call_id=? AND state='waiting' AND item=0""",
+        (turn, catalog.digest(call["callId"]))).fetchone()
+    if not action or action["expires"] <= time.time():
+        return
+    if action["kind"] == "confirm" and output.get("status") == "confirmation_required":
+        return "请在工作台核对本次操作范围及影响，确认后才会执行。"
+    if (action["kind"] == "card" and output.get("status") == "succeeded"
+            and output.get("result", {}).get("cardPrepared") is True
+            and db.execute("""SELECT 1 FROM agent_tasks WHERE task_id=?
+                AND current_interaction_id=? AND status='waiting_user'""",
+                (action["task_id"], action["interaction_id"])).fetchone()):
+        return "核对卡已准备好，尚未提交。请打开原卡核对。"
 
 
 def _cell(row, key):

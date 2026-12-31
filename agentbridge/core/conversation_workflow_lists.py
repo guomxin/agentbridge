@@ -378,5 +378,7 @@ def restore(db, service, row, state, audience, *, parent=None):
             "只使用本人选定的行，不能按后台顺序猜测。无 listRef 只能核对摘要，"
             "本人同意按整个短名单补查时，调用 oa_workflow_pending_list 只传该清单的 recheckRef，"
             "省略 limit、筛选条件和 rowRefs。只选部分时加同一清单的 rowRefs。"
-            "核对成功后仅用新 listRef 及本次匹配的行按原顺序预览，禁止改用原行号。\n" + catalog.encode(hints).decode())
+            "补查成功后仅用新 listRef 及本次匹配行，禁止改用原行号。"
+            "已有 listRef 时，办理指定项用相应流程的准备工具，传 listRef、该行 rowRef、mode=prepare、display=card。\n"
+            + catalog.encode(hints).decode())
     return hints

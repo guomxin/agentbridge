@@ -358,16 +358,16 @@ class TaihuaCentralAdapter:
         if keyword:
             params["keyword"] = keyword
 
-        resolved_member = self._resolve_team_member(worker, arguments)
-        resolved_department = self._resolve_team_department(
-            worker,
-            arguments,
-            member=resolved_member,
-        )
+        # A verified department path can disambiguate names, but never
+        # substitute for checking membership in the authorized option list.
+        resolved_department = self._resolve_team_department(worker, arguments)
+        resolved_member = self._resolve_team_member(worker, arguments, department=resolved_department)
         resolved_watch_group = self._resolve_watch_group(worker, arguments)
         if resolved_member is not None:
             params["userId"] = resolved_member["id"]
             params["deptId"] = resolved_member["deptId"]
+            if not resolved_department or not resolved_department.get("name"):
+                resolved_department = {"id": params["deptId"], "name": resolved_member.get("department")}
         elif resolved_department is not None:
             params["deptId"] = resolved_department["id"]
         if resolved_watch_group is not None:
@@ -384,11 +384,17 @@ class TaihuaCentralAdapter:
             member=resolved_member,
             department=resolved_department if resolved_member is None else None,
         )
+        offset = (params["page"] - 1) * params["size"]
+        complete = offset == 0 and total == len(content)
         return {
             "count": len(content),
+            "returnedCount": len(content),
             "total": total,
             "page": params["page"],
             "size": params["size"],
+            "hasMore": offset + len(content) < total if total is not None else None,
+            "truncated": not complete,
+            "coverage": {"complete": complete, "basis": "returned_records", "snapshot": False},
             "viewMode": view_mode,
             "filters": {
                 "keyword": keyword or None,
@@ -402,7 +408,7 @@ class TaihuaCentralAdapter:
             "items": [_normalize_work_log(item) for item in content],
         }
 
-    def _resolve_team_member(self, worker, arguments: dict) -> dict | None:
+    def _resolve_team_member(self, worker, arguments: dict, *, department: dict | None) -> dict | None:
         query = str(arguments.get("member") or "").strip()
         member_id = arguments.get("member_id")
         if not query and member_id in (None, ""):
@@ -419,6 +425,7 @@ class TaihuaCentralAdapter:
             for item in payload
             if isinstance(item, dict)
             if (normalized := _normalize_team_member(item)) is not None
+            if not department or normalized["deptId"] == department["id"]
         ]
         resolved = _resolve_named_option(
             candidates,
@@ -431,26 +438,14 @@ class TaihuaCentralAdapter:
             raise TaihuaSessionCheckUnavailable("团队成员选项缺少所属部门。")
         return resolved
 
-    def _resolve_team_department(
-        self,
-        worker,
-        arguments: dict,
-        *,
-        member: dict | None,
-    ) -> dict | None:
+    def _resolve_team_department(self, worker, arguments: dict) -> dict | None:
         query = str(arguments.get("department") or "").strip()
         dept_id = arguments.get("dept_id")
-        if member is not None:
-            if dept_id not in (None, "") and str(dept_id) != str(member["deptId"]):
-                raise ValueError("dept_id does not match the selected member")
-            if query:
-                resolved = self._lookup_team_department(worker, query=query, dept_id=None)
-                if str(resolved["id"]) != str(member["deptId"]):
-                    raise ValueError("department does not match the selected member")
-                return resolved
-            return {"id": str(member["deptId"]), "name": member.get("department")}
         if not query and dept_id in (None, ""):
             return None
+        if not query and (str(arguments.get("member") or "").strip() or arguments.get("member_id")):
+            # The selected member option supplies and verifies the department.
+            return {"id": str(dept_id)}
         return self._lookup_team_department(worker, query=query, dept_id=dept_id)
 
     def _lookup_team_department(
@@ -999,18 +994,16 @@ def _verify_team_log_filters(
 
 def _team_log_matches_member(item: dict, member: dict) -> bool:
     user = item.get("user") if isinstance(item.get("user"), dict) else {}
+    dept = item.get("dept") if isinstance(item.get("dept"), dict) else {}
+    actual_dept = item.get("deptId") or dept.get("id")
+    if actual_dept not in (None, "") and str(actual_dept) != member["deptId"]:
+        return False
     actual_id = item.get("userId") or user.get("id")
     if actual_id not in (None, ""):
         return str(actual_id) == str(member["id"])
-    expected_names = {
-        str(member.get("name") or "").strip().casefold(),
-        str(member.get("username") or "").strip().casefold(),
-    } - {""}
-    actual_names = {
-        str(item.get("fullname") or user.get("fullname") or "").strip().casefold(),
-        str(item.get("username") or user.get("username") or "").strip().casefold(),
-    } - {""}
-    return bool(expected_names & actual_names)
+    # A matching display name does not prove this is the selected account.
+    username = str(item.get("username") or user.get("username") or "").strip()
+    return bool(username and username.casefold() == str(member.get("username") or "").casefold())
 
 def _normalize_date(value: Any, field_name: str) -> str:
     text = str(value or "").strip()
@@ -1156,12 +1149,12 @@ def _normalize_project(item: dict) -> dict:
     }
 
 
-def _page_content(payload: Any, label: str) -> tuple[list[dict], int]:
+def _page_content(payload: Any, label: str) -> tuple[list[dict], int | None]:
     if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
         raise TaihuaSessionCheckUnavailable(f"{label}接口未返回分页列表。")
     content = [item for item in payload["content"] if isinstance(item, dict)]
     total = payload.get("totalElements")
-    return content, int(total) if isinstance(total, int) else len(content)
+    return content, total if type(total) is int and total >= len(content) else None
 
 
 TAIHUA_WORK_LOG_CREATE_WORKFLOW = WriteWorkflowDefinition(

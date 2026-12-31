@@ -770,9 +770,11 @@ class AdapterPostBoundaryTests(unittest.TestCase):
                     else:
                         fn, error = smartlight.commit_smartlight_alarm_remark_update, smartlight.SmartlightAlarmRemarkOutcomeUnknown
                         plan = {"schema_version": "agentbridge.smartlight_alarm_remark_update_plan.v1",
-                            "exact_input": {"alarm_id": "fake", "remark": "new"}, "exact_payload": {},
-                            "target": {"rtuId": "rtu"}, "preconditions": {"previous_remark": "old"}}
-                        adapter.alarm_remark_snapshot.side_effect = [{"rtuId": "rtu", "remark": "old"}, ConnectionError("readback")]
+                            "exact_input": {"alarm_id": "fake", "remark": "new"},
+                            "exact_payload": {"hitchAlarmId": "fake", "rtuId": "rtu", "remark": "new"},
+                            "target": {"alarmId": "fake", "rtuId": "rtu"}, "preconditions": {"previous_remark": "old"}}
+                        adapter.alarm_remark_snapshot.side_effect = [
+                            {"alarmId": "fake", "rtuId": "rtu", "remark": "old"}, ConnectionError("readback")]
                         if phase == "submit":
                             adapter.save_alarm_remark.side_effect = ConnectionError("submit")
                     boundary = MagicMock()

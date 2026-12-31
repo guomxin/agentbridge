@@ -126,6 +126,7 @@ SMARTLIGHT_ALARM_REMARK_FIELD_CARD_SCHEMA = {
             "label": "告警备注（留空表示清除）",
             "control": "textarea",
             "required": False,
+            "preserve_empty": True,
             "max_length": 500,
             "rows": 5,
         }
@@ -802,7 +803,7 @@ class SmartlightCentralAdapter:
             truncated = False
             seen: set[str] = set()
             for downstream_filter in downstream_filters:
-                payload = self._rtu_status_page(
+                page_items, page_total = self._rtu_status_page(
                     worker,
                     context,
                     query=query,
@@ -810,9 +811,10 @@ class SmartlightCentralAdapter:
                     page=1,
                     size=_SMARTLIGHT_RUNTIME_SCAN_LIMIT,
                 )
-                downstream_total += _page_total(payload)
-                truncated = truncated or _page_total(payload) > len(_page_items(payload))
-                for item in _page_items(payload):
+                downstream_total = (downstream_total + page_total
+                                    if downstream_total is not None and page_total is not None else None)
+                truncated = truncated or page_total != len(page_items)
+                for item in page_items:
                     key = str(_first(item, "rtuId", "id") or id(item))
                     if key not in seen:
                         records.append(item)
@@ -832,7 +834,7 @@ class SmartlightCentralAdapter:
             total = len(normalized)
         else:
             downstream_filter = _rtu_state_filter(state)
-            payload = self._rtu_status_page(
+            page_items, downstream_total = self._rtu_status_page(
                 worker,
                 context,
                 query=query,
@@ -842,11 +844,10 @@ class SmartlightCentralAdapter:
             )
             selected = [
                 _normalize_rtu_status(item, requested_state=state)
-                for item in _page_items(payload)
+                for item in page_items
             ]
-            downstream_total = _page_total(payload)
             total = downstream_total
-            truncated = False
+            truncated = total is None or len(selected) != max(0, min(size, total - (page - 1) * size))
         return {
             "scope": "lighting_runtime_rtu",
             "observedAt": datetime.now(timezone.utc).isoformat(),
@@ -878,10 +879,10 @@ class SmartlightCentralAdapter:
         downstream_filter: str | None,
         page: int,
         size: int,
-    ) -> Any:
+    ) -> tuple[list[dict], int | None]:
         request_query = dict(query)
         request_query["filterParam"] = downstream_filter
-        return self._authorized_post_json(
+        payload = self._authorized_post_json(
             worker,
             "/rRtu/getRtusByConditionNew",
             {
@@ -891,6 +892,19 @@ class SmartlightCentralAdapter:
                 "organroleId": context["organroleId"],
             },
         )
+        items = _page_items(payload, strict=True)
+        if not isinstance(payload, dict):
+            return items, None
+        if payload.get("success") is False or payload.get("status") == "failed":
+            raise SmartlightSessionCheckUnavailable("照明 RTU 列表查询未成功。")
+        # A page length is not evidence of the total or of a unique match.
+        for field in ("totalCount", "total", "records"):
+            total = payload.get(field)
+            if isinstance(total, str) and total.isdecimal():
+                total = int(total)
+            if type(total) is int and total >= len(items):
+                return items, total
+        return items, None
 
     def list_lamp_status(self, worker, arguments: dict) -> dict:
         context = self._principal_context(worker)
@@ -1164,7 +1178,7 @@ class SmartlightCentralAdapter:
         if not rtu_id:
             if not rtu_keyword:
                 raise ValueError("rtu_id or rtu_keyword is required")
-            candidate_payload = self._rtu_status_page(
+            candidate_items, candidate_total = self._rtu_status_page(
                 worker,
                 context,
                 query=_rtu_status_query(keyword=rtu_keyword),
@@ -1174,17 +1188,18 @@ class SmartlightCentralAdapter:
             )
             candidates = [
                 _normalize_rtu_status(item, requested_state="all")
-                for item in _page_items(candidate_payload)
+                for item in candidate_items
             ]
-            if len(candidates) != 1:
+            if len(candidates) != 1 or candidate_total != 1 or not candidates[0].get("id"):
+                missing = candidate_total == 0
                 return {
                     "resolved": False,
-                    "resolution": "not_found" if not candidates else "ambiguous",
+                    "resolution": "not_found" if missing else "ambiguous",
                     "rtuKeyword": rtu_keyword,
-                    "candidateTotal": _page_total(candidate_payload),
+                    "candidateTotal": candidate_total,
                     "candidates": candidates[:20],
                     "message": (
-                        "未找到匹配 RTU。" if not candidates else "匹配到多个 RTU，请使用精确 rtu_id。"
+                        "未找到匹配 RTU。" if missing else "未核实唯一 RTU，请按候选的 rtu_id 继续查询。"
                     ),
                 }
             rtu_id = str(candidates[0].get("id") or "")
@@ -3086,6 +3101,12 @@ class SmartlightCentralAdapter:
                 "目标告警缺少 RTU 标识，不能安全修改备注。"
             )
         remark_record = self.get_alarm_remark(worker, alarm_id)
+        if remark_record is not None and (
+            str(remark_record.get("hitchAlarmId", alarm_id)) != alarm_id
+            or str(remark_record.get("rtuId", rtu_id)) != rtu_id
+            or not isinstance(remark_record.get("remark"), str)
+        ):
+            raise SmartlightAlarmRemarkContractMismatch("备注回读未能核对目标告警和备注内容。")
         return {
             "alarmId": alarm_id,
             "rtuId": rtu_id,
@@ -3534,6 +3555,26 @@ class SmartlightCentralAdapter:
         return urljoin(self.base_url, path.lstrip("/"))
 
 
+def _alarm_remark_fields(snapshot):
+    return [
+        {"label": "告警设备", "value": snapshot.get("deviceName") or snapshot.get("deviceCode") or "未知设备"},
+        {"label": "告警类型", "value": snapshot.get("alarmType") or "未知"},
+        {"label": "告警 ID", "value": snapshot["alarmId"]},
+        {"label": "原备注", "value": snapshot["remark"] or "（无）"},
+    ]
+
+
+def preflight_smartlight_alarm_remark(adapter, worker, arguments, profile):
+    """Use one authoritative observation for the initial card and its target binding."""
+    alarm = _normalize_smartlight_alarm_read_id(arguments)
+    snapshot = adapter.alarm_remark_snapshot(worker, alarm)
+    return {
+        "_content_target": snapshot,
+        "_field_defaults": {"remark": snapshot["remark"]},
+        "review": {"title": "核对 RTU 告警与原备注", "fields": _alarm_remark_fields(snapshot)},
+    }
+
+
 def prepare_smartlight_alarm_remark_update(
     adapter,
     worker,
@@ -3592,20 +3633,10 @@ def prepare_smartlight_alarm_remark_update(
         "summary": {
             "title": "修改照明 RTU 告警备注",
             "system": SMARTLIGHT_SYSTEM_NAME,
-            "effect": "修改一条 RTU 告警备注，可通过再次写入原值恢复",
+            "effect": "修改一条 RTU 告警备注，可通过再次写入原值恢复" if inputs["remark"]
+                      else "清空这一条 RTU 告警的原备注",
             "fields": [
-                {
-                    "label": "告警设备",
-                    "value": snapshot.get("deviceName")
-                    or snapshot.get("deviceCode")
-                    or "未知设备",
-                },
-                {"label": "告警类型", "value": snapshot.get("alarmType") or "未知"},
-                {"label": "告警 ID", "value": snapshot["alarmId"]},
-                {
-                    "label": "原备注",
-                    "value": snapshot["remark"] or "（无）",
-                },
+                *_alarm_remark_fields(snapshot),
                 {
                     "label": "新备注",
                     "value": inputs["remark"] or "（清除备注）",
@@ -3634,8 +3665,14 @@ def commit_smartlight_alarm_remark_update(
         raise SmartlightAlarmRemarkContractMismatch(
             "照明告警备注写入计划缺少冻结字段。"
         )
+    if (not isinstance(inputs.get("remark"), str) or not isinstance(preconditions.get("previous_remark"), str)
+            or not inputs.get("alarm_id") or target.get("alarmId") != inputs["alarm_id"] or not target.get("rtuId")
+            or payload.get("hitchAlarmId") != target["alarmId"] or payload.get("rtuId") != target["rtuId"]
+            or payload.get("remark") != inputs["remark"]):
+        raise SmartlightAlarmRemarkContractMismatch("告警、备注或提交内容与核对计划不符。")
     current = adapter.alarm_remark_snapshot(worker, inputs["alarm_id"])
-    if str(current.get("rtuId") or "") != str(target.get("rtuId") or ""):
+    identity = ("alarmId", "rtuId", "deviceCode")
+    if any(current.get(key) != target.get(key) for key in identity):
         raise SmartlightBusinessRuleRejected(
             "授权后目标告警关联的 RTU 已变化，已停止写入。"
         )
@@ -3649,7 +3686,8 @@ def commit_smartlight_alarm_remark_update(
         downstream = adapter.save_alarm_remark(worker, payload)
         submission_returned = True
         readback = adapter.alarm_remark_snapshot(worker, inputs["alarm_id"])
-        if readback["remark"] != inputs["remark"]:
+        if (any(readback.get(key) != target.get(key) for key in identity)
+                or readback["remark"] != inputs["remark"]):
             raise SmartlightAlarmRemarkOutcomeUnknown(
                 "照明系统接受了备注保存请求，但权威回读未得到预期内容。"
             )
@@ -3920,9 +3958,10 @@ def _commit_smartlight_alarm_action(
         alarm_id,
         actionable_view=actionable_view,
     )
-    if str(current.get("rtuId") or "") != str(target.get("rtuId") or ""):
+    identity = ("alarmId", "rtuId", "deviceCode", "workAreaId")
+    if alarm_id != target.get("alarmId") or any(current.get(k) != target.get(k) for k in identity):
         raise SmartlightBusinessRuleRejected(
-            "授权后目标告警关联的 RTU 已变化，已停止执行，请重新查看。"
+            "授权后目标告警关联的 RTU 已变化或所属工区已经变化，已停止执行，请重新查看。"
         )
     if _smartlight_alarm_preconditions(current) != preconditions:
         if _smartlight_alarm_action_reached(current, action):
@@ -3948,7 +3987,8 @@ def _commit_smartlight_alarm_action(
         raise SmartlightAlarmActionOutcomeUnknown(
             "照明系统接受了写入请求，但权威回读失败，最终结果无法确认。"
         ) from exc
-    if not _smartlight_alarm_action_reached(readback, action):
+    if (any(readback.get(k) != target.get(k) for k in identity)
+            or not _smartlight_alarm_action_reached(readback, action)):
         raise SmartlightAlarmActionOutcomeUnknown(
             "照明系统接受了写入请求，但权威回读未得到预期状态。"
         )
@@ -4052,7 +4092,10 @@ def normalize_smartlight_alarm_remark_inputs(arguments: dict) -> dict:
         raise SmartlightAlarmRemarkContractMismatch(
             "alarm_id 不能为空且不能超过 200 个字符。"
         )
-    remark = str(arguments.get("remark") or "").strip()
+    remark = arguments.get("remark")
+    if not isinstance(remark, str) or (remark and not remark.strip()):
+        raise SmartlightAlarmRemarkContractMismatch("请明确填写备注，清空请传空字符串。")
+    remark = remark.strip()
     if len(remark) > 500:
         raise SmartlightAlarmRemarkContractMismatch(
             "告警备注不能超过 500 个字符。"
@@ -6237,6 +6280,8 @@ SMARTLIGHT_ALARM_REMARK_UPDATE_WORKFLOW = WriteWorkflowDefinition(
     required_scopes=frozenset({"smartlight:write:alarm_remark"}),
     field_schema=SMARTLIGHT_ALARM_REMARK_FIELD_CARD_SCHEMA,
     context_fields=("alarm_id",),
+    preflight_function=preflight_smartlight_alarm_remark,
+    preflight_profile="alarm_remark",
     prepare_function=prepare_smartlight_alarm_remark_update,
     commit_function=commit_smartlight_alarm_remark_update,
     contract_error=SmartlightAlarmRemarkContractMismatch,

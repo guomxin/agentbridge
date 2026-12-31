@@ -17,11 +17,11 @@ from .conversation_tasks import _authorize, _pending_scopes, _require
 from .field_submissions import FieldSubmissionIntegrityError, FieldSubmissionStateError
 from .interactions import _interaction_from_row
 from .store_transactions import store_transaction
-from .task_expiry import unsubmitted_input
+from .task_expiry import current_batch_input, unsubmitted_input
 from .write_catalog import _TRUSTED_WRITE_DEFINITIONS, resolve_write_function
 
 
-def _card(db, task):
+def _card(db, task, *, current_item=False):
     if task["kind"] == "controlled":
         # Only untouched, centrally prepared form inputs are eligible. Imported,
         # edited, expired, dispatched or authorized work stays on its original path.
@@ -33,6 +33,8 @@ def _card(db, task):
                      (task["task_id"], task["task_id"])).fetchone()):
             return card
         return None
+    if task["kind"] == "batch" and current_item:
+        return unsubmitted_input(db, task) or current_batch_input(db, task)
     if task["kind"] in ("single", "batch", "fill"):
         return unsubmitted_input(db, task)
     return None
@@ -41,10 +43,12 @@ def _card(db, task):
 def describe(db, task):
     """Read-only projection. The caller separately verifies access to this task."""
     card = _card(db, task)
+    pending = bool(card and not card[1])
+    if not card and task["kind"] == "batch":
+        card = current_batch_input(db, task)
     expired = bool(card and card[1])
-    pending = bool(card and not expired)
     return {
-        "status": "expired" if expired else task["status"],
+        "status": "expired" if expired and task["status"] != "partially_succeeded" else task["status"],
         "canRestore": expired,
         "canCancel": pending,
         "canModify": pending and task["kind"] == "fill",
@@ -111,7 +115,28 @@ def _authority(service, task, source):
     return profile, scopes, plan
 
 
-def _verify(db, service, task, source, profile, token, scopes, plan):
+def _remaining(db, task, command, source):
+    """Keep collision checks on the current item and every pending successor."""
+    items = command["selectedItems"]
+    if task["kind"] != "batch":
+        _require(len(items) == 1 and command["operationId"] == source["create_operation_id"])
+        return items
+    batch = db.execute("""SELECT b.total_count,i.* FROM task_batches b JOIN task_batch_items i
+        ON i.batch_id=b.batch_id AND i.ordinal=b.current_ordinal WHERE b.parent_task_id=? AND b.user_subject=?
+          AND i.interaction_id=? AND i.operation_id=? AND b.capability_name=?""",
+        (task["task_id"], task["subject"], task["current_interaction_id"], source["create_operation_id"],
+         source["capability_name"])).fetchone()
+    _require(batch and 1 <= batch["ordinal"] <= len(items) == batch["total_count"])
+    selected = items[batch["ordinal"] - 1]
+    _require((batch["ordinal"] > 1 or command["operationId"] == batch["operation_id"])
+             and selected["source_fingerprint"] == batch["source_fingerprint"]
+             and selected["resource_ref"] == batch["resource_ref"]
+             and selected["display_summary"] == json.loads(batch["display_summary_json"])
+             and source["form_schema"]["_agentbridge_resume_arguments"]["batch_id"] == batch["batch_id"])
+    return items[batch["ordinal"] - 1:]
+
+
+def _verify(db, service, task, source, profile, token, scopes, plan, *, renewed=None):
     subject, tid = task["subject"], task["task_id"]
     original = conversations.endpoints(db, subject)[task["endpoint"]]["credential"]
     if plan:
@@ -161,11 +186,15 @@ def _verify(db, service, task, source, profile, token, scopes, plan):
     elif task["kind"] != "fill":
         task_row = service.tasks._select_owned_task(db, tid, subject)
         command = json.loads(task_row["summary_json"])["command"]
-        selected = command["selectedItems"][0]
+        remaining = _remaining(db, task, command, source)
+        selected = remaining[0]
         display = selected["display_summary"]
+        identity = actions._oa_identity(dict(session))
+        if renewed:
+            _require(identity and renewed[0] == identity["sessionId"])
+            identity = dict(identity, authorityGeneration=renewed[1])
         _require(
-            command["oaIdentity"] == actions._oa_identity(dict(session))
-            and command["operationId"] == source["create_operation_id"]
+            command["oaIdentity"] == identity
             and selected["resource_ref"]
             == source["form_schema"]["_agentbridge_resume_arguments"]["affair_id"]
             and display["prepare_capability"] == profile.prepare
@@ -179,7 +208,7 @@ def _verify(db, service, task, source, profile, token, scopes, plan):
                 user_subject=subject,
                 session=dict(session),
                 connection=db,
-                selections=actions._selection_items(command, [], []),
+                selections=actions._selection_items({"selectedItems": remaining}, [], []),
                 exclude_task_id=tid,
             )
         )
@@ -301,7 +330,7 @@ def _handle(service, subject, token, claim, task, action, still_active, hours):
         return None
     with service.tasks._connect() as db:
         db.execute("BEGIN")
-        current = _card(db, task)
+        current = _card(db, task, current_item=action == "恢复")
     if not current:
         return None
     row, _ = current
@@ -345,11 +374,12 @@ def _handle(service, subject, token, claim, task, action, still_active, hours):
     lock = service.task_plan_runtime._plan_lock(plan["plan_id"]) if plan else nullcontext()
     with lock, store_transaction(service.tasks) as db:
         _validate(db, service, claim, task, allow_expired=expired)
-        current = _card(db, task)
+        current = _card(db, task, current_item=action == "恢复")
         _require(
             current
             and current[0]["submission_id"] == source["submission_id"]
             and current[1] == expired
+            and current[0]["batch_version"] == row["batch_version"]
             and current[0]["edited"] == row["edited"]
         )
         fields = service.field_submissions

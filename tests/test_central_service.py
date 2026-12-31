@@ -350,11 +350,16 @@ class CentralCapabilityServiceTests(unittest.TestCase):
             )
             service.session_states.save(session["session_id"], {"cookies": []})
 
-            started = service.invoke(
-                user_subject="user-a",
-                capability_name="smartlight.alarm.remark.update.prepare",
-                arguments={"alarm_id": "alarm-1", "remark": "现场已复核"},
-            )
+            adapter = service._adapters_by_system["smartlight"]
+            with patch.object(adapter, "alarm_remark_snapshot", return_value={
+                "alarmId": "alarm-1", "rtuId": "rtu-1", "deviceCode": "test-device", "remark": "原备注",
+            }) as source:
+                started = service.invoke(
+                    user_subject="user-a",
+                    capability_name="smartlight.alarm.remark.update.prepare",
+                    arguments={"alarm_id": "alarm-1", "remark": "现场已复核"},
+                )
+                source.assert_called_once_with(worker, "alarm-1")
             self.assertEqual(started["error"]["code"], "FIELD_INPUT_REQUIRED")
             submission_id = started["nextAction"]["inputSubmissionId"]
             submission = service.field_submissions.get(submission_id)
@@ -522,7 +527,7 @@ class CentralCapabilityServiceTests(unittest.TestCase):
             )
             adapter = service._adapters_by_system["smartlight"]
             with patch.object(adapter, "alarm_remark_snapshot", side_effect=[
-                {"rtuId": "rtu-1", "remark": "old remark"},
+                {"alarmId": "alarm-1", "rtuId": "rtu-1", "remark": "old remark"},
                 ConnectionError("simulated authoritative readback failure"),
             ]), patch.object(adapter, "save_alarm_remark", return_value={"code": 200}) as save:
                 unknown = service.invoke(

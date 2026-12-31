@@ -306,6 +306,7 @@ def test_write_declaration_positional_arguments_retain_message_order(adapter, de
         declaration.field_schema, declaration.context_fields, declaration.prepare_function,
         declaration.commit_function, declaration.contract_error, declaration.outcome_error,
         declaration.field_message, declaration.authorization_message,
+        preflight_function=declaration.preflight_function, preflight_profile=declaration.preflight_profile,
     )
     assert positional.legacy_definition() == declaration.legacy_definition()
     assert positional.field_message == declaration.field_message

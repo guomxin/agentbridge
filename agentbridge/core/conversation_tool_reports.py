@@ -122,6 +122,27 @@ def mode(state, args):
     return args["arguments"].get("mode", "auto")
 
 
+def summary(state, args):
+    """Project the exact export request without publishing SQL or private locators."""
+    item = original(state, args)
+    data = {k: v for k, v in item["public"].items() if k not in ("queryRef", "reportRef")}
+    if args["capability"] == DOWNLOAD:
+        return dict(data, scope="仅领取已生成文件，不重查")
+    filters = item["arguments"]
+    if item["query_capability"] == FREE:
+        filters = {"本人原查询指纹": item["sql_hash"]}
+    data["原条件"] = filters or "原查询未指定筛选条件"
+    data["原已取行数"] = data.pop("row_count")
+    data["scope"] = {
+        "reuse": "只复用有效 CSV，不重查",
+        "refresh": "按原条件重新查询并生成全部匹配行的 CSV",
+        "auto": "优先复用，缺失时按原条件重查全部匹配行并生成 CSV",
+    }[mode(state, args)] + "，不投递"
+    if data["partial"]:
+        data["提示"] = "原结果只有部分行，全部匹配行数未知。"
+    return data
+
+
 def execute(service, row, state, db, args, grant, record, recheck):
     cap = args["capability"]
     if not state.get("confirmed"):

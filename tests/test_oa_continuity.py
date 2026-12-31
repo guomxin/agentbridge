@@ -43,7 +43,6 @@ def test_adopt_native_suggestion_with_or_without_editor(lab, open_proposals, mon
     supplied = prefill.startswith("本人")
     prompt = "准备请假审批核对卡" + ("，意见写「本人意见 照此办理」" if supplied else "")
     if prefill.startswith("同意"):
-        supplied = True
         prompt += "，我的两句话，第一句同意，第二句请按规定落实。"
     tid, sid, button = _create(lab, open_proposals, monkeypatch, prefill=prefill, prompt=prompt)
     app = BusinessDraftService(service)
@@ -57,11 +56,6 @@ def test_adopt_native_suggestion_with_or_without_editor(lab, open_proposals, mon
     entry, = listing["result"]["items"]
     opinion = "建议复核起止日期。"
     proposal, = client.call((INTERACTION, dict(taskRef=entry["taskRef"], action="adoptOpinion", opinion=opinion)))
-    if supplied:
-        assert proposal["status"] == "invalid_arguments" and not proposal["executed"]
-        assert "未覆盖" in proposal["message"]
-        assert app.open(sid, presentation_id=pid)["state"]["values"] == {"opinion": prefill}
-        return
     assert proposal["status"] == "confirmation_required", proposal
     client.finish("请核对建议。")
     item, body = next((i, b) for i, b in present(service, OWNER) if i["kind"] == "confirm")
@@ -88,17 +82,18 @@ def _suggest(lab, monkeypatch, prompt="帮我改一下审批建议。", opinion=
     return proposal
 
 
-@pytest.mark.parametrize("earlier,prompt,word,allowed", [
-    ("", "先看看同部门的处理意见", "同意", True),
-    ("先看同部门的待办", "请拟个意见", "同意", True),
-    ("", "查已办，再阅读待办", "已阅", True),
-    ("", "意见写同意", "同意", False),
-    ("第一句是同意", "第二句请按规定落实", "同意，请按规定落实。", False),
-    ("同意", "请按规定落实", "同意请按规定落实", False),
-    ("", "第一个字同，第二个字意", "同意", False),
+@pytest.mark.parametrize("earlier,prompt,word", [
+    ("", "先看看同部门的处理意见", "同意"),
+    ("先看同部门的待办", "请拟个意见", "同意"),
+    ("", "查已办，再阅读待办", "已阅"),
+    ("", "意见写同意", "同意"),
+    ("第一句是同意", "第二句请按规定落实", "同意，请按规定落实。"),
+    ("同意", "请按规定落实", "同意请按规定落实"),
+    ("", "第一个字同，第二个字意", "同意"),
+    ("", "按我说的逐字填写第一段", "同意"),
 ])
-def test_prefill_source_distinguishes_short_words_and_dictation(
-        lab, open_proposals, monkeypatch, earlier, prompt, word, allowed):
+def test_prefill_origin_depends_on_the_card_event_only(
+        lab, open_proposals, monkeypatch, earlier, prompt, word):
     if earlier:
         op, view = open_proposals(earlier)
         _finish(op, view, "请说明要处理的事项。")
@@ -107,26 +102,40 @@ def test_prefill_source_distinguishes_short_words_and_dictation(
     with lab.service.tasks._connect() as db:
         entry, = db.execute("""SELECT j.value FROM conversation_turn_contexts c,
             json_each(c.options,'$.opinionOrigins') j WHERE j.key=?""", (tid,)).fetchone()
-        assert json.loads(entry)["kind"] == ("prefill" if allowed else "protected")
+        assert json.loads(entry)["kind"] == "prefill"
         assert word not in entry
     proposal = _suggest(lab, monkeypatch)
-    assert proposal["status"] == ("confirmation_required" if allowed else "invalid_arguments")
+    assert proposal["status"] == "confirmation_required"
     assert not proposal["executed"]
 
 
-@pytest.mark.parametrize("fault", ["missing", "wrong_stamp"])
-def test_unverifiable_prefill_cannot_be_replaced(lab, open_proposals, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["missing", "wrong_stamp", "legacy_protected", "legacy_prefill"])
+def test_prefill_requires_verifiable_source_and_preserves_legacy_protection(lab, open_proposals, monkeypatch, fault):
+    from agentbridge.core.conversations import digest
     from agentbridge.core.store_transactions import store_transaction
     tid, _, _ = _create(lab, open_proposals, monkeypatch, prefill="同意")
     with store_transaction(lab.service.tasks) as db:
         path = '$.opinionOrigins."' + tid + '"'
         if fault == "missing":
             db.execute("UPDATE conversation_turn_contexts SET options=json_remove(options,?)", (path,))
+        elif fault.startswith("legacy_"):
+            turn, sources, stamp = db.execute("""SELECT c.turn,c.sources,t.input_hash
+                FROM conversation_turn_contexts c JOIN conversation_turns t ON t.id=c.turn
+                WHERE json_extract(c.options,?) IS NOT NULL""", (path,)).fetchone()
+            assert not json.loads(sources)
+            kind = fault.removeprefix("legacy_")
+            legacy = dict(kind=kind, stamp=digest(turn, tid, "同意", kind, sources, [(turn, stamp)]))
+            db.execute("UPDATE conversation_turn_contexts SET options=json_replace(options,?,json(?)) WHERE turn=?",
+                       (path, json.dumps(legacy), turn))
         else:
             db.execute("UPDATE conversation_turn_contexts SET options=json_replace(options,?,'stale')",
                        (path + '.stamp',))
     proposal = _suggest(lab, monkeypatch)
-    assert proposal["status"] == "invalid_arguments" and not proposal["executed"]
+    if fault == "legacy_prefill":
+        assert proposal["status"] == "confirmation_required" and not proposal["executed"]
+        return
+    assert proposal["code"] == "opinion_compare_only" and not proposal["executed"]
+    assert proposal["result"] == dict(comparisonOnly=True, opinion="建议复核起止日期。", updated=False, submitted=False)
 
 
 @pytest.mark.parametrize("personal", [True, False])
@@ -138,7 +147,7 @@ def test_second_suggestion_keeps_origin_of_the_adopted_revision(
     body, = [b for i, b in present(lab.service, OWNER) if i["kind"] == "confirm"]
     assert post(lab.service, OWNER, body, decision="confirm")["state"] == "completed"
     proposal = _suggest(lab, monkeypatch)
-    assert proposal["status"] == ("invalid_arguments" if personal else "confirmation_required")
+    assert proposal["status"] == "confirmation_required"
     assert not proposal["executed"]
 
 
@@ -289,3 +298,169 @@ def test_renewed_draft_is_reviewed_and_delivered_once(lab, shared_oa, ephemeral_
         (item, _), = present(svc, OWNER)
         assert item["task"]["taskId"] == tid and item["task"]["status"] == "succeeded"
         assert not item["task"]["card"]["action"]
+
+
+@pytest.mark.parametrize("change", ["none", "same_text", "preview", "materials"])
+def test_multiple_suggestions_target_one_live_revision(lab, open_proposals, monkeypatch, change):
+    from agentbridge.core import conversations
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from agentbridge.core import business_draft_confirmation as confirmation
+    from agentbridge.core.store_transactions import store_transaction
+
+    svc, prefill = lab.service, "同意"
+    if change == "none":
+        # Tickets are global. Gaps must not leak into the owner's visible turn number.
+        with store_transaction(svc.tasks) as db:
+            db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('conversation_turns',500)")
+    if change == "same_text":
+        with store_transaction(svc.tasks) as db:
+            routes = conversations.endpoints(db, OWNER)
+            web = routes[lab.account["endpoint_id"]]
+            endpoint, _ = svc.tasks.ensure_endpoint(user_subject=OWNER, token_id=web["credential"],
+                agent_host="openclaw", endpoint_key="web:other", client_type="web", external_subject=OWNER,
+                conversation_ref="other", connection=db)
+            other = endpoint["endpoint_id"]
+            routes[other] = dict(web, id=other, key="web:other", generation="other")
+            db.execute("INSERT INTO conversation_members VALUES(?,?,?)", (lab.cid, other, "other"))
+    task, sid, _ = _create(lab, open_proposals, monkeypatch, prefill=prefill)
+    app = BusinessDraftService(svc)
+    page, kwargs = _editor(svc, sid)
+    client, turn = _open(lab, monkeypatch, "第一段请逐字写同意，再列出两个参考版本。")
+    listing, = client.call((INTERACTION, {}))
+    item, = listing["result"]["items"]
+    seen, = client.call(("search_context", dict(kind="approval", approvalRefs=[item["taskRef"]])))
+    assert seen["status"] == "succeeded"
+    alternatives = ["请复核天数。", "建议先核对假期起止。"]
+    proposals = client.call(*[(INTERACTION, dict(taskRef=item["taskRef"], action="adoptOpinion", opinion=opinion))
+                              for opinion in alternatives])
+    assert len(proposals) == 2
+    for result in proposals:
+        assert result["status"] == "confirmation_required" and not result["executed"]
+    client.finish("两份建议，请核对原稿。")
+    first, second = present(svc, OWNER)
+    assert alternatives[0] in first[0]["summary"] and alternatives[1] in second[0]["summary"]
+    assert first[0]["summary"].startswith("原卡：第 1 轮")
+    with svc.tasks._connect() as db:
+        entries = db.execute("""SELECT j.value FROM conversation_turn_contexts c,
+                json_each(c.options,'$.opinionSuggestions') j WHERE c.turn=?""", (turn,)).fetchall()
+        assert [json.loads(entry[0])["origin"] for entry in entries] == ["prefill", "prefill"]
+        draft = app._draft(db, sid)
+        assert draft["revision"] == 1 and json.loads(draft["values_json"]) == {"opinion": prefill}
+    if change == "same_text":
+        pid = svc.field_submissions.create_presentation(sid, user_subject=OWNER, endpoint_id=other)["presentation_id"]
+        assert pid != kwargs["presentation_id"]
+        another = app.open(sid, presentation_id=pid)
+        app.save(source_submission_id=sid, presentation_id=pid,
+                 csrf_cookie=another["csrfToken"], csrf_token=another["csrfToken"],
+                 expected_revision=page["revision"], values=page["values"])
+    elif change == "preview":
+        app.preview(**kwargs, expected_revision=page["revision"])
+    elif change == "materials":
+        source = svc.field_submissions.get(sid)
+        with store_transaction(svc.tasks) as db:
+            confirmation.insert(db, source, draft, identity=source["form_schema"]["_agentbridge_content_identity"],
+                                fingerprint="sha256:" + "e"*64, review={}, now=app.store.clock())
+    if change == "none":
+        assert post(svc, OWNER, second[1], decision="confirm")["state"] == "completed"
+        refreshed = present(svc, OWNER)
+        assert [i["state"] for i, _ in refreshed] == ["expired", "completed"]
+    for _, body in (first, second):
+        with pytest.raises(WorkspaceConflictError):
+            post(svc, OWNER, body, decision="confirm")
+    with svc.tasks._connect() as db:
+        saved = app._draft(db, sid)
+        assert saved["revision"] == (2 if change in {"none", "same_text"} else 1)
+        expected = alternatives[1] if change == "none" else prefill
+        assert json.loads(saved["values_json"]) == {"opinion": expected}
+        if change == "none":
+            record, = db.execute("""SELECT j.value FROM conversation_turn_contexts c,
+                    json_each(c.options,'$.opinionOrigins') j WHERE c.turn=? AND j.key=?""", (turn, task)).fetchone()
+            assert json.loads(record)["action"] == second[0]["actionId"]
+            assert json.loads(record)["kind"] == "adopted"
+        assert not db.execute("SELECT 1 FROM business_draft_decisions").fetchone()
+    assert not lab.oa.writes
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_renewed_editor_preserves_the_opinion_source(lab, open_proposals, monkeypatch, manual):
+    svc, value = lab.service, "同意"
+    _, sid, _ = _create(lab, open_proposals, monkeypatch, prefill=value)
+    page, kwargs = _editor(svc, sid)
+    if manual:
+        BusinessDraftService(svc).save(**kwargs, expected_revision=page["revision"], values=page["values"])
+    _relogin(svc)
+    current_page, fresh = _editor(svc, sid)
+    assert current_page["values"] == {"opinion": value}
+    assert current_page["revision"] == (2 if manual else 1)
+    proposal = _suggest(lab, monkeypatch)
+    if manual:
+        assert proposal["code"] == "opinion_compare_only"
+    else:
+        assert proposal["status"] == "confirmation_required"
+        (_, body), = present(svc, OWNER)
+        assert post(svc, OWNER, body, decision="confirm")["state"] == "completed"
+    state = BusinessDraftService(svc).state(**fresh)
+    assert state["values"] == {"opinion": value if manual else "建议复核起止日期。"}
+    assert not lab.oa.writes
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_current_batch_card_can_adopt_and_continue_after_prior_success(
+        lab, shared_oa, monkeypatch, ephemeral_key, changed):
+    from agentbridge.core import conversation_execution
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from tests.test_native_form_proposals import _autonomy, make_start
+
+    svc = lab.service
+    open_proposals = _autonomy(lab, make_start(lab, monkeypatch), monkeypatch)
+    policy = json.loads(os.environ[catalog.ROUTES])
+    policy["routes"][0]["operations"] = True
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(policy))
+    lab.oa.data["affairs"].clear()
+    lab.oa.add_affair("synthetic-first", profile="leave")
+    lab.oa.add_affair("synthetic-current", profile="missed_punch")
+    op, view = open_proposals("按清单顺序核对两项")
+    view, source = _step(op, view, "oa_workflow_pending_list", {})
+    _, task = finish(lab, op, _request(op, view, forms.KEYS[forms.BATCH], mode="prepare",
+                                    listRef=source["listRef"], rowRefs=[i["rowRef"] for i in source["items"]]))
+    app = BusinessDraftService(svc)
+    _, _, original = current(svc, task)
+    page, first = _editor(svc, original)
+    assert page["batch"]["ordinal"] == 1
+    assert _suggest(lab, monkeypatch, opinion="原卡建议")["status"] == "confirmation_required"
+    (_, old), = present(svc, OWNER)
+    saved = app.save(**first, expected_revision=page["revision"], values={"opinion": "本人第一项意见"})
+    app.confirm(**first, expected_revision=saved["revision"], review_id=saved["confirmation"]["reviewId"],
+                request_key="synthetic-batch-first")
+    conversation_execution.cycle(svc)
+    _, state, sid = current(svc, task)
+    assert len(lab.oa.writes) == 1 and sid != original and not state["canCancel"]
+    with pytest.raises(WorkspaceConflictError):
+        post(svc, OWNER, old, decision="confirm")
+    page, second = _editor(svc, sid)
+    assert page["batch"]["ordinal"] == 2 and page["values"] == {"opinion": ""}
+    assert _suggest(lab, monkeypatch, opinion="核实补签时间。")["status"] == "confirmation_required"
+    (suggestion, chosen), = present(svc, OWNER)
+    assert "第 2 项" in suggestion["summary"] and "核实补签时间。" in suggestion["summary"]
+    if changed:
+        from agentbridge.core.store_transactions import store_transaction
+        with store_transaction(svc.tasks) as db:
+            db.execute("UPDATE task_batches SET version=version+1 WHERE parent_task_id=?", (task,))
+        with pytest.raises(WorkspaceConflictError):
+            post(svc, OWNER, chosen, decision="confirm")
+        with svc.tasks._connect() as db:
+            assert app._draft(db, sid)["revision"] == 1
+        assert len(lab.oa.writes) == 1
+        return
+    assert post(svc, OWNER, chosen, decision="confirm")["state"] == "completed"
+    saved = app.state(**second)
+    assert saved["revision"] == 2 and saved["values"] == {"opinion": "核实补签时间。"}
+    assert len(lab.oa.writes) == 1
+    app.confirm(**second, expected_revision=saved["revision"], review_id=saved["confirmation"]["reviewId"],
+                request_key="synthetic-batch-second")
+    for _ in range(2):
+        conversation_execution.cycle(svc)
+    batch = svc.tasks.get_batch_for_task(parent_task_id=task, user_subject=OWNER)
+    assert len(lab.oa.writes) == 2 and batch["succeeded_count"] == 2
+    assert [(r["affair_id"], r["opinion"]) for r in lab.oa.writes] == [
+        ("synthetic-first", "本人第一项意见"), ("synthetic-current", "核实补签时间。")]

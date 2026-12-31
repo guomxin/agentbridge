@@ -37,6 +37,7 @@ from agentbridge.adapters.smartlight import (
     commit_smartlight_alarm_work_area_submit,
     commit_smartlight_alarm_remark_update,
     commit_smartlight_rtu_alarm_dispose,
+    preflight_smartlight_alarm_remark,
     prepare_smartlight_alarm_work_area_revoke,
     prepare_smartlight_alarm_work_area_submit,
     prepare_smartlight_alarm_remark_update,

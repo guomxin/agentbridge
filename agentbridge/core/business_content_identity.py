@@ -116,5 +116,9 @@ An existing preflight result avoids reading the same materials a second time.
     else:
         from agentbridge.adapters.smartlight import _normalize_smartlight_alarm_id
         alarm = _normalize_smartlight_alarm_id(arguments)
-        target = adapter.alarm_remark_snapshot(worker, alarm)
+        target = (preflight_result or {}).get("_content_target")
+        if target is None:
+            target = adapter.alarm_remark_snapshot(worker, alarm)
+        if target.get("alarmId") != alarm:
+            return None
     return identity_from_target(profile, target)

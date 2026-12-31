@@ -4979,6 +4979,14 @@ class CentralCapabilityService:
                             dynamic_field_schema or prepare_definition["field_schema"]
                         )
                         schema["review"] = deepcopy(preflight_result["review"])
+                        # A missing input may inherit an observed value. An explicit
+                        # empty string is a proposed change and must survive prefill.
+                        defaults = preflight_result.get("_field_defaults", {})
+                        for field in schema["fields"]:
+                            name = field["name"]
+                            if name in defaults and name not in arguments:
+                                field.setdefault("value", defaults[name])
+                                field["require_change"] = True
                         review_fingerprint = str(
                             preflight_result.get("review_fingerprint") or ""
                         ).strip()

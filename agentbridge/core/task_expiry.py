@@ -8,16 +8,14 @@ from .interactions import _interaction_from_row
 from .store_transactions import store_transaction
 
 
-# Reuse the same evidence for restoration, maintenance and admin counts. A batch
-# must be on its untouched first item. A failed log plan must still point to
-# the exact step whose input expired, with no commit or effect outcome.
-_INPUT = """
+# Prove the live interaction, its preparation and the unused fields together.
+_INPUT_FIELDS = """
     SELECT t.task_id, t.user_subject, t.current_interaction_id, t.status,
            f.submission_id, f.create_operation_id, f.state,
            EXISTS (SELECT 1 FROM business_drafts d WHERE d.source_submission_id=f.submission_id
                           AND d.revision>1) AS edited,
            julianday(f.expires_at)<=julianday('now') AS elapsed,
-           b.batch_id, b.state AS batch_state, plan.plan_id, plan.state AS plan_state
+           b.batch_id, b.state AS batch_state, b.version AS batch_version, plan.plan_id, plan.state AS plan_state
     FROM agent_tasks t JOIN task_interactions l ON l.task_id=t.task_id
          AND l.user_subject=t.user_subject AND l.interaction_id=t.current_interaction_id
     JOIN interactions i ON i.interaction_id=l.interaction_id AND i.user_subject=t.user_subject
@@ -32,11 +30,15 @@ _INPUT = """
     LEFT JOIN task_batch_items item ON item.batch_id=b.batch_id AND item.ordinal=b.current_ordinal
     LEFT JOIN task_plans plan ON plan.parent_task_id=t.task_id
     LEFT JOIN task_plan_steps s ON s.plan_id=plan.plan_id AND s.step_key=plan.current_step_key
-    WHERE t.status IN ('waiting_user','expired','failed')
-      AND (t.status!='failed' OR plan.state='failed')
-      AND l.last_state IN ('pending','expired') AND p.status='requires_user_action' AND f.state IN ('pending','expired')
+    WHERE l.last_state IN ('pending','expired') AND p.status='requires_user_action' AND f.state IN ('pending','expired')
       AND f.submitted_at IS NULL AND f.consumed_at IS NULL AND f.consume_operation_id IS NULL
       AND f.values_json IS NULL AND f.values_hash IS NULL
+"""
+
+# Whole-task cancellation and maintenance still require an untouched task.
+_INPUT = _INPUT_FIELDS + """
+      AND t.status IN ('waiting_user','expired','failed')
+      AND (t.status!='failed' OR plan.state='failed')
       AND NOT EXISTS (SELECT 1 FROM conversation_resumptions r WHERE r.task_id=t.task_id)
       AND NOT EXISTS (SELECT 1 FROM business_draft_decisions d WHERE d.task_id=t.task_id
                       OR d.source_submission_id=f.submission_id)
@@ -59,6 +61,51 @@ _INPUT = """
             OR (plan.state='failed' AND s.state='failed' AND s.interaction_id IS NULL
                 AND s.error_code='INTERACTION_EXPIRED' AND plan.terminal_reason='INTERACTION_EXPIRED'))))
 """
+
+
+def current_batch_input(db, task):
+    """Only the current field card may be edited or restored after earlier successes.
+
+    Neither an earlier approval nor an unknown dispatch authorizes a later item.
+    This proof never permits cancellation of the whole batch.
+    """
+    row = db.execute(_INPUT_FIELDS + """
+        AND t.task_id=? AND t.user_subject=? AND t.current_interaction_id=? AND t.status=?
+        AND b.user_subject=t.user_subject AND plan.plan_id IS NULL AND b.system_id=f.system_id
+        AND b.capability_name=f.capability_name AND item.operation_id=i.operation_id
+        AND item.interaction_id=i.interaction_id AND item.ordinal BETWEEN 2 AND b.total_count
+        AND b.succeeded_count=item.ordinal-1 AND b.skipped_count=0
+        AND ((t.status='waiting_user' AND b.state='waiting_user' AND item.state='waiting_user' AND b.failed_count=0)
+          OR (t.status='partially_succeeded' AND b.state=t.status AND b.failed_count=1
+              AND item.state='expired' AND item.error_code='INTERACTION_EXPIRED' AND f.state='expired'))
+        AND NOT EXISTS (SELECT 1 FROM conversation_resumptions r WHERE r.task_id=t.task_id
+                        AND (r.interaction=i.interaction_id OR r.state!='observed'))
+        AND NOT EXISTS (SELECT 1 FROM business_draft_decisions d WHERE d.source_submission_id=f.submission_id)
+        AND b.succeeded_count=(SELECT count(*) FROM business_draft_decisions d WHERE d.task_id=t.task_id)
+        AND b.succeeded_count=(SELECT count(*) FROM task_operations x JOIN write_authorizations w
+                               ON w.prepare_operation_id=x.operation_id WHERE x.task_id=t.task_id)
+        AND NOT EXISTS (SELECT 1 FROM task_operations x LEFT JOIN operations prev USING(operation_id)
+                        WHERE x.task_id=t.task_id AND (x.user_subject!=t.user_subject
+                        OR prev.user_subject IS NOT t.user_subject
+                        OR prev.status NOT IN ('succeeded','requires_user_action')))
+        AND b.succeeded_count=(SELECT count(*) FROM task_batch_items prior
+            JOIN write_authorizations w ON w.commit_operation_id=prior.operation_id AND w.state='consumed'
+                AND w.user_subject=t.user_subject
+            JOIN business_draft_decisions d ON d.authorization_id=w.authorization_id
+                AND d.task_id=t.task_id AND d.user_subject=t.user_subject AND d.interaction_id=prior.interaction_id
+                AND d.prepare_operation_id=w.prepare_operation_id AND d.plan_hash=w.plan_hash
+                AND json_extract(d.binding_json,'$.batch.itemId')=prior.item_id
+                AND json_extract(d.binding_json,'$.batch.resourceRef')=prior.resource_ref
+                AND json_extract(d.binding_json,'$.batch.ordinal')=prior.ordinal
+            JOIN operations done ON done.operation_id=prior.operation_id AND done.user_subject=t.user_subject
+            WHERE prior.batch_id=b.batch_id AND prior.ordinal<item.ordinal
+              AND prior.state='succeeded' AND done.status='succeeded')
+        AND b.total_count-item.ordinal=(SELECT count(*) FROM task_batch_items later
+            WHERE later.batch_id=b.batch_id AND later.ordinal BETWEEN item.ordinal+1 AND b.total_count
+              AND later.state='queued' AND later.operation_id IS NULL AND later.interaction_id IS NULL)""",
+        (task["task_id"], task["subject"], task["current_interaction_id"], task["status"])).fetchone()
+    if row:
+        return row, row["state"] == "expired" or bool(row["elapsed"])
 
 
 def unsubmitted_input(db, task):

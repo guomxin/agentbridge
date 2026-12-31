@@ -52,7 +52,11 @@ def _normalize_submission(schema: dict[str, Any], raw_values: dict[str, str]) ->
             maximum = int(item.get("max_length") or 0)
             if maximum and len(value) > maximum:
                 raise ValueError(f"{label}不能超过 {maximum} 个字符。")
-            if value or required:
+            if item.get("preserve_empty") and name not in raw_values:
+                raise ValueError(f"请明确填写{label}，清空请留空。")
+            if item.get("require_change") and item.get("value") == value:
+                raise ValueError(f"请先修改{label}。")
+            if value or required or item.get("preserve_empty"):
                 normalized[name] = value
             continue
         if control == "date":

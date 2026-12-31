@@ -1047,3 +1047,100 @@ def test_direct_form_title_only_after_bound_card(lab, open_proposals, monkeypatc
     with svc.workspace._connect() as db:
         active = conversations.view(db, OWNER, conversations.endpoints(db, OWNER), service=svc)["activeDirectory"]
     assert task and active["title"].startswith(category + " · ")
+
+
+def test_settlement_first_turn_from_abbreviated_table_is_already_actionable(lab, shared_oa, monkeypatch, ephemeral_key):
+    from agentbridge.core import conversation_execution, conversation_tool_operations as operations
+    from tests.test_conversation_controlled_actions import decide
+    from tests.test_native_workflow_lists import _hint
+
+    open_proposals = _autonomy(lab, make_start(lab, monkeypatch), monkeypatch)
+    policy = json.loads(os.environ[catalog.ROUTES])
+    policy["routes"][0]["operations"] = True
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(policy))
+    lab.oa.data["affairs"].clear()
+    for n in range(8):
+        uid = f"fixture-{n}"
+        lab.oa.add_affair(uid, profile="business_settlement" if n in (0, 2) else "leave")
+        entry = lab.oa.data["affairs"][uid]
+        title = entry["source"]["title"] + "合成业务材料" * 8 + str(n)
+        entry["source"]["title"] = entry["detail"]["title"] = title
+    lab.oa.persist()
+    op, view = open_proposals("查询 OA 待办")
+    answer = direct(lab, op, view, "oa_workflow_pending_list", {"limit": 10}, shown=False)
+    assert "…" in answer and "fixture-" not in answer
+    op, view = open_proposals("处理第 1 条")
+    hint = _hint(view)
+    assert len(hint["items"]) == 8 and hint["items"][0]["displayPosition"] == 1
+    key = forms.KEYS["oa.business_settlement.approval.prepare"]
+    args = dict(mode="prepare", listRef=hint["listRef"], rowRef=hint["items"][0]["rowRef"])
+    answer = direct(lab, op, view, key, args, shown=False, display="card")
+    assert "尚未提交" in answer and not lab.oa.writes
+    with lab.service.tasks._connect() as db:
+        names = [r[0] for r in db.execute("SELECT name FROM conversation_tool_calls ORDER BY rowid")]
+        assert names == ["oa_workflow_pending_list", key]
+        tid, command = db.execute("""SELECT t.task_id,t.summary_json FROM agent_tasks t
+            JOIN conversation_actions a ON a.task_id=t.task_id WHERE a.kind='card'""").fetchone()
+        assert json.loads(command)["command"]["affairIds"] == ["fixture-0"]
+        assert db.execute("SELECT COUNT(*) FROM conversation_actions WHERE kind='card'").fetchone()[0] == 1
+    (item, body), = present(lab.service, OWNER)
+    assert item["task"]["card"]["action"] == "open"
+    pid = post(lab.service, OWNER, body, action="openCard")["url"].rsplit("/", 1)[-1]
+    _, _, sid = current(lab.service, tid)
+    aid = decide(lab.service, dict(input_id=sid), pid)
+    assert not lab.oa.writes
+    conversation_execution.cycle(lab.service)
+    conversation_execution.cycle(lab.service)
+    assert len(lab.oa.writes) == 1 and lab.oa.writes[0]["affair_id"] == "fixture-0"
+    auth = lab.service.write_authorizations.get(aid)
+    assert auth["state"] == "consumed"
+    assert lab.service.operations.get(auth["commit_operation_id"])["status"] == "succeeded"
+    (done, _), = present(lab.service, OWNER)
+    assert done["task"]["status"] == "succeeded" and done["task"]["card"]["action"] is None
+    op, view = open_proposals("核对刚才审批业务结算单的操作结果")
+    view, receipt = _step(op, view, operations.GET, dict(operation_id=auth["commit_operation_id"]))
+    operation = receipt["operation"]
+    assert operation["verificationStatus"] == "verified" and operation["businessResult"]["workflow_approved"]
+    assert operation["originalTask"]["originTurn"] == 2
+    assert not any(ref in str(receipt) for ref in (tid, sid, aid, "fixture-0"))
+    _finish(op, view, "该次审批已核验。")
+    assert len(lab.oa.writes) == 1
+
+
+def test_batch_excludes_only_proven_rows_before_limit():
+    ref = uuid4().hex
+    rows = {uuid4().hex: f"item-{i}" for i in range(22)}
+    original = dict(coverage=dict(status="complete"), items=[
+        dict(affair_id=i, category="协同", title="补签申请单") for i in rows.values()])
+    source = dict(rows=rows, original=original, selection=list(reversed(rows.values())), ordered=True)
+    state = dict(private=dict(resume=dict(oa=dict(pending={ref: source}))))
+    keys = list(rows)
+    for cap in (forms.BATCH, forms.MISSED):
+        key = forms.KEYS[cap]
+        args = dict(mode="preview", listRef=ref, excludeRowRefs=keys[:2], keyword="补签")
+        proposals.validate(key, args)
+        assert [item["resource_ref"] for item in proposals._selection(key, args, state)[1]] == source["selection"][:20]
+        for excluded in ([keys[0], keys[0]], [uuid4().hex], [keys[2]]):
+            with pytest.raises(ValueError):
+                proposals._selection(key, dict(args, excludeRowRefs=excluded, rowRefs=[keys[2]]), state)
+
+
+@pytest.mark.parametrize("form", [forms.LOG, proposals.LEAVE, proposals.TRIP_SUBMIT])
+def test_direct_field_review_keeps_first_risky_touch_behind_the_owner(lab, open_proposals, form, monkeypatch):
+    calls, original = [], lab.service.invoke
+
+    def track(**kwargs):
+        calls.append(kwargs["capability_name"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(lab.service, "invoke", track)
+    op, view = open_proposals("准备核对所选事项")
+    args = {"log_date": "2026-10-21", "hours": 8} if form == forms.LOG else {}
+    direct(lab, op, view, forms.KEYS[form], dict(mode="prepare", **args), shown=False, display="card")
+    (item, body), = present(lab.service, OWNER)
+    if form == forms.LOG:
+        assert calls == [form] and item["task"]["card"]["action"] == "open"
+    else:
+        assert item["kind"] == "confirm" and "改变草稿" in item["title"]
+        assert post(lab.service, OWNER, body, decision="reject")["state"] == "rejected"
+        assert calls == []

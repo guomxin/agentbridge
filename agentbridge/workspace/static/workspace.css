@@ -1185,8 +1185,18 @@ code {
 
 .shared-business-card .item-summary {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-weight: 400;
   unicode-bidi: plaintext;
+}
+
+.shared-business-card details {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.shared-business-card summary {
+  cursor: pointer;
 }
 
 .live-message {

@@ -14,15 +14,29 @@ from .store_transactions import store_transaction
 from .task_state_rules import ACTIVE_TASK_STATUSES
 
 
-def _validate(db, service, claim, task, *, allow_expired=False):
+def _validate(db, service, claim, task, *, allow_expired=False, review_endpoint=None):
     if claim is not None:
         _active(db, claim)
-    _check(db, service, task, dispatch=claim is None)
+    renewed = None
+    try:
+        _check(db, service, task, dispatch=claim is None)
+    except PermissionError:
+        if not review_endpoint or claim is not None or task["kind"] not in ("single", "batch"):
+            raise
+        # Only a fresh owner click may renew access to an undecided original.
+        from .conversation_task_import import _identity
+        from .conversation_task_scope import review_binding
+        from .conversation_tool_operations import renewed_review
+        subject, tid, iid = task["subject"], task["task_id"], task["current_interaction_id"]
+        stamp = conv.digest(_identity(db, subject, tid, "oa"), review_endpoint, iid)
+        _require(review_binding(db, subject, tid, iid).get("oaReview") == stamp)
+        _, renewed = renewed_review(db, service, task)
     _require(
         db.execute(
             """SELECT 1 FROM agent_tasks t JOIN agent_task_coordinator_leases l
             ON t.task_id=l.task_id WHERE t.task_id=? AND t.user_subject=? AND t.current_interaction_id IS ?
-            AND (t.status IN ('waiting_user','active','running') OR (? AND t.status IN ('expired','failed'))) AND l.agent_host=?
+            AND (t.status IN ('waiting_user','active','running')
+                 OR (? AND t.status IN ('expired','failed','partially_succeeded'))) AND l.agent_host=?
             AND l.host_instance_id=? AND l.version=? AND l.state='active'""",
             (
                 task["task_id"],
@@ -35,6 +49,7 @@ def _validate(db, service, claim, task, *, allow_expired=False):
             ),
         ).fetchone()
     )
+    return renewed
 
 
 def _original(service, claim, task, token, scopes, *, allow_expired=False):

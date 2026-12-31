@@ -150,3 +150,21 @@ def test_batch_contention_cannot_replace_an_unknown_outcome_or_leak_scope(tmp_pa
         pass
     with sqlite3.connect(store.db_path) as db:
         assert db.execute('SELECT stage FROM runtime_spans').fetchall() == [('after-invocation',)]
+
+
+def test_rendered_detail_records_navigation_and_stable_material_without_payload(monkeypatch):
+    from agentbridge.browser.central import CentralBrowserWorker
+    from tests.test_seeyon_read_optimization import Clock, DetailPage
+
+    events = []
+    worker = object.__new__(CentralBrowserWorker)
+    page = DetailPage(Clock(), ready_after=.15, change_after=.375)
+    monkeypatch.setattr(worker, 'goto', lambda url, **kwargs: page)
+    monkeypatch.setattr(worker, '_validate_url', lambda url: None)
+    monkeypatch.setattr('agentbridge.browser.central.time.monotonic', page.clock.monotonic)
+    with timing_scope(lambda name: record(events, name)):
+        snapshot = worker.rendered_snapshot('synthetic-only', readiness=dict(
+            kind='oa_workflow_detail', affair_id='target', title='Target'))
+    assert snapshot['title'] == 'Target'
+    assert events == [(phase, name) for name in ('oa.detail_navigation', 'oa.detail_material_wait')
+                      for phase in ('start', 'end')]

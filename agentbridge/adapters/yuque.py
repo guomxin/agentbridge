@@ -237,6 +237,9 @@ class YuqueCentralAdapter:
                 and stamp <= updated_before
             ]
 
+        # The server can reorder equal titles or timestamps between requests.
+        # Anchor ties to the book and document, not to the transport order.
+        normalized.sort(key=lambda item: (item["book"]["id"], item["id"], item["slug"]))
         if sort.startswith("updated_"):
             normalized.sort(
                 key=lambda item: _parse_api_datetime(item.get("updatedAt"))
@@ -314,7 +317,11 @@ class YuqueCentralAdapter:
             if document_type and normalized["type"].casefold() != document_type.casefold():
                 continue
             items.append(normalized)
-        total = int(result.get("totalHits") or result.get("numHits") or len(items))
+        total = result.get("totalHits", result.get("numHits"))
+        if isinstance(total, str) and total.isdecimal():
+            total = int(total)
+        if type(total) is not int or total < len(result["hits"]):
+            total = None
         return {
             "query": query,
             "scope": "book" if selected_book else "all_books",
@@ -325,7 +332,8 @@ class YuqueCentralAdapter:
             "limit": limit,
             "count": len(items),
             "total": total,
-            "hasMore": page * limit < total,
+            "hasMore": page * limit < total if total is not None else None,
+            "truncated": total is None or len(items) != len(result["hits"]),
             "snippetPolicy": "omitted_to_prevent_incidental_secret_disclosure",
             "items": items,
         }
@@ -336,12 +344,12 @@ class YuqueCentralAdapter:
         if not selector:
             raise ValueError("document is required")
         book_selector = str(arguments.get("book") or "").strip()
+        _, books = self._public_area(worker)
         if book_selector:
-            public_area, books = self._public_area(worker)
-            book = _select_book(books, book_selector)
-            document = self._resolve_document(worker, book, selector, public_area)
-        else:
-            book, document = self._resolve_document_across_books(worker, selector)
+            books = [_select_book(books, book_selector)]
+        book, document = self._resolve_document(worker, books, selector)
+        if not book["id"] or not document["id"] or not document["slug"]:
+            raise YuqueSessionCheckUnavailable("Yuque catalog entry lacks a document identity.")
         params = {
             "include_contributors": "true",
             "include_like": "true",
@@ -357,6 +365,11 @@ class YuqueCentralAdapter:
         raw = payload.get("data")
         if not isinstance(raw, dict):
             raise YuqueSessionCheckUnavailable("Yuque document response is invalid.")
+        if (str(raw.get("id")) != document["id"] or raw.get("slug") != document["slug"]
+                or raw.get("book_id") is not None and str(raw["book_id"]) != book["id"]
+                or (document.get("contentUpdatedAt") and raw.get("content_updated_at")
+                    and _parse_api_datetime(raw["content_updated_at"]) != _parse_api_datetime(document["contentUpdatedAt"]))):
+            raise YuqueSessionCheckUnavailable("Yuque document no longer matches the selected catalog entry.")
         row_offset = _bounded_int(
             arguments.get("row_offset"), default=0, minimum=0, maximum=100_000
         )
@@ -435,15 +448,17 @@ class YuqueCentralAdapter:
             if isinstance(item, dict)
         ]
 
-    def _resolve_document_across_books(
-        self, worker, selector: str
+    def _resolve_document(
+        self, worker, books: list[dict], selector: str
     ) -> tuple[dict, dict]:
-        _public_area, books = self._public_area(worker)
         folded = selector.casefold()
         exact: list[tuple[dict, dict]] = []
         partial: list[tuple[dict, dict]] = []
         for book in books:
-            for item in self._list_book_documents(worker, book):
+            # Match the public, redacted catalog across the whole book, even
+            # when another matching document lies beyond the 500-row UI page.
+            catalog, _ = _redact_nested_strings(self._list_book_documents(worker, book))
+            for item in catalog:
                 if (
                     selector == str(item["id"])
                     or folded == item["slug"].casefold()
@@ -460,7 +475,7 @@ class YuqueCentralAdapter:
         raise ValueError(
             "Yuque document selector is ambiguous: "
             + ", ".join(
-                f"{item['title']} ({book['name']})" for book, item in candidates[:10]
+                f"{item['title']} ({item['book']['name']})" for _, item in candidates[:10]
             )
         )
 
@@ -584,37 +599,6 @@ class YuqueCentralAdapter:
     def _resolve_book(self, worker, selector: Any) -> dict:
         _public_area, books = self._public_area(worker)
         return _select_book(books, str(selector or "共享文档"))
-    def _resolve_document(
-        self, worker, book: dict, selector: str, public_area: dict
-    ) -> dict:
-        # Reuse only the public-area discovery from this read. Keep the same
-        # catalog filtering, ordering and bounds without another permission scan.
-        catalog = self._list_documents_in_area(
-            worker,
-            {"book": str(book["id"]), "limit": 500},
-            public_area,
-            [book],
-        )["items"]
-        folded = selector.casefold()
-        exact = [
-            item
-            for item in catalog
-            if selector == str(item["id"])
-            or folded == item["slug"].casefold()
-            or folded == item["title"].casefold()
-        ]
-        if len(exact) == 1:
-            return exact[0]
-        partial = [item for item in catalog if folded in item["title"].casefold()]
-        if len(partial) == 1:
-            return partial[0]
-        if not exact and not partial:
-            raise ValueError(f"Yuque document was not found: {selector}")
-        candidates = exact or partial
-        raise ValueError(
-            "Yuque document selector is ambiguous: "
-            + ", ".join(item["title"] for item in candidates[:10])
-        )
 
     def _public_area(self, worker) -> tuple[dict, list[dict]]:
         payload = self._request_json(
@@ -822,7 +806,7 @@ def _select_book(books: list[dict], selector: str) -> dict:
     if len(exact) == 1:
         return exact[0]
     partial = [book for book in books if query.casefold() in book["name"].casefold()]
-    if len(partial) == 1:
+    if not exact and len(partial) == 1:
         return partial[0]
     if not exact and not partial:
         raise ValueError(f"Yuque knowledge base was not found: {query}")
@@ -835,18 +819,18 @@ def _select_book(books: list[dict], selector: str) -> dict:
 def _book_for_search_hit(
     item: dict, books: list[dict], *, fallback: dict | None
 ) -> dict:
-    if fallback:
-        return fallback
     path = urlparse(str(item.get("url") or "")).path
     parts = [part for part in path.split("/") if part]
     book_slug = parts[-2] if len(parts) >= 2 else ""
-    for book in books:
-        if book_slug and book["slug"].casefold() == book_slug.casefold():
-            return book
     book_name = str(item.get("book_name") or "").strip()
-    for book in books:
-        if book_name and book["name"].casefold() == book_name.casefold():
-            return book
+    if fallback:
+        if book_slug and book_slug.casefold() != fallback["slug"].casefold():
+            raise YuqueSessionCheckUnavailable("Yuque search hit belongs to a different book.")
+        return fallback
+    field, value = ("slug", book_slug) if book_slug else ("name", book_name)
+    matches = [book for book in books if value and book[field].casefold() == value.casefold()]
+    if len(matches) == 1:
+        return matches[0]
     return {"id": "", "slug": book_slug, "name": book_name or "未知知识库"}
 
 
@@ -915,6 +899,7 @@ def _normalize_document_summary(item: dict, book: dict) -> dict:
         "likeCount": item.get("likes_count"),
         "createdAt": item.get("created_at"),
         "publishedAt": item.get("published_at"),
+        "contentUpdatedAt": item.get("content_updated_at"),
         "updatedAt": item.get("content_updated_at") or item.get("updated_at"),
     }
 
@@ -925,6 +910,8 @@ def _normalize_search_hit(item: dict, book: dict) -> dict:
         "slug": str(item.get("slug") or ""),
         "title": str(item.get("title") or ""),
         "type": str(item.get("type") or ""),
+        "updatedAt": item.get("updated_at"),
+        "contentUpdatedAt": item.get("content_updated_at"),
         "book": {
             "id": book["id"],
             "slug": book["slug"],

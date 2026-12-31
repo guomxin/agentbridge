@@ -1,4 +1,4 @@
-"""Owner-only operation receipts. Never load result, error or interaction payloads."""
+"""Owner-only operation receipts. Never expose raw result, error or interaction payloads."""
 from datetime import date, datetime, timezone
 import json
 import sqlite3
@@ -7,6 +7,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from . import conversation_tasks as tasks
+from . import conversation_operation_receipt as receipts
 from .conversation_controls import enabled
 from .conversation_tasks import _authorize
 from .store_transactions import store_transaction
@@ -24,7 +25,8 @@ _DATES = ("start_date", "end_date_exclusive")
 _ID = {"type": "string", "minLength": 1, "maxLength": 128}
 _DATE = {"type": "string", "format": "date"}
 _TOOLS = (
-    _tool(GET, "按本人可见记录的 operation_id 查询操作状态。状态未知不可重做。",
+    _tool(GET, "按 operation_id 核对本人操作的脱敏结果、失败阶段和原任务。仅 verified 代表写入已核验。"
+          "未知不可重做，核对卡不代表提交。请用会话轮次和卡片位置定位，不展示内部编号。",
           ["operation_id"], operation_id=_ID),
     _tool(LIST, "分页查看本人可核验的操作，按系统和北京时间筛选，结束日不含。续页保留条件。只给状态，不代表业务已核验。",
           limit={"type": "integer", "minimum": 1, "maximum": 100}, cursor=_ID,
@@ -128,7 +130,7 @@ def _scope(capability, system):
     return "oa:read:addressbook" if capability.startswith("oa.addressbook.") else system + ":read"
 
 
-def _rows(service, subject, credential, args, after):
+def _rows(service, subject, credential, args, after, *, detail_for=None):
     scopes = set(_scopes(service, subject, credential))
     where, params = ["user_subject=?"], [subject]
     for key, op in zip(_DATES, (">=", "<"), strict=True):
@@ -145,6 +147,8 @@ def _rows(service, subject, credential, args, after):
     query = """SELECT operation_id, capability_name, input_summary_json, status, created_at, updated_at,
                finished_at FROM operations WHERE """ + " AND ".join(where) + " ORDER BY created_at DESC, operation_id DESC"
     with service.operations._connect() as db:
+        if detail_for is not None:
+            db.execute("BEGIN")
         for row in db.execute(query, params):
             item = dict(row)
             capability = item["capability_name"]
@@ -156,9 +160,14 @@ def _rows(service, subject, credential, args, after):
                     continue
                 summary = item.pop("input_summary_json")
                 service.user_grants.require_capability(subject, capability, json.loads(summary))
-            except (KeyError, PermissionError, ValueError):
+                stamp = digest(summary)
+                if detail_for is not None:
+                    projection = receipts.detail(db, service, detail_for, item["operation_id"], set())
+                    stamp = [stamp, digest(projection)]
+                    item.update(projection)
+            except (KeyError, PermissionError, ValueError, TypeError):
                 continue
-            yield item, digest(summary)
+            yield item, stamp
 
 
 def history_source(state, key, args, result):
@@ -330,8 +339,13 @@ def history_authority(db, service, row, token, key, source, required, *, text_gr
                           (oid, owner, name, created)).fetchone()
         system = service.registry.get(name).system
         scope = _scope(name, system)
-        tasks._require(item and digest(item[0]) == stamp and system in _SYSTEMS and scope in scopes)
+        tasks._require(item and system in _SYSTEMS and scope in scopes)
         capability(service, owner, name, json.loads(item[0]), required)
+        if key == GET and isinstance(stamp, list):
+            projection = receipts.detail(db, service, row, oid, required)
+            tasks._require([digest(item[0]), digest(projection)] == stamp)
+        else:
+            tasks._require(digest(item[0]) == stamp)
         evidence.append([scope, item[1]])
     return evidence
 
@@ -385,9 +399,10 @@ def _interactions(service, row, state, key, args):
                 return dict(status="succeeded", result=dict(items=items, nextOffset=args.get("offset", 0) + len(items)))
             # Match card order in the original manifest, including canceled siblings.
             if turn and task_id not in positions:
+                number = receipts.turn_number(db, dict(row, ticket=ticket))
                 cards = (a for a in conversation_actions.rows(db, turn) if a["kind"] == "card")
                 for index, card in enumerate(cards, 1):
-                    positions[card["task_id"]] = dict(originTicket=ticket, displayPosition=index, revision=card["revision"])
+                    positions[card["task_id"]] = dict(originTicket=number, displayPosition=index, revision=card["revision"])
             origin = positions.get(task_id, {})
             current = _task_version(db, task_id)
             public = dict(title=task["title"], status=task["status"], kind=task["kind"], **origin)
@@ -403,7 +418,7 @@ def _interactions(service, row, state, key, args):
                     AND user_subject=?""", (current[0], row["subject"])).fetchone()
                 deadline = datetime.fromisoformat(deadline).timestamp()
                 now = time.time()
-                summary = (f"确认取消第 {ticket} 轮第 {origin['displayPosition']} 张核对卡？" if origin
+                summary = (f"确认取消第 {origin['originTicket']} 轮第 {origin['displayPosition']} 张核对卡？" if origin
                            else "确认取消这张未提交的核对卡？")
                 sealed = conversation_tool_store.seal(service, "action/" + state["actionId"], dict(summary=summary))
                 if deadline <= now or not db.execute("""UPDATE conversation_actions SET state='waiting',
@@ -478,7 +493,7 @@ def _change(service, host, credential, row, state, args, check_current):
         task = check_selection(db, service, row, state, args)
         if args["action"] == "adoptOpinion":
             conversation_opinions.adopt(db, service, row, credential, task["task_id"],
-                                        args["opinion"], state["private"]["adoption"])
+                                        args["opinion"], state["private"]["adoption"], action_id=state["actionId"])
             return dict(status="succeeded", result=dict(updated=True, submitted=False))
         entry = _claim(db, row)
     group = conversation_tools.Claim(row["id"], state["view"]["step"], [], row["snapshot"])
@@ -518,7 +533,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     if state.get("route", {}).get("autonomy"):
         private["summaries"] = stamps
     if key == GET:
-        item, stamp = next(_rows(service, subject, credential, args, None), (None, None))
+        item, stamp = next(_rows(service, subject, credential, args, None, detail_for=row), (None, None))
         if not item:
             return {"status": "not_found"}
         stamps.append(stamp)

@@ -8,6 +8,7 @@ from agentbridge.adapters.seeyon_pending_batch import (
     PENDING_BATCH_INPUT_SCHEMA, PENDING_BATCH_TYPES, select_pending_batch_items,
 )
 from . import actionable_results as actions, conversation_pending as pending, conversation_tasks as tasks
+from . import conversation_tool_alarm as alarms
 from . import conversation_tool_catalog as catalog, conversation_tool_prepare as prepare
 from . import conversation_tool_oa as oa, conversation_tool_targets as targets
 from .conversation_controls import enabled
@@ -19,10 +20,7 @@ TRIP_SUBMIT = "oa.business_trip.submit.prepare"
 LEAVE = "oa.leave.prepare"
 LEAVE_SUBMIT = "oa.leave.submit.prepare"
 PUNCH = "oa.missed_punch.prepare"
-REMARK = "smartlight.alarm.remark.update.prepare"
-DISPOSE = "smartlight.alarm.dispose.prepare"
-REPORT = "smartlight.alarm.work_area.submit.prepare"
-RETRACT = "smartlight.alarm.work_area.revoke.prepare"
+REMARK, DISPOSE, REPORT, RETRACT = alarms.CAPABILITIES
 REVOKE = "oa.workflow.revoke.prepare"
 CANCEL = "oa.meeting_room.application.cancel.prepare"
 PAGE_FORMS = frozenset({TRIP, TRIP_SUBMIT, LEAVE, LEAVE_SUBMIT, PUNCH})
@@ -41,8 +39,7 @@ _FIELDS = {
     prepare.MEETING: dict(_MEETING, subject=255), prepare.ROOM: dict(_MEETING, purpose=80),
     CANCEL: dict(applicationRef=_REF, application_id=128, cancellation_reason=100),
     REVOKE: dict(rowRef=_REF, affair_id=256, repeal_comment=100),
-    REMARK: dict(alarm_id=200, remark=500),
-    DISPOSE: dict(alarm_id=200), REPORT: dict(alarm_id=200), RETRACT: dict(alarm_id=200),
+    **{name: alarms.fields(name, _REF) for name in alarms.CAPABILITIES},
     prepare.LOG: dict(log_date=10, project=255, content=4000, hours=dict(type="number", minimum=0.5, maximum=16)),
 }
 PENDING = {prepare.KEYS[cap]: cap for cap in (*sorted(prepare.SINGLES), prepare.MISSED, prepare.BATCH)}
@@ -66,6 +63,8 @@ def _definition(key):
                                  required, **fields)
         schema = PENDING_BATCH_INPUT_SCHEMA["properties"]
         fields.update(rowRefs=dict(type="array", items=_REF, minItems=1, maxItems=100),
+                      excludeRowRefs=dict(type="array", items=_REF, minItems=1, maxItems=100,
+                                          description="从同一清单中排除这些行"),
                       keyword=schema["keyword"], max_items=schema["max_items"])
         if cap == prepare.BATCH:
             fields.update(workflow_types=dict(schema["workflow_types"], maxItems=len(PENDING_BATCH_TYPES)))
@@ -74,6 +73,11 @@ def _definition(key):
                              ["listRef", "mode"], **fields)
     result = {k: dict(type="string", minLength=1, maxLength=v) if type(v) is int else v
               for k, v in _FIELDS[cap].items()}
+    if cap in alarms.CAPABILITIES:
+        return catalog._tool(key, label(cap) + "。按本人实收清单选项时传 resultRef 和从 1 开始的展示序号"
+                             " displayPosition，不传原行号。明确指定告警编号时仅用 alarm_id 定位。"
+                             "明确办理用 prepare 直接生成核对卡，preview 仅本地预检。本人确认后才能提交。",
+                             ["mode"], **result, **_SPECIAL)
     note = "。会议室可以不填，由用户在卡片中选择" if cap == prepare.MEETING else ""
     return catalog._tool(key, label(cap) + note + "。preview 仅本地预检，prepare 预填本人核对卡，不提交。"
                          "页面操作需本人另行确认。会议与用室必传起止时间，日志必传日期。"
@@ -169,8 +173,18 @@ def _selection(key, args, state):
         original = dict(original, items=[by_id[uid] for uid in source["selection"]])
         if not original["items"] or not refs and not source["ordered"]:
             raise ValueError
+    if excluded := args.get("excludeRowRefs"):
+        # Apply exclusions before the contractual 20/100 cap. They cannot
+        # silently override an explicit positive selection or hide a bad source.
+        ids = [source["rows"].get(ref) for ref in excluded]
+        available = [item["affair_id"] for item in original["items"]]
+        if (len(set(ids)) != len(ids) or any(available.count(uid) != 1 for uid in ids)
+                or set(ids).intersection(criteria.get("affair_ids", ()))):
+            raise ValueError
+        original = dict(original, items=[item for item in original["items"] if item["affair_id"] not in ids])
     selected = select_pending_batch_items(original, criteria, oa._REGISTERED)
-    if PENDING[key] in prepare.SINGLES and selected[0]["display_summary"]["prepare_capability"] != PENDING[key]:
+    if PENDING[key] in prepare.SINGLES and (len(selected) != 1 or
+            selected[0]["display_summary"]["prepare_capability"] != PENDING[key]):
         raise ValueError
     return source, selected
 
@@ -262,7 +276,7 @@ def _prepare_pending(service, host, token, row, state, key, args, preview):
         tasks.bind_card(db, aid, tid)
         if request.get("opinion"):
             from .conversation_opinions import record_origin
-            record_origin(db, row["id"], tid, request["opinion"], "prefill")
+            record_origin(db, row["id"], tid, request["opinion"], "prefill", action_id=aid)
     return dict(status="succeeded", result=dict(cardPrepared=True, submitted=False))
 
 
@@ -290,7 +304,9 @@ def _form(cap, state, args):
     """Validate structure and references. The user reviews proposed values on the card."""
     data = {k: v for k, v in args.items() if k != "mode"}
     target, schedule, room = "", (), ""
-    if cap in prepare._TARGETS:
+    if cap in alarms.CAPABILITIES:
+        target = alarms.target(state, data)
+    elif cap in prepare._TARGETS:
         field = prepare._TARGETS[cap][1]
         given = data.pop(field, None)
         kind = {CANCEL: "applicationRef", REVOKE: "rowRef"}.get(cap)

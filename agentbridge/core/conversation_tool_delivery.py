@@ -114,20 +114,80 @@ def save(db, service, row, state):
                    WHERE turn=?""", (proof, tid))
 
 
-def _entry(service, row, item):
+def _entry(service, row, item, *, for_ack=False):
     value = store.unseal(service, dict(turn=f"file/{row['id']}/{item['id']}", sealed=item["sealed"]))
     if (value["channel"] != row["channel"] or value["expires"] != item["expires"]
-            or value["expires"] <= time.time()):
+            or not for_ack and value["expires"] <= time.time()):
         raise PermissionError
     return value
+
+
+def media_job(db, file):
+    """A transport request id is not a new grant. Follow the original call and its file receipt."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_media_deliveries'").fetchone():
+        return
+    return db.execute("""SELECT d.* FROM conversation_item_receipts r
+        JOIN conversation_actions a USING(action_id,turn,revision)
+        JOIN conversation_actions p ON p.turn=a.turn AND p.call_id=a.call_id AND p.item=0
+        JOIN conversation_turns t ON t.id=a.turn AND t.endpoint=r.endpoint
+        JOIN workspace_media_deliveries d ON d.question_id='toolfile:'||p.action_id AND d.attachment_id=r.file_id
+        WHERE r.kind='file' AND r.file_id=? AND r.turn=? ORDER BY d.ordinal LIMIT 1""",
+        (file["id"], file["turn"])).fetchone()
+
+
+def retire_media_job(db, job, *, prior_claim=False):
+    """Fence the unsent queue before direct delivery, including an older direct permit."""
+    if not job or prior_claim and job["state"] == "superseded":
+        return True
+    return db.execute("""UPDATE workspace_media_deliveries SET state='superseded'
+        WHERE delivery_id=? AND ((state='pending' AND attempt=0 AND issued=0)
+                               OR (? AND state='leased'))""", (job["delivery_id"], prior_claim)).rowcount == 1
+
+
+def _delivery_status(db, row, file):
+    now = time.time()
+    if row["channel"] == "web":
+        if file["state"] == "received":
+            return "received", "工作台已收到文件。"
+        if file["state"] == "issued":
+            return "issued", "文件已领取，尚未收到浏览器回执。"
+    else:
+        receipt = db.execute("""SELECT * FROM conversation_item_receipts
+            WHERE turn=? AND endpoint=? AND file_id=? AND kind='file'""",
+            (row["id"], row["endpoint"], file["id"])).fetchone()
+        if (file["state"] == "sent" and receipt and receipt["state"] == "received"
+                and receipt["message_id"] and str(receipt["message_id"]) == file["receipt"]):
+            return "received", "原 Telegram 私聊已收到文件。"
+        job = media_job(db, file)
+        if file["state"] == "claimed":
+            if receipt and now < receipt["updated"] + 120:
+                return "claimed", "原端已领取文件，尚未收到投递回执。"
+        elif job and job["state"] == "sending":
+            if now < datetime.fromisoformat(job["due"]).timestamp():
+                return "sending", "文件已开始投递，尚未收到原端回执。"
+        elif job and job["state"] == "leased":
+            return "claimed", "队列已领取文件，尚未开始投递。"
+        elif job and job["state"] in ("rejected", "unavailable"):
+            return "failed", "原端文件投递失败。"
+        elif file["state"] == "ready" and now < file["expires"]:
+            if job and job["state"] == "pending":
+                return "queued", "文件已生成，已排队等待投递到原端。"
+            if not job:
+                return "ready", "文件已生成，可领取。"
+        if file["state"] != "ready" or job and job["state"] != "pending":
+            return "unknown", "文件投递结果未知，请核对原端，勿重复发送。"
+    if now >= file["expires"]:
+        return "expired", "文件领取已过期。"
+    return "ready", "文件已生成，可领取。"
 
 
 def buttons(db, service, row, *, action=None):
     if not service or not action and row["channel"] != "web":
         return {}
     result = []
-    sql = "SELECT * FROM conversation_tool_files WHERE turn=? AND expires>?"
-    params = [row["id"], time.time()]
+    status = {}
+    sql = "SELECT * FROM conversation_tool_files WHERE turn=?"
+    params = [row["id"]]
     if not action:
         sql += " AND id NOT IN (SELECT file_id FROM conversation_item_receipts WHERE file_id IS NOT NULL)"
     if action:
@@ -135,12 +195,18 @@ def buttons(db, service, row, *, action=None):
                   WHERE action_id=? AND revision=? AND file_id IS NOT NULL)"""
         params.extend((action["action_id"], action["revision"]))
     for f in db.execute(sql + " ORDER BY ordinal", params):
+        if action:
+            status["deliveryState"], status["summary"] = _delivery_status(db, row, f)
+        if f["expires"] <= time.time():
+            continue
         try:
             item = _entry(service, row, f)
         except Exception:
             continue
         result.append(dict(id=f["id"], name=item["filename"], bytes=item["size"]))
-    return {"toolFiles": result} if result else {}
+    if result:
+        status["toolFiles"] = result
+    return status
 
 
 def count(db, row):
@@ -177,13 +243,22 @@ def _next_claim(db, service, row):
     blocked = set()
     for file in db.execute("""SELECT * FROM conversation_tool_files WHERE turn=? AND state!='sent'
                               ORDER BY ordinal""", (row["id"],)):
-        group = _entry(service, row, file).get("fileGroup")
-        if file["state"] == "ready":
+        # An expired envelope still authenticates ordering. Only materialize
+        # a live candidate, and keep expired predecessors in their own group.
+        group = _entry(service, row, file, for_ack=True).get("fileGroup")
+        if file["state"] == "ready" and file["expires"] > time.time():
+            job = media_job(db, file)
+            if job and (job["state"] != "pending" or job["attempt"] or job["issued"]):
+                # Pre-upgrade leases may already carry bytes or an outstanding permit.
+                if not group:
+                    return
+                blocked.add(group)
+                continue
             if not blocked or group and group not in blocked:
-                return file
+                return file, job
             if not group:
                 return
-        elif file["state"] == "claimed" and group:
+        elif group:
             blocked.add(group)
         else:
             return
@@ -199,17 +274,19 @@ def telegram(db, service, row, host, action, data):
         return denied
     from .conversation_context import options_for
     paired = options_for(db, row).get("paired")
-    def receipt(file):
+    def receipt(file, *, ack=False):
         if not db.execute("SELECT 1 FROM conversation_actions WHERE turn=?", (row["id"],)).fetchone():
             return True
         return db.execute("""SELECT 1 FROM conversation_item_receipts r JOIN conversation_actions a
             USING(action_id,turn,revision) WHERE r.turn=? AND r.endpoint=? AND r.generation=? AND r.file_id=?
-            AND r.kind='file' AND r.expires>? AND r.state IN ('pending','issued','received')""",
-            (row["id"], row["endpoint"], paired, file["id"], time.time())).fetchone()
+            AND r.kind='file' AND ((? AND r.state IN ('issued','received','unknown','expired'))
+                OR (NOT ? AND r.expires>? AND r.state='pending'))""",
+            (row["id"], row["endpoint"], paired, file["id"], ack, ack, time.time())).fetchone()
 
     if action == "fileAck":
         message = str(data.get("messageId"))
-        if not re.fullmatch("[1-9][0-9]{0,18}", message) or not isinstance(data.get("fileId"), str):
+        if (not re.fullmatch("[1-9][0-9]{0,18}", message) or int(message) >= 2**53
+                or not isinstance(data.get("fileId"), str)):
             return denied
         # A receipt must identify a distinct file message, not the user's
         # question, the answer or any prior delivery on this paired surface.
@@ -223,13 +300,14 @@ def telegram(db, service, row, host, action, data):
             return denied
         f = db.execute("SELECT * FROM conversation_tool_files WHERE id=? AND turn=?",
                        (data["fileId"], row["id"])).fetchone()
-        if not f or f["state"] not in ("claimed", "sent") or not receipt(f):
+        if not f or f["state"] not in ("claimed", "sent") or not receipt(f, ack=True):
             return denied
         try:
-            value = _entry(service, row, f)
+            value = _entry(service, row, f, for_ack=True)
         except Exception:
             return denied
-        if data.get("sha256") != value["digest"]:
+        if (data.get("sha256") != value["digest"]
+                or not retire_media_job(db, media_job(db, f), prior_claim=True)):
             return denied
         if f["state"] == "sent":
             return {"allowed": f["receipt"] == message}
@@ -247,11 +325,18 @@ def telegram(db, service, row, host, action, data):
     if action != "fileClaim":
         return denied
     try:
-        f = _next_claim(db, service, row)
-        if not f or not receipt(f):
+        candidate = _next_claim(db, service, row)
+        if not candidate:
+            return denied
+        f, job = candidate
+        if not receipt(f):
             return denied
         payload = _materialize(db, service, row, f, host)
     except Exception:
+        return denied
+    # host_call holds BEGIN IMMEDIATE. Retire the untouched queue job in the
+    # same transaction as the direct permit, including for older queue readers.
+    if not retire_media_job(db, job):
         return denied
     if db.execute("UPDATE conversation_tool_files SET state='claimed' WHERE id=? AND state='ready'",
                   (f["id"],)).rowcount != 1:

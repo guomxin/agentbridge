@@ -258,6 +258,8 @@ def _filter_project(result, code):
         result["partial"] = True
         if isinstance(result.get("coverage"), dict):
             result["coverage"]["complete"] = False
+            if result["coverage"].get("status") in ("complete", "empty"):
+                result["coverage"]["status"] = "partial"
 
 
 def validate_source(state, key, args):

@@ -73,7 +73,7 @@ def test_two_cards_login_file_and_unrelated_read(route, channel, monkeypatch):
     if not set(wanted) <= {t["name"] for t in opened["toolSession"]["tools"]}:
         opened, _ = _group(op, opened, ("describe", dict(keys=wanted)))
     reply, results = _group(op, opened,
-        (meeting, dict(mode="prepare", **SLOT, subject="周报")),
+        (meeting, dict(mode="prepare", display="card", **SLOT, subject="周报")),
         (meeting, dict(mode="prepare", subject=42)),
         (room, dict(mode="prepare", **SLOT, purpose="周报讨论")),
         ("oa_session_login", {}), ("smartlight_session_login", {}), (ADDRESS, PERSON))
@@ -192,3 +192,57 @@ def test_legacy_read_offer_still_needs_a_real_owner_click(tmp_path, monkeypatch,
             with pytest.raises(WorkspaceConflictError):
                 post(service, owner, detail, decision="confirm")
             downstream.assert_called_once()
+
+
+@pytest.mark.parametrize("channel", ["web", "telegram"])
+@pytest.mark.parametrize("count", [1, 2])
+def test_terminal_card_arrives_without_tail_and_late_answer_cannot_reopen(route, channel, monkeypatch, count):
+    from tests.support.action_matrix_acceptance import MatrixOaTransport, MatrixOaWorker
+    from agentbridge.adapters.seeyon_central import SeeyonCentralAdapter
+    from tests.support.business_draft_acceptance import HTTP_ORIGIN
+
+    service = route.service
+    service.adapter = service._adapters_by_system["oa"] = SeeyonCentralAdapter(base_url=HTTP_ORIGIN)
+    fixture = MatrixOaTransport(service.home / "meeting.json")
+    monkeypatch.setitem(service._worker_factories_by_system, "oa", lambda *_: MatrixOaWorker(fixture))
+    grant_permissions(service.user_grants, OWNER, PERMISSIONS)
+    session = service.sessions.get_or_create(user_subject=OWNER, system_id="oa", expected_principal_ref=OWNER)
+    service.sessions.activate(session["session_id"], observed_principal_ref=OWNER)
+    service.session_states.save(session["session_id"], {"cookies": []})
+    op, view = _start(route, channel, monkeypatch, "请准备一次会议，主题是周报。", oa=True,
+                      trustedCards=True, trustedPrepare=True, links=True)
+    proof = _checked(op, view)
+    call = dict(key=forms.KEYS[forms.MEETING], args=dict(mode="prepare", display="card", subject="周报", **SLOT),
+                nativeId=uuid4().hex, callId=uuid4().hex)
+    calls = [call]
+    if count == 2:
+        calls.append(dict(call, args=dict(call["args"], subject="月报"), nativeId=uuid4().hex, callId=uuid4().hex))
+    request = dict(**proof, batchId=uuid4().hex, calls=calls)
+    result = op("toolStep", **request)
+    assert result["mode"] == "direct"
+    assert op("toolStatus", **request) == result
+    proof["snapshotId"] = result["snapshotId"]
+    assert not op("finish", **proof, answer="已提交")["allowed"]
+    answer = result["directReply"]
+    assert op("finish", **proof, answer=answer)["allowed"]
+    receipt = dict(answerHash=_hash(answer), presentationVersion=3)
+    if channel == "telegram":
+        display = op("deliver", **receipt)
+        assert display["allowed"] and not display["tails"]
+        assert op("present", **receipt, displayHash=display["displayHash"], partCount=1,
+                  messageIds=[101], complete=True)["allowed"]
+    else:
+        assert op("deliver", answerHash=_hash(answer))["allowed"]
+    items = present(service, OWNER)
+    assert len(items) == count
+    item, body = items[0]
+    assert item["task"]["card"]["action"] == "open"
+    post(service, OWNER, body, action="cancelItem", decision="confirm")
+    assert not op("finish", **proof, answer="迟到的补充说明")["allowed"]
+    with service.tasks._connect() as db:
+        assert db.execute("SELECT count(*) FROM conversation_actions WHERE kind='card'").fetchone()[0] == count
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+    (latest, _), *remaining = present(service, OWNER)
+    assert latest["task"]["card"]["action"] is None
+    assert len(remaining) == count - 1
+    assert all(i["task"]["card"]["action"] == "open" for i, _ in remaining)

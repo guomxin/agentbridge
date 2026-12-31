@@ -382,3 +382,69 @@ def test_watch_model_changes_rules_and_recipients_then_stops(watcher, tmp_path, 
     with pytest.raises(ValueError):
         lab.call(watches.UPDATE, **stop, proposal=options)
     assert lab.authorized(watches.UPDATE, **stop)["result"]["watch"]["state"] == "stopped"
+
+
+@pytest.mark.parametrize("count", [10, 12])
+def test_every_frozen_window_survives_direct_confirmation_and_execution(planner, monkeypatch, count):
+    from tests.support.native_display import direct
+
+    c = planner
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(c.rule, autonomy=True)]))
+    args = _args(c, period="按天分别处理")
+    args.pop("constraints")
+    days = [f"2026-09-{n:02d}" for n in range(1, count + 1)]
+    args["windows"] = [dict(temporal=dict(kind="absolute_range", start=d, end=d)) for d in days]
+    result, = c.call((plans.PREVIEW, args))
+    if "result" in result:
+        preview = result["result"]
+    else:
+        page, = c.call(("read_result", dict(resultRef=result["resultRef"], fields=["previewRef"])))
+        preview = json.loads(page["text"])
+    args = dict(args, previewRef=preview["previewRef"])
+    direct(c, c.op, c.reply, plans.PREPARE, args, False, display="card")
+    (item, body), = present(c.service, OWNER)
+    assert f"窗口：共 {count} 项" in item["overview"]
+    assert item["summary"].count("日期口径") == count and " 等" not in item["summary"]
+    assert all(day in item["summary"] for day in days)
+    assert not c.rows("SELECT * FROM task_plans")
+    with patch.object(c.service.task_plan_runtime, "start", side_effect=lambda plan_id, *, user_subject:
+                      c.service.get_task_plan(plan_id=plan_id, user_subject=user_subject)):
+        response = post(c.service, OWNER, body, decision="confirm")
+    assert len(response["result"]["result"]["plans"]) == count
+    assert len(c.rows("SELECT * FROM task_plans")) == count
+
+
+def test_nested_scope_does_not_collapse_last_member_or_namesakes():
+    from agentbridge.core.conversation_actions import _format_summary
+    formatted = _format_summary([], dict(组=[{"人": [dict(name="同名", 编号=f"合成-{i}") for i in range(12)]}]))
+    assert formatted.count("同名") == 12 and "〔12〕" in formatted and "合成-11" in formatted
+
+
+def test_generated_draft_effect_is_visible_before_decision(editor, monkeypatch):
+    from tests.test_native_evaluations import MATERIAL, GENERATE
+    monkeypatch.setattr(editor.service.skill_authoring.workbench, "_bound_completion", lambda *_: None)
+    editor.open(GENERATE)
+    editor.call((author.evaluations.GENERATE, dict(material=MATERIAL)))
+    editor.finish("请核对。")
+    (item, body), = present(editor.service, OWNER)
+    assert "自动新建私有草稿" in item["title"]
+    assert post(editor.service, OWNER, body, decision="reject")["state"] == "rejected"
+    assert not editor.rows("SELECT * FROM skill_jobs")
+
+
+def test_old_generation_offer_without_draft_disclosure_requires_fresh_review(editor, monkeypatch):
+    from agentbridge.core import conversation_actions as actions
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from tests.test_native_evaluations import MATERIAL, GENERATE
+    monkeypatch.setattr(editor.service.skill_authoring.workbench, "_bound_completion", lambda *_: None)
+    editor.open(GENERATE)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(actions, "_risk", lambda *_: "提交生成任务")
+        legacy.setattr(actions, "_confirmation_hash", lambda p: catalog.digest([p["key"], p["args"]]))
+        editor.call((author.evaluations.GENERATE, dict(material=MATERIAL)))
+        editor.finish("请核对。")
+    (item, body), = present(editor.service, OWNER)
+    assert "自动新建私有草稿" not in item["title"]
+    with pytest.raises(WorkspaceConflictError):
+        post(editor.service, OWNER, body, decision="confirm")
+    assert not editor.rows("SELECT * FROM skill_jobs")
