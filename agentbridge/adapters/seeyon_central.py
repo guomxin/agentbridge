@@ -1388,12 +1388,15 @@ class SeeyonCentralAdapter:
                 fallback_to_page(worker)
         if workflow is None:
             workflow = self._render_workflow_source_detail(worker, source_item).get("workflow")
-        opinions = _public_opinions(workflow)[:limit]
+        visible = _public_opinions(workflow)
+        opinions = visible[:limit]
         return {
             "schema_version": "agentbridge.oa_workflow_opinions.v1",
             "collection": collection,
             "source_item": _public_workflow_item(source_item, collection),
             "count": len(opinions),
+            "available_count": len(visible) if isinstance(workflow, list) else None,
+            "has_more": len(visible) > limit if isinstance(workflow, list) else None,
             "items": opinions,
             "transport": ("central_http_session" if getattr(worker, "request_only", False) is True
                           else "central_browser_session"),
@@ -2299,7 +2302,7 @@ def _public_workflow_item(item: dict, collection: str) -> dict:
                 "sender": _public_text(item.get("sender")),
                 "date": _public_text(item.get("date")),
                 "category": _public_text(item.get("category")),
-                "read": bool(item.get("read")),
+                "read": item.get("read") if type(item.get("read")) is bool else None,
             }
         )
     else:

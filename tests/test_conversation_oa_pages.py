@@ -372,3 +372,18 @@ def test_new_confirmation_recovers_only_contiguous_text_and_original_question(cl
     assert data["originalQuestion"] == "请逐段核对同一版正文"
     assert data["result"]["detail"]["text"] == "首段中间末尾"
     assert data["result"]["readThrough"]["complete"]
+
+
+def test_partial_history_title_only_with_retrieved_rows(client, monkeypatch):
+    from agentbridge.core import conversations as conv
+    with client.service.workspace._connect() as db:
+        db.execute("UPDATE conversation_directory SET source='placeholder'")
+        db.execute("UPDATE conversations SET title='新对话'")
+    first, middle, _ = _history()
+    monkeypatch.setattr(pages, "MAX_ROWS", 1)
+    offered = _offer(client, key=QUERY, limit=1)
+    out, _ = _confirm(client, offered, [first, middle])
+    assert out["status"] == "partial" and out["result"]["items"]
+    with client.service.workspace._connect() as db:
+        view = conv.view(db, OWNER, conv.endpoints(db, OWNER), service=client.service)
+    assert view["activeDirectory"]["title"].startswith("OA 历史 · ")

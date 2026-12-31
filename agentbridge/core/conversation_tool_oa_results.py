@@ -230,7 +230,11 @@ def _workflow_detail(state, key, args, data, raw):
         raise PermissionError
     public["source_item"] = _workflow_row(item)
     if key == "oa_workflow_opinions_list":
-        return {**public, "count": raw["count"], "items": _opinions(raw["items"])}
+        items = _opinions(raw["items"])
+        available = raw.get("available_count")
+        if type(available) is int and available >= len(items):
+            public.update(available_count=available, has_more=available > len(items))
+        return {**public, "count": len(items), "items": items}
     detail = raw["detail"]
     if detail.get("textOffset", 0) != data.get("text_offset", 0) or (
             data.get("expected_text_revision") and data["expected_text_revision"] != detail.get("textRevision")):

@@ -145,7 +145,8 @@ def _item(row, base_url):
             'sender': str(row.get('createMemberName') or ''),
             'date': str(row.get('receiveTime') or ''),
             'category': category.strip(),
-            'read': row.get('readState') == 1, 'href': href,
+            'read': (row["readState"] == 1 if type(row.get("readState")) is int
+                     and row["readState"] in (0, 1) else None), "href": href,
             '_read_confirmed': type(row.get('readState')) is int and row['readState'] == 1,
             '_pending_identity': {
                 'body_type': row.get('bodyType'), 'summary_id': row.get('objectId'),

@@ -103,6 +103,9 @@ _TOPICS = {
     "oa_sent": "OA 已发",
     "oa_tracked": "OA 跟踪",
     "oa_history": "OA 历史",
+    "oa_meeting": "OA 会议",
+    "oa_application": "OA 申请",
+    "oa_handling": "OA 办理",
     "oa_contacts": "OA 通讯录",
     "taihua": "泰华查询",
     "taihua_logs": "工作日志",
@@ -129,11 +132,19 @@ def topic(category, created):
 
 
 def record_topic(db, row, key):
-    """Only successful, projected reads reach here. Never classify user or model text."""
+    """Use projected reads or verified card preparation, never user or model text."""
     if not enabled("auto-title") or not enabled("derived-read"):
         return
     category = _OA_TOPICS.get(key, key.partition("_")[0])
-    if key.startswith("oa_addressbook_"):
+    if key.startswith("oa_") and key.endswith("_prepare"):
+        if key.startswith("oa_meeting_"):
+            category = "oa_meeting"
+        elif key in {"oa_leave_prepare", "oa_leave_submit_prepare", "oa_business_trip_prepare",
+                     "oa_business_trip_submit_prepare", "oa_missed_punch_prepare"}:
+            category = "oa_application"
+        else:
+            category = "oa_handling"
+    elif key.startswith("oa_addressbook_"):
         category = "oa_contacts"
     elif key.startswith("taihua_work_log_"):
         category = "taihua_logs"
@@ -199,7 +210,7 @@ def display_title(db, service, row, cache, *, suggest=False):
     if not domains <= store.domains(db, anchor):
         return fallback
     category = "mixed" if len(domains) > 1 else next(iter(kinds if len(kinds) == 1 else domains))
-    return topic(category, first["created"])
+    return topic(category, turn["created"])
 
 
 def name_first(db, cid, subject, epoch, *, answered=None):

@@ -448,7 +448,7 @@ class SeeyonHomeParserTests(unittest.TestCase):
             result["items"][0]["href"],
             "http://10.10.50.110/seeyon/collaboration/collaboration.do?method=summary&affairId=abc-123&showTab=true",
         )
-        self.assertFalse(result["items"][0]["read"])
+        self.assertIsNone(result["items"][0]["read"])
         self.assertTrue(result["items"][1]["read"])
 
     def test_parse_pending_projection_extracts_rows_from_section_api(self):

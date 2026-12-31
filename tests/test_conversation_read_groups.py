@@ -237,3 +237,19 @@ def test_confirmed_followup_reuses_material_without_capabilities(client, constra
         assert [e["source"] for e in entries] == [DETAIL, OPINIONS]
         text = "".join(_read(client, e["resultRef"])["text"] for e in entries)
         assert "请补附件" in text and "合成正文" in text and "rowRef" not in text
+
+
+@pytest.mark.parametrize("total", [None, 1, 4])
+def test_opinion_scope_matches_projected_confirmation(client, total):
+    (_, _), (_, opinions) = _ask(client)
+    raw = dict(count=1, items=[dict(handler="甲", opinion="先核对")])
+    if total is not None:
+        raw.update(available_count=total, has_more=total > 1)
+    with patch.object(client.service, "invoke", return_value=_ok(collection="sent", source_item=ITEM, **raw)):
+        assert post(client.service, OWNER, opinions, decision="confirm")["state"] == "completed"
+    item, _ = present(client.service, OWNER)[1]
+    assert ("尚未取全" in item["summary"]) is (total == 4)
+    assert ("总数未核实" in item["summary"]) is (total is None)
+    data = _summary(client, present(client.service, OWNER)[1])
+    result = data[1]["result"]
+    assert result["count"] == 1 and result.get("available_count") == total

@@ -544,3 +544,21 @@ def test_existing_collaboration_category_alias_keeps_the_same_strict_route_contr
     data[0]['link'] = '/collaboration/collaboration.do?method=finishWorkItem'
     result, _ = scan(payload(data))
     assert_partial(result)
+
+
+def test_missing_or_unrecognized_status_is_not_counted_as_read_or_unread():
+    from agentbridge.adapters.seeyon_home import parse_pending_projection
+    from agentbridge.adapters.seeyon_central import SeeyonCentralAdapter
+    from agentbridge.adapters.seeyon_portal_http import _pending_projection
+    from agentbridge.core.conversation_workflow_lists import _scope
+    from tests.test_seeyon_portal_http import projection
+
+    page = projection(5)
+    for row, mark in zip(page["Data"]["rows"], ["AlreadyReadByCurrentUser", "ReadDifferFromNotRead", None, "", "other"]):
+        row["cells"][0]["className"] = mark
+    raw = rows(5)
+    for row, mark in zip(raw, [1, 0, None, True, 8]):
+        row["readState"] = mark
+    for data in (_pending_projection(page, BASE), parse_pending_projection(page, base_url=BASE), scan(payload(raw))[0]):
+        public = SeeyonCentralAdapter._workflow_list_result(data, "pending", 100)
+        assert _scope(public, {})["fetchedReadStatus"] == dict(read=1, unread=1, unknown=3)

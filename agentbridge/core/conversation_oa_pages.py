@@ -419,6 +419,7 @@ def _freeze(db, service, action):
     outcome = "completed" if publish else "unknown"
     if publish:
         actions._publish(db, service, row, state, token, action, key, output["result"])
+        actions.record_history_topic(db, row, key, output)
     db.execute("""UPDATE conversation_actions SET state=?,revision=revision+1,sealed=NULL,updated=?
                   WHERE action_id=? AND state='executing'""", (outcome, time.time(), aid))
     db.execute("""UPDATE conversation_effects SET state=?,updated=? WHERE action_id=? AND state='executing'

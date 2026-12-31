@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import time
 
 from . import conversations as conv
@@ -50,14 +51,26 @@ _TAILS = {
 }
 
 
+_OA_READS = {
+    "oa_workflow_detail_get": "正文", "oa_workflow_state_get": "流程状态",
+    "oa_workflow_opinions_list": "审批意见", "oa_workflow_history_query": "历史查询",
+    "oa_workflow_history_next": "历史续页",
+}
+
+
 def freeze(db, turn, items):
     # Only trusted, static copy enters the private reply. Even if an action
     # changes between parts, a receipt can only refer to its original revision.
     manifest = [[a["position"], a["revision"], None if a["kind"] == "login" and a["interaction_id"] else a["kind"]]
                 for a in items]
+    calls = {cid: _OA_READS[name] for cid, name in db.execute(
+        "SELECT call_id,name FROM conversation_tool_calls WHERE turn=?", (turn,)) if name in _OA_READS}
+    labels = {a["position"]: calls[a["call_id"]] for a in items
+              if a["kind"] == "confirm" and a["call_id"] in calls}
     db.execute("""UPDATE conversation_turn_contexts
-        SET options=json_insert(options,'$.telegramItems',json(?)) WHERE turn=?""",
-        (json.dumps(manifest), turn))
+        SET options=json_insert(options,'$.telegramItems',json(?),'$.telegramOaReads',json(?))
+        WHERE turn=? AND json_type(options,'$.telegramItems') IS NULL""",
+        (json.dumps(manifest), json.dumps(labels), turn))
 
 
 def _manifest(db, turn):
@@ -70,15 +83,33 @@ def negotiate(db, row, data):
     if row["channel"] != "telegram" or _hash(row["answer"]) != data.get("answerHash"):
         return {"allowed": False}
     items = _manifest(db, row["id"])
-    tails = [f"第{i}项：{_TAILS[kind]}" for i, kind in enumerate([k for _, _, k in items if k in _TAILS], 1)]
+    saved = db and db.execute("SELECT json_extract(options,'$.telegramOaReads') FROM conversation_turn_contexts WHERE turn=?",
+                              (row["id"],)).fetchone()
+    labels = json.loads(saved[0]) if saved and saved[0] else {}
+    tails, reads = [], []
+    for pos, _, kind in items:
+        if kind == "confirm" and str(pos) in labels:
+            reads.append(labels[str(pos)])
+        elif kind in _TAILS:
+            tails.append(f"第{len(tails)+1}项：{_TAILS[kind]}")
+    if reads:
+        names = "、".join(dict.fromkeys(reads))
+        tails.append(f"OA 阅读（{names}）共 {len(reads)} 项，可能标为已读。仅可在工作台原会话逐项确认或拒绝，私聊回复无效。")
     version = data.get("presentationVersion")
     if "presentationVersion" in data and type(version) is not int:
         return {"allowed": False}
     if version == 3:
         if "partCount" in data:
             return {"allowed": False}
-        text = "\n\n".join([row["answer"].strip(), *tails])
+        answer = row["answer"].strip()
+        # Only suppress a stand-alone misdirection. Never infer actions or
+        # permissions from model prose, and keep mixed answers intact.
+        only_route = len(reads) == len(items) and reads and re.fullmatch(
+            r"(?:请|您可以|可以|请您)[^。！？!?\n]{0,40}(?:Telegram|TG|私聊|聊天窗口)"
+            r"[^。！？!?\n]{0,38}(?:确认|拒绝|同意)(?:即可)?[。！!]?", answer, re.I)
+        text = "\n\n".join(tails if only_route else [answer, *tails])
         return dict(allowed=True, presentationVersion=3, tails=tails,
+                    **({"tailsOnly": True} if only_route else {}),
                     displayHash=hashlib.sha256(text.encode()).hexdigest(),
                     partCount=_fragments(text, html=row["host"] == "openclaw"))
     if tails or len(items) > 1:

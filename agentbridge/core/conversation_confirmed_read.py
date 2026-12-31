@@ -241,6 +241,14 @@ def scope_note(source, result):
                 measured and start + count < total):
             span = f"共 {total} 字，本次从偏移 {start} 取得 {count} 字。" if measured else ""
             return "本次未取得 OA 完整正文。" + span + "可在原事项下另行请求查看缺少的正文并确认。"
+    if source == "oa_workflow_opinions_list":
+        count = len(result.get("items", []))
+        total = result.get("available_count")
+        if type(total) is not int or total < count:
+            return f"本次取得 {count} 条意见，可见总数未核实，不能据此判断已取全。"
+        if count < total:
+            return f"当前可见 {total} 条意见，本次受条数上限限制只取得 {count} 条，尚未取全，请在 OA 核对其余意见。"
+        return f"本次取得当前可见的 {count} 条意见。"
     if source == "oa_workflow_state_get" and (
             result.get("completeness") != "complete" or result.get("unavailable_fields")
             or result.get("workflow_state") in (None, "unknown")):

@@ -223,3 +223,25 @@ def test_unknown_notice_does_not_resend(route):
     with route.service.tasks._connect() as db:
         notice.completed(db, route.service, child)
     assert not route.claim()
+
+
+def test_telegram_read_offer_uses_one_authoritative_workbench_instruction(route):
+    from tests.support.nanobot_telegram_loopback import TelegramPilot
+
+    op, view, _ = route.tg("核对正文和意见。")
+    with patch.object(route.service, "invoke", return_value=_ok(collection="sent", items=[ITEM])):
+        view, (listing,) = _group(op, view, (SENT, {}))
+    ref = listing["result"]["items"][0]["rowRef"]
+    for key in (DETAIL, OPINIONS):
+        view, (item,) = _group(op, view, (key, dict(rowRef=ref)))
+        assert item["status"] == "confirmation_required" and "工作台" in item["nextStep"]
+    wrong = "请在当前 Telegram 私聊的核对卡中逐项确认或拒绝。"
+    assert op("finish", **_checked(op, view), answer=wrong)["allowed"]
+    proof = dict(answerHash=_hash(wrong), presentationVersion=3)
+    shown = op("deliver", **proof)
+    parts, digest = TelegramPilot._display_parts(wrong, shown)
+    text, = parts
+    assert wrong not in text and text.count("工作台") == 1 and "正文、审批意见" in text
+    assert digest == _hash(text) and "可能标为已读" in text
+    assert op("present", **proof, complete=True, messageIds=[101], displayHash=digest, partCount=1)["allowed"]
+    assert len(present(route.service, OWNER)) == 2 and not route.claim()

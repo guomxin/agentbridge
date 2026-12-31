@@ -97,6 +97,14 @@ def bind_task(db, action_id, task_id, interaction_id, *, kind="card"):
             sealed=NULL,revision=revision+1,updated=? WHERE action_id=? AND state IN ('reserved','executing')
             AND (task_id IS NULL OR task_id=?)""", (task_id, interaction_id, kind, expires, time.time(), action_id, task_id)).rowcount:
         raise PermissionError
+    if kind == "card":
+        linked = db.execute("""SELECT t.*, c.name AS tool_name FROM conversation_actions a
+            JOIN conversation_turns t ON t.id=a.turn
+            JOIN conversation_tool_calls c ON c.turn=a.turn AND c.call_id=a.call_id
+            WHERE a.action_id=?""", (action_id,)).fetchone()
+        if linked and linked["tool_name"].startswith("oa_") and linked["tool_name"].endswith("_prepare"):
+            from .conversation_directory import record_topic
+            record_topic(db, linked, linked["tool_name"])
     answered = db.execute("""SELECT t.id FROM conversation_actions a JOIN conversation_turns t ON t.id=a.turn
             WHERE a.action_id=? AND t.state='answered' AND t.channel IN ('telegram','web')""", (action_id,)).fetchone()
     if answered:
@@ -262,6 +270,7 @@ _FIELD_LABELS = {
     "queried_at": "查询时间", "partial": "局部结果", "workflow_types": "流程类型", "max_items": "最多条数",
     "text_limit": "每段字数上限", "continueText": "接着读正文",
     "handler": "处理人", "mayMarkRead": "可能标为已读", "source_item": "来源事项",
+    "available_count": "可见条数", "has_more": "还有后续结果",
     "count": "数量", "items": "项目", "detail": "详情", "text": "正文", "fields": "字段",
     "textOffset": "起始位置", "textLength": "总字数", "returnedTextLength": "已取字数",
     "textTruncated": "仅含部分正文", "nextTextOffset": "下次读取位置",
@@ -526,6 +535,8 @@ def reserve(db, service, row, state, call, args, token):
             private["priorRead"] = source["priorRead"]
     response = dict(status="confirmation_required", submitted=False, executed=False,
                     nextStep="请本人到原会话工作台核对后确认或拒绝。" + reason + "。")
+    if row["channel"] == "telegram" and key in oa._MAY_MARK_READ:
+        response["nextStep"] = "请只说明申请的内容及可能标为已读。仅能在工作台原会话确认或拒绝，系统会附入口。"
     if conversation_read_groups.reserve(db, row, state, key, args, aid):
         return response
     if pages := conversation_oa_pages.plan(state, key, args):
@@ -810,10 +821,7 @@ def decide(workspace, service, subject, body):
                 try:
                     conversation_tool_delivery.save(db, service, row, state)
                     _publish(db, service, row, state, token, current, key, output.get("result", {}))
-                    if (key in {"oa_workflow_history_query", "oa_workflow_history_next"}
-                            and output["status"] == "succeeded" and isinstance(output.get("result"), dict)):
-                        from .conversation_directory import record_topic
-                        record_topic(db, row, key)
+                    record_history_topic(db, row, key, output)
                 except Exception as exc:
                     db.execute("ROLLBACK TO confirmed_result")
                     _trace(exc)
@@ -839,6 +847,16 @@ def _trace(exc):
 
 def _result(service, a):
     return store.unseal(service, dict(turn=f"item/{a['action_id']}/{a['revision']}", sealed=a["output"]))
+
+
+def record_history_topic(db, row, key, output):
+    if key not in {"oa_workflow_history_query", "oa_workflow_history_next"} or output.get("effectUnknown"):
+        return
+    result = output.get("result")
+    if isinstance(result, dict) and (output["status"] == "succeeded" or
+            (output["status"] == "partial" and result.get("items") and result.get("coverage"))):
+        from .conversation_directory import record_topic
+        record_topic(db, row, key)
 
 
 def _publish(db, service, row, state, token, action, key, result):

@@ -478,6 +478,17 @@ class SeeyonCentralWorkflowTests(unittest.TestCase):
         self.assertEqual(result["items"], [{"text": "Opinion approved by Alice 2026-07-10 10:30"}])
         self.assertEqual(result["transport"], "central_browser_session")
 
+    def test_opinion_limit_counts_visible_items_before_slicing(self):
+        for size, limit in [(1, 1), (4, 1), (100, 100), (101, 100)]:
+            with self.subTest(size=size), patch.object(self.adapter, "_render_workflow_source_detail",
+                    return_value={"workflow": [{"handler": "甲", "opinion": "同意"}] * size}):
+                result = self.adapter.invoke_capability("oa.workflow.opinions.list", self.worker,
+                    {"collection": "done", "affair_id": "done-1", "limit": limit})
+                self.assertEqual(result["available_count"], size)
+                self.assertEqual(result["count"], limit)
+                self.assertIs(result["has_more"], size > limit)
+                self.assertEqual(len(result["items"]), limit)
+
     def test_invalid_collection_is_rejected_before_browser_navigation(self):
         with self.assertRaisesRegex(ValueError, "collection must be one of"):
             self.adapter.invoke_capability(

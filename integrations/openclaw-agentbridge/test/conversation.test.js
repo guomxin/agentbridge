@@ -985,3 +985,24 @@ test("Web liveness carries the original turn and snapshot, stop aborts the ticke
   assert.equal(ticket.generationSignal.aborted, true);
   assert.deepEqual(calls.map(c => c.action), ["open", "generationStatus", "stop"]);
 });
+
+
+test("private OA directions use the central display hash and retain the original answer receipt", async () => {
+  const answer = "请在私聊中确认。";
+  const guidance = "仅可在工作台原会话确认。";
+  const f = runtimeTelegram({
+    open:{...SHARED,history:[],directReply:answer},
+    delivery({data}) {
+      assert.equal(data.answerHash, digest(answer));
+      return {allowed:true, presentationVersion:3, tails:[guidance], tailsOnly:true,
+        partCount:1, displayHash:digest(guidance)};
+    },
+    send: () => ({messageId:456,chatId:501}),
+    present: () => ({allowed:true}),
+  });
+  await intake(f.plugin).dispatch();
+  assert.deepEqual(f.native.map(p => p.text), [guidance]);
+  const receipt = f.calls.find(c => c.action === "present").data;
+  assert.equal(receipt.answerHash, digest(answer));
+  assert.equal(receipt.displayHash, digest(guidance));
+});

@@ -1001,3 +1001,31 @@ def test_pending_preview_freezes_identity_before_implicit_prepare(lab, open_prop
         dates = [r[0] for r in db.execute(
             "SELECT json_extract(display_summary_json,'$.date') FROM task_batch_items ORDER BY ordinal")]
     assert dates == ["2026-10-12", "2026-10-10"] and not lab.oa.writes
+
+
+@pytest.mark.parametrize("form,args,category", [
+    (forms.MEETING, dict(subject="合成会议", **SLOT), "OA 会议"),
+    (proposals.LEAVE, dict(leave_type="事假"), "OA 申请"),
+])
+def test_direct_form_title_only_after_bound_card(lab, open_proposals, monkeypatch, form, args, category):
+    from agentbridge.core import conversations
+    from agentbridge.adapters import seeyon_leave as leave
+
+    svc = lab.service
+    with svc.workspace._connect() as db:
+        db.execute("UPDATE conversation_directory SET source='placeholder'")
+        db.execute("UPDATE conversations SET title='新对话'")
+    original = svc.invoke
+
+    def invoke(**kw):
+        if kw["capability_name"] == "oa.template.list":
+            return dict(status="succeeded", result=dict(items=[dict(template_id=leave.LEAVE_TEMPLATE_ID,
+                title=leave.LEAVE_TEMPLATE_TITLE, form_app_id=leave.LEAVE_FORM_APP_ID)]))
+        return original(**kw)
+
+    monkeypatch.setattr(svc, "invoke", invoke)
+    op, view = open_proposals("准备新建会议" if form == forms.MEETING else "准备请假申请，事假")
+    _, task = finish(lab, op, _request(op, view, forms.KEYS[form], mode="prepare", **args))
+    with svc.workspace._connect() as db:
+        active = conversations.view(db, OWNER, conversations.endpoints(db, OWNER), service=svc)["activeDirectory"]
+    assert task and active["title"].startswith(category + " · ")

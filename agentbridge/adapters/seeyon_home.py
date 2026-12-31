@@ -184,7 +184,8 @@ def parse_pending_list(html: str, *, base_url: str) -> dict:
                 "category": compact_cells[3] if len(compact_cells) > 3 else "",
                 "affair_id": _query_value(raw_href, "affairId", base_url=base_url),
                 "href": _join_app_url(base_url, raw_href) if raw_href else "",
-                "read": _has_self_or_descendant_class(row, "AlreadyRead"),
+                "read": (True if _has_self_or_descendant_class(row, "AlreadyRead")
+                         else False if _has_self_or_descendant_class(row, "ReadDifferFromNotRead") else None),
                 "raw_text": _clean(row.text(), 800),
             }
         )
@@ -217,7 +218,8 @@ def parse_pending_projection(projection: dict, *, base_url: str) -> dict:
                 "affair_id": _query_value(raw_href, "affairId", base_url=base_url)
                 or str(title_cell.get("id") or ""),
                 "href": _join_app_url(base_url, raw_href) if raw_href else "",
-                "read": title_cell.get("className") != "ReadDifferFromNotRead",
+                "read": ({"AlreadyReadByCurrentUser": True, "ReadDifferFromNotRead": False}
+                         .get(str(title_cell.get("className")))),
                 "raw_text": _clean(" ".join(_cell_text(cells, offset) for offset in range(len(cells))), 800),
             }
         )

@@ -427,8 +427,10 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
     if autonomy:
         state.update(domains=sorted(domains), reference=bool(row.get("tool_context_source")))
         if row["channel"] == "telegram" and route.get("trustedPrepare"):
-            view["system"] += ("\n本轮准备核对卡成功时，请提示本人在当前 Telegram 私聊收到的核对卡中逐项确认，"
-                               "不要要求返回工作台。准备卡片不等于提交，也不要声称卡片已送达。")
+            view["system"] += ("\n仅当某项返回 cardPrepared=true，才可提示本人核对对应私聊办理卡。"
+                               "准备不等于提交，不声称已送达。confirmation_required 是另一项工作台确认，"
+                               "包括可能标为已读的 OA 阅读。此类只说明待读内容和影响，系统会附唯一入口，"
+                               "不得引导在私聊点卡或回复确认。两种动作并存时按事项分开说明。")
         # Prior database receipts establish authority, not shared source identity.
         if "database" in domains:
             state["private"]["databaseHistory"] = True
@@ -440,6 +442,7 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
                                "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。")
             if {"oa_workflow_detail_get", "oa_workflow_opinions_list"} <= state["index"].keys():
                 view["system"] += ("\n本人明确要求同一单的正文和意见时，用同一 rowRef 在本轮分别申请两项读取。"
+                                   "若分别问两单的正文和意见，按各自的 rowRef 分别申请。"
                                    "先复用已取结果，缺哪项只申请哪项。待确认不等于已查到，不重复申请，不扩大范围。")
     if "bodyHash" in options:
         state["bodyHash"] = options["bodyHash"]

@@ -526,3 +526,17 @@ def test_search_include_archived_opt_in_and_default_isolation(lab, shared_oa):
 
     with pytest.raises(WorkspaceConflictError):
         invoke(lab, query="银河关键字", includeArchived="yes")
+
+
+def test_automatic_title_clock_belongs_to_business_turn_after_chat(named_chat):
+    service, start = named_chat
+    op, view = start("pi-telegram", "你好")
+    _finish(op, view, "你好。")
+    with service.workspace._connect() as db:
+        db.execute("UPDATE conversation_turns SET created=created-86400")
+    op, view = start("nanobot-web", "今天查看 OA 待办")
+    view, _ = _group(op, view, (OA, {}))
+    _finish(op, view, "查完了。")
+    with service.workspace._connect() as db:
+        created, = db.execute("SELECT created FROM conversation_turns ORDER BY ticket DESC LIMIT 1").fetchone()
+    assert _visible_title(service)["title"] == directory.topic("oa_pending", created)
