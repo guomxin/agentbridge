@@ -134,6 +134,14 @@ NATIVE_TESTS = {
     'agentbridge/core/conversation_tool_revalidation.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_proposal.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_targets.py': SHARED_TOOL_TESTS,
+    'agentbridge/core/conversation_tool_display.py': (
+        'tests/test_native_ordered_display.py', 'tests/test_native_direct_delivery.py',
+        'tests/test_native_result_isolation.py', 'tests/test_native_workflow_lists.py',
+    ),
+    'tests/support/native_display.py': (
+        'tests/test_native_ordered_display.py', 'tests/test_native_workflow_lists.py',
+    ),
+    'agentbridge/adapters/field_dates.py': ('tests/test_native_field_dates.py',),
     'agentbridge/core/conversation_workflow_lists.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_media_tables.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_progress.py': SHARED_TOOL_TESTS,

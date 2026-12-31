@@ -2,6 +2,11 @@ from __future__ import annotations
 
 
 HISTORY_QUERY_EVIDENCE_SCHEMA = {
+    # Both the OA adapter and the strict merge/draft transform consume this
+    # evidence. Older stored results do not carry these optional fields.
+    "dateBasisProven": {"type": "boolean"},
+    "source_exhausted": {"type": "boolean"},
+    "output_truncated": {"type": "boolean"},
     "serverFilterApplied": {"type": "boolean"},
     "sourceQueryTotal": {"type": ["integer", "null"]},
     "sourceQueryPages": {"type": ["integer", "null"]},

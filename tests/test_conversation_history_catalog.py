@@ -92,7 +92,7 @@ def test_operation_page_tracks_returned_rows_and_parameterized_access(lab, key):
 def test_identical_calls_require_two_matching_receipts(lab, monkeypatch):
     op, view = lab.start("nanobot-web", "核对两次")
     view, _ = _read(op, view, operations.LIST, {})
-    monkeypatch.setattr(history, "remember", lambda *args: None)
+    monkeypatch.setattr(history, "remember", lambda *args, **kwargs: None)
     view, _ = _read(op, view, operations.LIST, {})
     _done(lab.service, op, view, proven=False)
     grant_permissions(lab.service.user_grants, OWNER, PERMISSIONS)

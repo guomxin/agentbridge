@@ -206,14 +206,22 @@ def test_m1_max_autonomous_steps_forces_final_only(conversation, monkeypatch, st
     assert op("finish", **proof, answer="未发现更多。")["allowed"]
 
 
-def test_m2_autonomous_emits_sanitized_web_progress_and_timeout_message(conversation, monkeypatch):
+@pytest.mark.parametrize("complete", [True, False])
+def test_m2_autonomous_emits_sanitized_web_progress_and_timeout_message(conversation, monkeypatch, complete):
     service, start_turn, _ = conversation
     _enable_all_routes(monkeypatch)
     for sys_id in ("oa", "smartlight"):
         s = service.sessions.get_or_create(user_subject=OWNER, system_id=sys_id, expected_principal_ref=OWNER)
         service.sessions.activate(s["session_id"], observed_principal_ref=OWNER)
-    monkeypatch.setattr(service, "invoke", lambda **kw: dict(status="succeeded", result=dict(
-        collection="done", items=[dict(affair_id="secret-id-999", title="机密标题", date="2026-12-28")])))
+    def invoke(**kw):
+        if kw["capability_name"] == "smartlight.alarm.list":
+            return dict(status="succeeded", result=dict(items=[], total=0))
+        coverage = dict(status="complete" if complete else "partial", hasMore=not complete, matchedCount=1)
+        return dict(status="succeeded", result=dict(
+            collection="done", coverage=coverage, total=1 if complete else 2,
+            items=[dict(affair_id="secret-id-999", title="机密标题", date="2026-12-28")]))
+
+    monkeypatch.setattr(service, "invoke", invoke)
 
     op, view = start_turn("nanobot-web", "查 OA 已办和照明", capture_open=True)
     tid = view["turnId"]
@@ -267,7 +275,8 @@ def test_m2_autonomous_emits_sanitized_web_progress_and_timeout_message(conversa
     p1 = json.loads(events[-2]["payload_json"])
     p2 = json.loads(events[-1]["payload_json"])
     assert p1["kind"] == "tool" and "第 1 步：正在查询" in p1["label"] and "OA 已办" in p1["label"] and "照明系统" in p1["label"]
-    assert p2["kind"] == "phase" and "第 1 步完成" in p2["label"]
+    expected = "第 1 步完成" if complete else "第 1 步有未完成项"
+    assert p2["kind"] == "phase" and expected in p2["label"]
     raw_all = events[-2]["payload_json"] + events[-1]["payload_json"]
     assert "secret-id-999" not in raw_all and "机密标题" not in raw_all
 

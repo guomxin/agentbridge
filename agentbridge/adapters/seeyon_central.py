@@ -501,9 +501,6 @@ _WORKFLOW_LIST_OUTPUT_SCHEMA = {
                 "status": {"type": "string"},
                 "queryApplied": {"type": "boolean"},
                 "dateBasis": {"type": "string"},
-                "dateBasisProven": {"type": "boolean"},
-                "source_exhausted": {"type": "boolean"},
-                "output_truncated": {"type": "boolean"},
                 "requestedRange": {
                     "type": "object",
                     "properties": {

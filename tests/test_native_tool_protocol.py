@@ -171,7 +171,8 @@ def test_claim_atomic_and_inflight_revocation(client, monkeypatch, interrupt):
     post = client.batch((PROFILE, {}), (CATALOG, {}))
     calls = []
 
-    def execute(*args):
+    def execute(*args, wire_args):
+        assert args[6] == wire_args == {}
         calls.append(args[5])
         # A fresh connection can acquire the writer while the downstream call waits.
         assert client.op("toolStatus", **post) == {"mode": "waiting"}

@@ -110,9 +110,24 @@ def test_invalid_rows_conflicts_outside_day_and_incomplete_sources_are_not_compl
     report = compare_day(service, account, DAY, refresh=True)
     assert report["status"] == "partial"
     assert [s["status"] for s in report["sources"]] == ["partial"] * 3
-    assert [s["count"] for s in report["sources"]] == [0, 1, 2]
-    assert not any(text in str(report) for text in ("冲突标题", "另一天", "其他用户", "example.test"))
+    # A processing date on the sent side cannot establish a same-day initiation.
+    assert [s["count"] for s in report["sources"]] == [0, 0, 2]
+    assert not any(text in str(report) for text in ("冲突标题", "另一天", "其他用户", "example.test", "67890"))
     assert not report["counts"]["linked"]
+
+
+def test_partial_date_evidence_preserves_only_proven_rows(workspace):
+    service, account, data, _ = workspace
+    data["sent"].extend([
+        dict(_entry("sent", "30111", "处理日并非发起日"), date_basis="processed_at"),
+        dict(_entry("sent", "30112", "发起日未知"), date="今天 08:30"),
+    ])
+    report = compare_day(service, account, DAY, refresh=True)
+    assert report["status"] == "partial"
+    assert [(s["status"], s["count"]) for s in report["sources"]] == [
+        ("complete", 1), ("partial", 1), ("complete", 2)]
+    assert {(item["collection"], item["id"]) for group in report["items"] for item in group["oa"]} == {
+        ("sent", "67890"), ("done", "12345")}
 
 
 def test_real_adapter_limits_leave_partial_not_an_empty_day(workspace):
