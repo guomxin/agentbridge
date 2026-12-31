@@ -112,6 +112,7 @@ def test_done_projection_matches_rendered_decisions_and_keeps_exact_ids_without_
     assert worker.opinions() == {
         "schema_version": "agentbridge.oa_workflow_opinions.v1", "collection": "done",
         "source_item": dict(affair_id=AFFAIR, title=title, status="审核", date=STAMP, category="协同"),
+        "available_count": 2, "has_more": False,
         "count": 2, "items": parse_oa_detail(rendered, base_url=BASE)["workflow"],
         "transport": "central_http_session",
     }
@@ -138,6 +139,7 @@ def test_read_pending_weekly_skips_temporary_save_and_sender_note_before_applyin
         "schema_version": "agentbridge.oa_workflow_opinions.v1", "collection": "pending",
         "source_item": dict(affair_id=AFFAIR, title=WEEKLY, sender="合成申请人", date="2026-10-29 12:00",
                             category="协同", read=True),
+        "available_count": 2, "has_more": True,
         "count": 1, "items": [dict(text=f"甲 已阅 {STAMP}", handler="甲", opinion="已阅", time=STAMP)],
         "transport": "central_http_session",
     }
