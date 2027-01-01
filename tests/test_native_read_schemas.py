@@ -70,6 +70,45 @@ def test_full_catalog_matches_documented_batches_and_excludes_private_calls(view
             catalog.validate(index, key, {})
 
 
+@pytest.mark.parametrize("field", ["resultRef", "version", "taskRef", "sampleRef"])
+def test_optional_reference_bounds_match_the_offered_contract(view, field):
+    from agentbridge.core import conversation_tool_preferences as prefs, conversation_tool_scope as scope
+
+    index = {t["name"]: scope.refresh_schema(t) for t in view["tools"]}
+    if field == "resultRef":
+        key, args = "yuque_document_read", {"document": "128"}
+        valid = ["a", "a" * 256]
+        invalid = ["", " ", "a" * 257]
+    elif field == "version":
+        key, args = catalog.DETAIL, {"skill_id": "example"}
+        valid = ["v", "1" * 128]
+        invalid = ["", "1" * 129]
+    else:
+        key = prefs.FEEDBACK
+        index[key] = prefs.TOOLS[key]
+        args = {"skill_id": "example", "version": "1", "profile": "default", "rating": "useful"}
+        valid = ["a" * 32]
+        invalid = ["a" * 31, "g" * 32, "a" * 33]
+    catalog.validate(index, key, args)
+    for value in valid:
+        catalog.validate(index, key, {**args, field: value})
+    for value in [None, 1, *invalid]:
+        with pytest.raises(ValueError):
+            catalog.validate(index, key, {**args, field: value})
+
+
+@pytest.mark.parametrize("field", ["listRef", "rowRef"])
+def test_approval_references_require_the_offered_shape_before_resolution(field):
+    from agentbridge.core import conversation_tool_proposal as proposal
+
+    key = "oa_annual_leave_quota_approval_prepare"
+    index = {key: proposal._definition(key)}
+    args = dict(listRef="a" * 32, rowRef="b" * 32, mode="preview")
+    catalog.validate(index, key, args)
+    with pytest.raises(ValueError):
+        catalog.validate(index, key, {**args, field: "x" * 32})
+
+
 def _verify(body, tools, protocol):
     assert not body.get("store") and "previous_response_id" not in body
     assert body["tool_choice"] == "auto"

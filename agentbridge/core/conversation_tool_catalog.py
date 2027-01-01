@@ -562,6 +562,13 @@ def revision(service, subject, token, route, tools):
 def validate(tools, key, args):
     if key not in tools or not isinstance(args, dict):
         raise ValueError
+    # Check the offered wire format before an adapter tries to resolve a
+    # reference. A well-formed reference still needs its original receipt.
+    properties = tools[key].get("parameters", {}).get("properties", {})
+    for field, value in args.items():
+        rule = properties.get(field, {})
+        if "pattern" in rule and (not isinstance(value, str) or not re.fullmatch(rule["pattern"], value)):
+            raise ValueError
     if key == "send_original" or key == "inspect_material" and "selections" in tools[key]["parameters"]["properties"]:
         from . import conversation_tool_materials
         if args.keys() - tools[key]["parameters"]["properties"].keys():
@@ -573,7 +580,10 @@ def validate(tools, key, args):
     if key.startswith("yuque_"):
         from . import conversation_tool_yuque
         if key == "yuque_document_read" and "resultRef" in args:
-            if "resultRef" not in tools[key]["parameters"]["properties"] or not isinstance(args["resultRef"], str):
+            rule = properties.get("resultRef")
+            ref = args["resultRef"]
+            if (not rule or not isinstance(ref, str) or not ref.strip()
+                    or not rule.get("minLength", 1) <= len(ref) <= rule.get("maxLength", 256)):
                 raise ValueError
             args = {k: v for k, v in args.items() if k != "resultRef"}
         conversation_tool_yuque.validate(key, args)
@@ -615,7 +625,8 @@ def validate(tools, key, args):
             if (not isinstance(value, list) or not value or any(not isinstance(k, str) or k not in tools for k in value)
                     or len(set(value)) != len(value)):
                 raise ValueError
-        elif not isinstance(value, str) or not value.strip() or len(value) > 256:
+        elif (not isinstance(value, str) or not value.strip()
+              or len(value) > properties[field].get("maxLength", 256)):
             raise ValueError
 
 
