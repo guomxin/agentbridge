@@ -327,8 +327,10 @@ export function createConversations({document, $, state, api, getScope, reload, 
     try {
       let result = await request(scope);
       if (!state.webPage && result.capabilities?.pages && directory) {
-        state.webPage=crypto.randomUUID();
-        result=await request(scope,{action:"page",...(result.capabilities.unified ? {headProtocol:1} : {})});
+        const webPage = crypto.randomUUID();
+        result = await request(scope,{action:"page", webPage, ...(result.capabilities.unified ? {headProtocol:1} : {})});
+        scope.assertCurrent();
+        state.webPage = webPage;
       }
       scope.assertCurrent();
       if (result.capabilities?.unified && turn.leaving(result) && directory && state.conversation) {

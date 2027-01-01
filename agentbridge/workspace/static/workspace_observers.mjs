@@ -23,6 +23,34 @@ export function createObservers({
   location = globalThis.location,
 }) {
   let workspaceRefreshTimer = null;
+  let subscription = null;
+
+  // Multiple visible windows share the origin's HTTP connections. Reserve
+  // room for page registration and active turns. Other readers keep polling.
+  function subscribe(open) {
+    const scope = getScope().replace("idle-subscription");
+    subscription = scope;
+    scope.defer(() => {
+      if (subscription === scope) subscription = null;
+    });
+    const locks = document.defaultView?.navigator?.locks;
+    if (!locks) return open(scope);
+    async function acquire() {
+      for (let slot = 0; slot < 2 && scope.current(); slot++) {
+        const acquired = await locks.request("agentbridge-workspace-reader-" + slot, {ifAvailable:true}, lock => {
+          if (!lock) return false;
+          if (!scope.current() || document.visibilityState === "hidden" ||
+              !state.account || state.conversationBlocked) return true;
+          open(scope);
+          return new Promise(resolve => scope.defer(() => resolve(true)));
+        });
+        if (acquired) return;
+      }
+    }
+    // Locks can be unavailable in a restricted browser context. A failed
+    // subscription never prevents the periodic reader from running.
+    acquire().catch(() => scope.dispose());
+  }
 
   async function loadGatewayStatus() {
     const scope = getScope();
@@ -87,7 +115,10 @@ export function createObservers({
     if (!state.account || state.conversationBlocked || !state.conversation?.capabilities?.unified) return;
     if (document.visibilityState === "hidden") return;
     if (typeof globalThis.EventSource !== "function") return;
-    const scope = getScope().replace("conversation-stream");
+    subscribe(connectConversation);
+  }
+
+  function connectConversation(scope) {
     lifecycle.clearTimer(state.conversationReconnectTimer);
     state.conversationReconnectTimer = null;
     state.conversationEventSource?.close();
@@ -124,6 +155,7 @@ export function createObservers({
       const delay = planned ? 0 : Math.min(10000, 500 * 2 ** Math.min(state.conversationReconnectFailures || 0, 5));
       state.conversationReconnectFailures = planned ? 0 : (state.conversationReconnectFailures || 0) + 1;
       state.conversationReconnectTimer = getScope().timeout(openConversationStream, delay);
+      scope.dispose();
     };
     source.addEventListener("reconnect", () => reconnect(true));
     source.onerror = () => reconnect(false);
@@ -140,6 +172,11 @@ export function createObservers({
       if (document.visibilityState === "hidden") return;
       if (state.conversationStreamOpen) return;
       reconcileTimeline();
+      if (!state.conversationEventSource && !state.eventSource &&
+          !state.conversationReconnectTimer && !state.timelineReconnectTimer) {
+        if (state.conversation?.capabilities?.unified) openConversationStream();
+        else openTimelineStream();
+      }
     }, 15000);
     if (state.conversation?.capabilities?.unified) {
       openConversationStream();
@@ -157,6 +194,7 @@ export function createObservers({
   // Idle SSE subscriptions compete with active turns for the browser's
   // per-origin connections. Keep turn streams, cursors and drafts untouched.
   function pauseSubscriptions() {
+    subscription?.dispose();
     state.eventSource?.close();
     state.eventSource = null;
     state.conversationEventSource?.close();
@@ -264,7 +302,10 @@ export function createObservers({
   function openTimelineStream() {
     if (!state.account || state.conversationBlocked || state.conversation?.activeId || state.conversation?.capabilities?.unified) return;
     if (document.visibilityState === "hidden") return;
-    const scope = getScope().replace("timeline-stream");
+    subscribe(connectTimeline);
+  }
+
+  function connectTimeline(scope) {
     lifecycle.clearTimer(state.timelineReconnectTimer);
     state.timelineReconnectTimer = null;
     state.eventSource?.close();
@@ -272,7 +313,10 @@ export function createObservers({
       ? `?after=${encodeURIComponent(state.timelineCursor)}`
       : "";
     const source = new EventSource(workspaceViewPath(`/api/timeline/stream${query}`, state.hostChoices?.default_instance_id));
-    scope.defer(() => source.close());
+    scope.defer(() => {
+      source.close();
+      if (state.eventSource === source) state.eventSource = null;
+    });
     source.addEventListener("cursor", (event) => {
       if (!scope.current() || state.eventSource !== source) return;
       state.timelineCursor = Math.max(
@@ -303,6 +347,7 @@ export function createObservers({
       lifecycle.clearTimer(state.timelineReconnectTimer);
       const delay = planned ? 0 : Math.min(10000, 250 * 2 ** Math.min(state.timelineReconnectFailures++, 6));
       state.timelineReconnectTimer = getScope().timeout(openTimelineStream, delay);
+      scope.dispose();
     };
     source.addEventListener("reconnect", () => reconnect(true));
     source.onerror = () => reconnect(false);

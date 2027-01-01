@@ -2295,3 +2295,89 @@ test("hidden pages release read streams and resume at their own cursor without c
     assert.ok(state.hasTurnDraft);
   }
 });
+
+test("failed page registration never poisons a manual refresh with an unknown page", async () => {
+  const f = await fixture({...active, capabilities:{unified:true}});
+  f.data = {...f.data, capabilities:{unified:true, pages:true}};
+  f.postError = new Error("registration interrupted");
+  f.input.value = "本人未发草稿";
+  await f.ui.load(f.scope);
+  assert.equal(f.state.conversationBlocked, true);
+  assert.ok(!f.state.webPage);
+  assert.equal(f.posts.at(-1).action, "page");
+  const failedPage = f.posts.at(-1).webPage;
+  assert.ok(failedPage);
+  f.postError = null;
+  await f.ui.load(f.scope);
+  assert.equal(f.state.conversationBlocked, false);
+  assert.equal(f.state.webPage, f.posts.at(-1).webPage);
+  assert.notEqual(f.state.webPage, failedPage);
+  assert.equal(f.input.value, "本人未发草稿");
+  assert.deepEqual(f.posts.map(p => p.action), ["page", "page"]);
+});
+
+test("visible tabs bound idle streams across both protocols and relinquish slots on pause", async t => {
+  const original = globalThis.EventSource, live = new Set(), held = new Set();
+  t.after(() => { globalThis.EventSource = original; });
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; live.add(this); }
+    close() { live.delete(this); }
+    addEventListener(name, listener) { this[name] = listener; }
+  };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const locks = {
+    async request(name, options, run) {
+      await tick();
+      if (held.has(name)) return run(null);
+      held.add(name);
+      try { return await run({name}); } finally { held.delete(name); }
+    },
+  };
+  const tabs = Array.from({length:8}, (_, i) => {
+    const document = {visibilityState:"visible", defaultView:{navigator:{locks}}};
+    const state = {
+      account:{}, conversation:{capabilities:{unified:i % 2 === 0}, revision:3},
+      webPage:"page" + i, activeStreams:new Map([["job", {}]]), hasTurnDraft:true, taskCards:new Map(),
+      timelineReconnectFailures:0, timelineCursor:17,
+    };
+    const lifecycle = createLifecycle(), scope = lifecycle.scope(), requests = [];
+    t.after(() => lifecycle.dispose());
+    const observers = createObservers({
+      document, state, lifecycle, getScope:() => scope, inbox:{refresh() {}},
+      $:() => ({querySelector:() => ({}), setAttribute() {}}),
+      scopedApi:() => async url => { requests.push(url); return {}; },
+      conversations:{refresh() { requests.push("refresh"); }},
+    });
+    observers.openTimelineStream();
+    observers.startWorkspaceObservers();
+    return {observers, state, document, scope, requests};
+  });
+  const settle = async () => { await tick(); await tick(); await tick(); };
+  await settle();
+  assert.equal(live.size, 2);
+  assert.equal(held.size, 2);
+  assert.ok(tabs[0].state.conversationEventSource && tabs[1].state.eventSource);
+  assert.ok(tabs.every(tab => tab.requests.includes("/api/gateway")));
+  const paused = tabs[0];
+  paused.document.visibilityState = "hidden";
+  paused.observers.scheduleWorkspaceRefresh();
+  tabs[1].scope.dispose();
+  await settle();
+  assert.equal(held.size, 0);
+  assert.equal(live.size, 0);
+  tabs[2].observers.refreshWorkspaceState();
+  tabs[2].observers.stopWorkspaceObservers();
+  tabs[3].observers.refreshWorkspaceState();
+  tabs[4].observers.refreshWorkspaceState();
+  await settle();
+  assert.ok(!tabs[2].state.conversationEventSource);
+  assert.ok(tabs[3].state.eventSource && tabs[4].state.conversationEventSource);
+  tabs[3].state.eventSource.onerror();
+  tabs[4].state.conversationEventSource.reconnect();
+  tabs[3].observers.stopWorkspaceObservers();
+  tabs[4].observers.stopWorkspaceObservers();
+  await settle();
+  assert.equal(held.size, 0);
+  assert.equal(live.size, 0);
+  assert.ok(tabs.every(tab => tab.state.activeStreams.size && tab.state.hasTurnDraft));
+});
