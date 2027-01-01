@@ -111,6 +111,16 @@ def test_sample_never_substitutes_a_different_revision_or_edits(client, monkeypa
     assert not client.service.skill_authoring.get(OWNER, mine["draft_id"])["tests"]
 
 
+def test_each_evaluation_case_obeys_the_offered_field_types_before_normalization():
+    case = dict(profile="use", prompt="合成样本", contains=["汇总"])
+    args = dict(draft_id="1" * 32, expected_revision=1)
+    drafts.validate(drafts.EVALUATE, dict(**args, cases=[case, dict(case, profile="a" * 128)]))
+    drafts.validate(drafts.EVALUATE, dict(**args, cases=[dict(case, kind="trigger", expected_trigger=False)]))
+    for extra in (dict(profile="a" * 129), dict(expected_trigger=None), dict(expected_trigger=1)):
+        with pytest.raises(ValueError):
+            drafts.validate(drafts.EVALUATE, dict(**args, cases=[case, dict(case, **extra)]))
+
+
 def test_inspect_reports_per_case_results_and_reuses_only_inputs_after_edit(client, monkeypatch):
     mine = seed(client)
     args = {"draft_id": mine["draft_id"]}

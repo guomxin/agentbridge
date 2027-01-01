@@ -170,6 +170,9 @@ def validate(key, args):
             raise ValueError
     else:
         from .conversation_tool_oa import _validate
+        if key == EVALUATE:
+            # Normalization discards fields that do not apply to the case kind.
+            _validate(args["cases"], schema["properties"]["cases"])
         extra = {"metadataOnly", "taskCode", "includeSources", "taskRef", "taskRefs", "audienceRefs"} & args.keys()
         for field in extra:
             _validate(args[field], schema["properties"][field])
