@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from agentbridge.core import conversation_tool_catalog as catalog
+from agentbridge.core import conversation_tool_store as store
 from agentbridge.core.business_content_identity import principal_binding
 from agentbridge.core.conversation_tool_watches import CREATE
 from agentbridge.workspace.stores import WorkspaceConflictError
@@ -77,6 +78,7 @@ def history(lab, monkeypatch):
         return dict(status="succeeded", result=result)
 
     monkeypatch.setattr(lab.service, "invoke", invoke)
+    case.invoke = invoke
     return case
 
 
@@ -191,6 +193,80 @@ def test_watch_history_reads_three_originals_without_mark_read_prompt_then_reque
     assert len(history.calls) == 8 and not client.rows("SELECT 1 FROM conversation_actions")
     _propose(history, refs[2])
     assert len(history.calls) == 8 and not history.lab.observe.called
+
+
+def _paged_history(case, monkeypatch, *, change=False):
+    def invoke(**kw):
+        result = case.invoke(**kw)
+        args = kw["arguments"]
+        page = result["result"]
+        text = page["detail"]["text"]
+        offset = args.get("text_offset", 0)
+        end = min(len(text), offset + args["text_limit"])
+        page["detail"] = dict(text=text[offset:end], textOffset=offset, textLength=len(text),
+                              returnedTextLength=end - offset, textTruncated=end < len(text),
+                              nextTextOffset=end if end < len(text) else None,
+                              textRevision="changed" if change and offset else "original")
+        return result
+    monkeypatch.setattr(case.lab.service, "invoke", invoke)
+
+
+@pytest.mark.parametrize("collection", ["sent", "done"])
+def test_read_through_resumed_history_keeps_display_order_and_watch_binding(history, monkeypatch, collection):
+    history.collection = collection
+    _display(history)
+    refs = _shown(history)
+    _paged_history(history, monkeypatch)
+    client = history.client
+    for position, original in enumerate((2, 1, 3), 1):
+        reply, = client.call((DETAIL, dict(rowRef=refs[position], text_limit=10, readThrough=True)))
+        assert reply["status"] == "succeeded"
+        result = reply["result"]
+        assert result["readThrough"]["complete"] and result["readThrough"]["pages"] == 3
+        assert result["detail"]["text"] == f"申报金额 {100 * original} 元，发票金额 {100 * original - 10} 元。"
+        calls = [args for _, args in history.calls[-3:]]
+        assert [a.get("text_offset", 0) for a in calls] == [0, 10, 20]
+        assert all(a["expected_text_revision"] == "original" for a in calls[1:])
+        assert {a["affair_id"] for a in calls} == {history.rows[original - 1]["affair_id"]}
+    assert len(history.calls) == 10
+    with client.store._connect() as db:
+        state = store.unseal(client.service, store.run(db, client.reply["turnId"]))
+    assert not set(refs.values()).intersection(state["private"].get("oa", {}))
+    assert all("next" not in item for item in state["private"]["resume"]["oa"]["rows"].values())
+    _propose(history, refs[2])
+    assert len(history.calls) == 10
+
+
+@pytest.mark.parametrize("fault", ["none", "change", "unknown"])
+def test_resumed_history_only_continues_verified_text(history, monkeypatch, fault):
+    _display(history)
+    ref = _shown(history)[2]
+    _paged_history(history, monkeypatch, change=fault == "change")
+    client = history.client
+    if fault == "unknown":
+        invoke = history.lab.service.invoke
+
+        def lost(**kw):
+            result = invoke(**kw)
+            if kw["arguments"].get("text_offset"):
+                raise TimeoutError
+            return result
+
+        monkeypatch.setattr(history.lab.service, "invoke", lost)
+    first, = client.call((DETAIL, dict(rowRef=ref, text_limit=5, readThrough=True)))
+    assert first["status"] == "partial"
+    text = first["result"]["detail"]["text"]
+    assert len(text) == (15 if fault == "none" else 5)
+    if fault == "unknown":
+        assert first["result"]["readThrough"]["stopReason"] == "unknown"
+    rest, = client.call((DETAIL, dict(rowRef=ref, continueText=True, text_limit=10, readThrough=True)))
+    if fault != "none":
+        assert rest["status"] not in ("partial", "succeeded")
+        assert len(history.calls) == 3
+    else:
+        assert rest["result"]["readThrough"]["atEnd"]
+        assert text + rest["result"]["detail"]["text"] == "申报金额 100 元，发票金额 90 元。"
+        assert len(history.calls) == 5
 
 
 @pytest.mark.parametrize("restricted", [False, True])

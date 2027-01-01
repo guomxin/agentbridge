@@ -339,9 +339,23 @@ def read_direct(service, host, token, row, state, key, args, call_id, check_curr
         raise ValueError
     policy["authority"] = oa.pin(service, row["subject"], token, state["route"])
     scoped = dict(state, private=dict(state["private"], oaPages=policy))
+    resumed = None
+    if key == oa._DETAIL and args["rowRef"] not in state["private"].get("oa", {}):
+        # Projection advances the text locator. Keep the selected history row
+        # inside this read, never in the current turn's list of fresh targets.
+        ref = args["rowRef"]
+        resumed = oa.results.resolve(state, ref, "rowRef")
+        scoped["private"]["oa"] = {ref: deepcopy(resumed)}
     output = _run(service, host, token, row, scoped, key, args, call_id, check_current, direct=True)
     if output["status"] == UNKNOWN:
         output.update(effectUnknown=True, nextStep="读取结果不明，可能已标为已读，请先到 OA 核对，勿重复读取。")
+    if resumed is not None:
+        # Only a verified page can issue a continuation. In particular, do not
+        # retry a potentially consumed offset after a lost or changed response.
+        resumed.pop("next", None)
+        if "result" in output and (cursor := scoped["private"]["oa"][ref].get("next")):
+            resumed["next"] = cursor
+        return output
     # The continuation consumes just its own cursor. Unrelated aliases still
     # belong to this turn, including other rows in the original listing.
     objects = state["private"].setdefault("oa", {})
