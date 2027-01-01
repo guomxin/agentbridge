@@ -1,14 +1,17 @@
 import { appendFileSync } from "node:fs";
 
 
+const scenario = process.env.AB_GATEWAY_FAKE_SCENARIO || "normal";
+// The successful history round trip uses the real 2 s deadline. A 100x
+// clock made a single 20 ms scheduling delay exhaust the entire budget.
+const clockRate = scenario === "final_authoritative" ? 1 : 100;
 const realSetTimeout = globalThis.setTimeout;
 const realDateNow = Date.now.bind(Date);
 const clockStartedAt = realDateNow();
-Date.now = () => clockStartedAt + (realDateNow() - clockStartedAt) * 100;
+Date.now = () => clockStartedAt + (realDateNow() - clockStartedAt) * clockRate;
 globalThis.setTimeout = (callback, delay, ...args) =>
-  realSetTimeout(callback, Math.max(1, Math.round(Number(delay) / 100)), ...args);
+  realSetTimeout(callback, Math.max(1, Math.round(Number(delay) / clockRate)), ...args);
 
-const scenario = process.env.AB_GATEWAY_FAKE_SCENARIO || "normal";
 const tracePath = process.env.AB_GATEWAY_FAKE_TRACE;
 let sendCount = 0;
 let targetedAbortCount = 0;
