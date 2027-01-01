@@ -340,6 +340,63 @@ def test_resumed_history_only_continues_verified_text(history, monkeypatch, faul
         assert len(history.calls) == 5
 
 
+@pytest.mark.parametrize("limits", [
+    {"noFetch": True}, {"noFetch": True, "previewOnly": True},
+])
+def test_no_fetch_preview_only_uses_delivered_positions_and_never_restores_oa_handles(history, limits):
+    client = history.client
+    client.open("仅看已发列表", turn_limits={"previewOnly": True})
+    args = dict(collection="sent", temporal=dict(kind="previous_calendar_month"), list_only=True)
+    direct(history.lab, client.op, client.reply, HISTORY, dict(args, positions=[2, 1, 3]))
+    history.order[:] = [3, 2, 1]
+    view = client.open("只看第二项默认关注效果", turn_limits=limits)["toolSession"]
+    assert '{"oa":{"rows":' not in view["system"]
+    tools = {t["name"]: t["parameters"] for t in view["tools"]}
+    assert not {HISTORY, NEXT, DETAIL, OPINIONS, STATE}.intersection(tools)
+    fields = tools[CREATE]["properties"]
+    assert not {"rowRef", "proposal"}.intersection(fields)
+    assert fields["displayPosition"]["enum"] == [1, 2, 3]
+    assert "preview" in tools[CREATE]["required"]
+    for wrong in (dict(displayPosition=2, proposal={}), dict(displayPosition=4, preview={})):
+        denied, = client.call((CREATE, wrong))
+        assert denied["status"] == "invalid_arguments" and not denied["executed"]
+    response, = client.call((CREATE, dict(displayPosition=2, preview={})))
+    preview = response["result"]["preview"]
+    assert preview["displayPosition"] == 2 and preview["date"] == "2026-11-01T09:00:00+08:00"
+    assert preview["proposed"]["interval_seconds"] == 3600
+    assert not preview["changed"] and not preview["sent"]
+    client.finish("按原第二项预览，不会创建。")
+    assert len(history.calls) == 1 and not history.lab.observe.called
+    assert not client.rows("SELECT 1 FROM conversation_actions")
+    assert not client.rows("SELECT 1 FROM business_watches")
+
+
+@pytest.mark.parametrize("fault", ["noHistory", "undelivered", "expired", "revoked", "missing"])
+def test_no_fetch_never_restores_ineligible_preview_targets(history, fault):
+    if fault == "missing":
+        history.missing = 2
+    _display(history, shown=fault != "undelivered")
+    client = history.client
+    if fault == "expired":
+        with client.store._connect() as db:
+            db.execute("UPDATE conversation_tool_resume SET expires=0")
+    if fault == "revoked":
+        grant_permissions(history.lab.service.user_grants, OWNER, set(PERMISSIONS) - {"oa.workflow.watch"})
+    limits = {"noFetch": True, "previewOnly": True}
+    if fault == "noHistory":
+        limits["noHistory"] = True
+    view = client.open("只看原第一项的关注设置", turn_limits=limits)["toolSession"]
+    fields = next((t["parameters"]["properties"] for t in view["tools"] if t["name"] == CREATE), {})
+    if fault == "missing":
+        assert fields["displayPosition"]["enum"] == [2, 3]
+        denied, = client.call((CREATE, dict(displayPosition=1, preview={})))
+        assert not denied["executed"]
+    else:
+        assert "displayPosition" not in fields
+    assert len(history.calls) == 1 and not history.lab.observe.called
+    assert not client.rows("SELECT 1 FROM conversation_actions")
+
+
 @pytest.mark.parametrize("restricted", [False, True])
 def test_history_watch_local_preview_is_read_only(history, restricted):
     _display(history)

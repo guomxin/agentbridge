@@ -1,4 +1,6 @@
 """Owner-scoped OA watch proposals. Only the explicit confirmation may start observation."""
+import time
+
 from . import conversation_tool_oa as oa
 from .business_watches import BusinessWatchError, WATCH_STATES
 from .conversation_tasks import _authorize
@@ -93,7 +95,8 @@ def positioned(tool, positions=None):
     if positions is not None:
         fields["displayPosition"]["enum"] = sorted(map(int, positions))
     required = ["displayPosition" if k == "rowRef" else k for k in spec["required"]]
-    return dict(tool, description=tool["description"] + " 用 displayPosition 直接引用原实收清单，无需重查。详情读取顺序不改变序号。",
+    note = " 默认设置用 preview={}。" if "preview" in required else ""
+    return dict(tool, description=tool["description"] + " 用 displayPosition 直接引用原实收清单，无需重查。详情读取顺序不改变序号。" + note,
                 parameters=dict(spec, required=required, properties=fields))
 
 
@@ -123,6 +126,11 @@ def _resume(state):
 def target(state, args):
     rows = _resume(state).get("rows", {})
     positions = state["private"].get("watchPositions")
+    if state.get("limits", {}).get("noFetch"):
+        if (not positions or "preview" not in args or "proposal" in args
+                or state["private"].get("resumeExpiry", 0) <= time.time()):
+            raise PermissionError
+        rows = state["private"].get("watchPreviewRows", {})
     if positions is not None:
         rank = args.get("displayPosition")
         if type(rank) is not int or "rowRef" in args:

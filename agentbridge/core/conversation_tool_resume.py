@@ -416,10 +416,17 @@ def _restore_handles(db, service, row, state, original, value, domain, *, explic
     route = state["route"]
     data = value["resume"].get(domain, {})
     saved = {k: v for k, v in data.items() if _permitted(route, domain, k) and v}
+    local_preview = domain == "oa" and state.get("limits", {}).get("noFetch")
+    if local_preview:
+        from . import conversation_tool_watches as watches
+        if (not route.get("autonomy") or explicit or state["limits"].get("noHistory")
+                or watches.CREATE not in state["index"] or not saved.get("rows")):
+            return
+        saved = {"rows": saved["rows"]}
     if domain == "oa":
         if route.get("autonomy"):
             from . import conversation_context as context, conversation_tool_continuation as prior
-            if (state.get("limits", {}).get("noFetch") or not {"grant", "binding"} <= value.keys()
+            if (not {"grant", "binding"} <= value.keys()
                     or context.previous_ticket(row) != original["ticket"]
                     or not context.source(db, row, original["ticket"])
                     or not presentation.delivered(db, row, original)
@@ -470,6 +477,15 @@ def _restore_handles(db, service, row, state, original, value, domain, *, explic
             # retrieval, but never promote an old handle to a transferable one.
             state["private"]["localReport"] = True
     private = state["private"]
+    if local_preview:
+        if not positions:
+            return
+        # Keep the sealed targets local to this preview. The model sees only
+        # the delivered ranks in the schema, never an actionable OA handle.
+        private["watchPositions"] = positions
+        private["watchPreviewRows"] = saved["rows"]
+        private["resumeExpiry"] = min(private.get("resumeExpiry", value["expires"]), value["expires"])
+        return True
     local = private.setdefault("resume", {}).setdefault(domain, {})
     if domain == "database":
         for kind, entries in saved.items():
