@@ -338,3 +338,32 @@ def test_memory_suggestions_are_inert_and_free_text_does_not_change_settings(cli
     client.finish("请提供正文。")
     assert not client.rows("SELECT * FROM conversation_documents")
     assert not client.rows("SELECT * FROM conversation_memory_items WHERE field='length' AND state='active'")
+
+
+@pytest.mark.parametrize("answer", ["请提供需要润色的原文。", "本期已完成三项工作。"])
+@pytest.mark.parametrize("draft", [False, True])
+def test_native_document_reservation_depends_on_the_tool_only(client, answer, draft):
+    client.open("请拟一句通知文案。")
+    if draft:
+        proposal, = client.call(("draft_document", {}))
+        assert proposal["result"] == dict(pendingFinalText=True, published=False)
+    client.finish(answer)
+    assert client.view()[-1] == answer
+    assert client.rows("SELECT ordinal,state FROM conversation_documents") == (
+        [dict(ordinal=1, state="current")] if draft else []
+    )
+
+
+@pytest.mark.parametrize("text", ["项目说明", "周报 语雀 OA 待办 照明告警 先不保存" * 8])
+def test_plain_text_cannot_change_automatic_topic(client, text):
+    from agentbridge.core import conversation_directory as directory
+
+    client.open(text)
+    client.finish(text)
+    with client.store._connect() as db:
+        row = db.execute(
+            "SELECT c.*,d.source FROM conversations c JOIN conversation_directory d "
+            "ON d.conversation=c.id WHERE c.id=?", (client.cid,),
+        ).fetchone()
+        created, = db.execute("SELECT created FROM conversation_turns WHERE conversation=?", (client.cid,)).fetchone()
+        assert directory.display_title(db, client.service, row, {}, suggest=True) == directory.topic(None, created)
