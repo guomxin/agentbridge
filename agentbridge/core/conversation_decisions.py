@@ -197,6 +197,7 @@ def _check_single_permitted(db, service, cur, cache):
             return False, ()
 
     if not tool_store.permitted(db, service, cur, options, prov_rows,
+                                web_routes=cache.get(("web_routes", cur["subject"])),
                                 strict=bool(cache.get("strictSelf") and cache.get("strictTurn") == cur["id"])):
         return False, ()
     if "methodBindings" in options:
@@ -452,6 +453,7 @@ def autonomous(db, service, source, run, message, host, token, route, budget, pr
     explicit_note = skills.explicit_method_reference(db, service, claim) if claim.choice else ""
     history, notes = [], explicit_note or skills.preferred_method(service, claim)
     on_history_fit = None
+    tools = None
     if options.get("confirmedItem"):
         from . import conversation_confirmed_read
         tools = tool_catalog.definitions(service, subject, token, route)
@@ -506,7 +508,8 @@ def autonomous(db, service, source, run, message, host, token, route, budget, pr
     if not permitted(db, service, row, memory.scope(row)):
         raise PermissionError
     quality.record(db, claim, {}, {}, None, None)
-    return conversation_tools.start(db, service, claim, history, notes, on_history_fit=on_history_fit)
+    return conversation_tools.start(db, service, claim, history, notes, on_history_fit=on_history_fit,
+                                    initial_tools=tools)
 
 
 def _prepare(db, service, claim, decision):

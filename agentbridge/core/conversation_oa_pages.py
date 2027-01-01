@@ -49,8 +49,9 @@ def plan(state, key, args):
     """Freeze the same source, time and size bounds for direct reads and old proposals."""
     if key not in KEYS or args.get("readThrough") is not True:
         return None
+    limits = state.get("limits", {})
     if (not state["route"].get("autonomy") or not state["route"].get("oa")
-            or any(state.get("limits", {}).get(k) for k in ("noFetch", "previewOnly"))):
+            or limits.get("noFetch") or limits.get("previewOnly") and not oa.list_only(state, key, args)):
         raise PermissionError
     if key == oa._DETAIL:
         size = args.get("text_limit", DEFAULT_TEXT)
@@ -65,7 +66,8 @@ def plan(state, key, args):
             raise ValueError
         cap = min(MAX_ROWS, size * MAX_CALLS)
         label = f"仅沿本次历史查询继续扫描和取页，每页最多 {size} 条，合计交付最多 {cap} 条"
-    notice = (f"确认后，{label}。含首段共最多 {MAX_CALLS} 次调用，可能标为已读。"
+    effect = "仅查列表，不打开详情" if oa.list_only(state, key, args) else "可能标为已读"
+    notice = (f"{label}。含首段共最多 {MAX_CALLS} 次调用，{effect}。"
               f"按 {MAX_SECONDS} 秒预算执行，触及上限时仅整理已核实部分。")
     return dict(version=1, key=key, pageSize=size, cap=cap, calls=MAX_CALLS, seconds=MAX_SECONDS, notice=notice)
 
@@ -183,6 +185,13 @@ def _merge(state, page):
     return progress
 
 
+def _covered(result):
+    coverage = result.get("coverage", {})
+    return (coverage.get("scan_complete") is not False and
+            (coverage.get("details_complete") is not False or
+             coverage.get("details_scope") == "list_only" and result.get("mayMarkRead") is False))
+
+
 def _next(progress, policy):
     result = progress["result"]
     if "detail" in result:
@@ -198,7 +207,7 @@ def _next(progress, policy):
         if not result["has_more"]:
             coverage = result.get("coverage", {})
             complete = (coverage.get("status") == "complete" and result["state"] == "complete"
-                        and coverage.get("scan_complete") is not False and coverage.get("details_complete") is not False
+                        and _covered(result)
                         and not progress.get("first") and result.get("selection", {}).get("selection_complete") is not False)
             return None, None, COMPLETE if complete else SOURCE_PARTIAL
         room = policy["cap"] - len(result["items"])
@@ -238,8 +247,7 @@ def _result(state, progress, reason):
         ("detail" in result and start + count == total)
         or (result.get("state") == "complete" and not result.get("has_more")
             and result.get("coverage", {}).get("status") == "complete"
-            and result.get("coverage", {}).get("scan_complete") is not False
-            and result.get("coverage", {}).get("details_complete") is not False
+            and _covered(result)
             and result.get("selection", {}).get("selection_complete") is not False)))
     notice += "已到末尾，本次仅包含续读部分。" if at_end else _MESSAGES[reason]
     if reason in (UNKNOWN, SOURCE_CHANGED, SCOPE_CHANGED, UNAVAILABLE):

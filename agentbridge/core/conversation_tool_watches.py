@@ -22,8 +22,9 @@ _PROPOSAL = dict(type="object", additionalProperties=False, properties={
 
 
 def _tools(create, autonomous=False):
-    changes = {"preview": _PROPOSAL} if create and autonomous else {}
-    choices = dict(changes, proposal=_PROPOSAL) if changes else {}
+    changes = {"preview": dict(_PROPOSAL, description="只看设置效果，不出卡。")} if create and autonomous else {}
+    choices = (dict(proposal=dict(_PROPOSAL, description="准备本人确认卡，默认设置传 {}。确认前不执行。"),
+                    **changes) if changes else {})
     actions = ["pause", "stop"] + (["resume"] if create else []) + (["configure"] if choices else [])
     help_text = (" 可传 preview 仅比较，或传 proposal 交本人确认。Telegram 提醒须从本轮 list 的"
                  " endpointRefs 选择本人端点，空数组仅在工作台查看。" if choices else "")
@@ -40,7 +41,9 @@ def _tools(create, autonomous=False):
               ["watchRef", "action", "expected_version"], watchRef=_REF,
               action=dict(type="string", enum=actions),
               expected_version=dict(type="integer", minimum=1), **choices),
-        *([_tool(CREATE, "对 OA 历史行提议关注。默认每小时、7 天、所有变化、仅工作台，检查可能标为已读。" + help_text,
+        *([_tool(CREATE, "对 OA 历史行提议关注。默认每小时、7 天、所有变化、仅工作台，检查可能标为已读。"
+                 + ("要求设置时用 proposal，另有分析可在出卡后继续。仅比较设置才用 preview。"
+                    "提醒端点仅选 list 提供的 endpointRefs。" if choices else ""),
                  ["rowRef"], rowRef=_REF, **choices)] if create else []),
     ]
 
@@ -90,7 +93,7 @@ def positioned(tool, positions=None):
     if positions is not None:
         fields["displayPosition"]["enum"] = sorted(map(int, positions))
     required = ["displayPosition" if k == "rowRef" else k for k in spec["required"]]
-    return dict(tool, description=tool["description"] + " displayPosition 只传用户所指的上轮实收清单序号，与详情读取顺序无关。",
+    return dict(tool, description=tool["description"] + " 用 displayPosition 直接引用原实收清单，无需重查。详情读取顺序不改变序号。",
                 parameters=dict(spec, required=required, properties=fields))
 
 

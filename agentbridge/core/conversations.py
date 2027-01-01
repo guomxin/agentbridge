@@ -332,11 +332,12 @@ def turn_generation(db, turn, route):
     return member[0]
 
 
-def available(db, cid, routes):
+def available(db, cid, routes, *, group=None):
     # Rotated/re-paired members and missing members that contributed turns in
     # the current epoch still fence the conversation. An offline idle backup
     # member with zero turns in the current epoch does not kill remaining active routes.
-    group = members(db, cid)
+    if group is None:
+        group = members(db, cid)
     if not group:
         return False
     stale = [eid for eid, gen in group.items() if not _matches(routes.get(eid), gen)]
@@ -435,7 +436,7 @@ def view(db, subject, routes, *, service=None, before=None):
     from . import conversation_task_cancellation as cancellation
     from .conversation_directory import display_title
 
-    cache = {"audience":"web"}
+    cache = {"audience": "web", ("web_routes", subject): routes}
     catalog = None
     unified = heads.enabled(db, subject) or (not routes and heads.waiting(db, subject))
     status = heads.selection(db, subject, routes) if unified else cursor(db, subject)
@@ -443,13 +444,18 @@ def view(db, subject, routes, *, service=None, before=None):
         status["active"] = status["activeId"]
     context = earlier = None
     items, messages = [], []
-    for row in db.execute("""SELECT c.*,d.source FROM conversations c
-            JOIN conversation_directory d ON c.id=d.conversation WHERE c.subject=? ORDER BY c.created DESC""", (subject,)):
+    for row in db.execute("""SELECT c.*,d.source,p.choice,
+            (SELECT json_group_object(endpoint,generation) FROM conversation_members
+             WHERE conversation=c.id) AS member_routes
+            FROM conversations c JOIN conversation_directory d ON c.id=d.conversation
+            LEFT JOIN conversation_preferences p ON p.conversation=c.id
+            WHERE c.subject=? ORDER BY c.created DESC""", (subject,)):
         cid = row["id"]
-        valid = available(db, cid, routes)
-        if unified and (not valid or not any(routes.get(e, {}).get("channel") == "web" for e in members(db, cid))):
+        group = json.loads(row["member_routes"])
+        valid = available(db, cid, routes, group=group)
+        if unified and (not valid or not any(routes.get(e, {}).get("channel") == "web" for e in group)):
             continue
-        choice = decisions.preference(db, cid) if valid else None
+        choice = json.loads(row["choice"]) if valid and row["choice"] is not None else None
         labels = {}
         if service and choice and choice.get("skill_id"):
             if catalog is None:
@@ -463,7 +469,7 @@ def view(db, subject, routes, *, service=None, before=None):
             dict(
                 id=cid,
                 title=display_title(db, service, row, cache) if valid else "成员已失效",
-                endpointIds=list(members(db, cid)),
+                endpointIds=list(group),
                 epoch=row["epoch"],
                 available=valid,
                 skillChoice={"unavailable": True} if labels.get("skillInvalid") else choice,
@@ -602,13 +608,20 @@ def view(db, subject, routes, *, service=None, before=None):
                     )
             context = conversation_context.web_view(db, status, subject, cid, row["epoch"], visible,
                                                     before=before, items=manifest)
-    from .conversation_directory import active_entry, capabilities, template
+    from .conversation_directory import active_entry, capabilities, directory as recent_directory, template
     from .conversation_pages import pending as active_turns, surface
     memory = decisions.memory.settings(db,subject)
     pending = memory["writing"] and db.execute("""SELECT 1 FROM conversation_memory_items
               WHERE subject=? AND state='proposed' AND expires>? LIMIT 1""",(subject,time.time())).fetchone()
     approved = set(heads.approved(db, subject, routes)) if unified else set()
+    # Only a verified desktop page with the unified web audience has already
+    # authorized all the sidebar titles. Never carry those proofs across reads.
+    sidebar = {}
+    if unified and surface() != "web" and before is None and capabilities().get("directory"):
+        titles = {(i["id"], i["epoch"]): i["title"] for i in items if i["available"]}
+        sidebar["recentDirectory"] = recent_directory(db, subject, routes, {}, service, projected=titles)
     return dict(
+        **sidebar,
         capabilities={**capabilities(), **({"unified":1} if routes or unified else {})},
         **({"access":status["access"], "epoch":status["epoch"]} if unified else {}),
         **({"activity":status["activity"]} if unified and "activity" in status else {}),

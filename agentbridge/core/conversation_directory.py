@@ -398,7 +398,9 @@ def active_entry(db, subject, cid, routes, items):
     return entry(db, owner(db, subject, routes, item), item["title"])
 
 
-def directory(db, subject, routes, body, service):
+def directory(db, subject, routes, body, service, *, projected=None):
+    if projected is not None and body:
+        raise ValueError("pre-authorized titles apply only to the default first page")
     query, offset = body.get("query", ""), body.get("offset", 0)
     archived = body.get("archived", False)
     include_archived = body.get("includeArchived", False)
@@ -415,7 +417,7 @@ def directory(db, subject, routes, body, service):
         conv.changed()
     query = query.casefold().strip()
     search_all = bool(query) and not archived and (include_archived or scope == "all")
-    cache, result = {"audience": "web"}, []
+    cache, result = {"audience": "web", ("web_routes", subject): routes}, []
     if search_all:
         rows = db.execute(
             """SELECT c.*,d.*,COALESCE((SELECT MAX(created) FROM conversation_turns t
@@ -434,13 +436,27 @@ def directory(db, subject, routes, body, service):
             WHERE subject=? AND archived=? ORDER BY pinned DESC,activity DESC,c.id""",
             (subject, archived),
         )
+    skipped = 0
     for row in rows:
         cid = row["id"]
-        if not conv.available(db, cid, routes) or not any(
-            routes.get(e, {}).get("channel") == "web" for e in conv.members(db, cid)
-        ):
+        if projected is not None:
+            if (cid, row["epoch"]) not in projected:
+                continue
+        else:
+            group = conv.members(db, cid)
+            if not conv.available(db, cid, routes, group=group) or not any(
+                routes.get(e, {}).get("channel") == "web" for e in group
+            ):
+                continue
+        # Unfiltered pages can skip a visible row before re-authorizing its
+        # derived title. A search must still check the exact authorized text.
+        if not query and skipped < offset:
+            skipped += 1
             continue
-        visible_title = display_title(db, service, row, cache)
+        if not query and len(result) == 20:
+            return dict(items=result, more=True, capabilities=capabilities())
+        visible_title = (projected[cid, row["epoch"]] if projected is not None
+                         else display_title(db, service, row, cache))
         hit = None
         if query:
             title_hit = query in visible_title.casefold()
@@ -456,9 +472,14 @@ def directory(db, subject, routes, body, service):
             item_out["matchCount"] = hit["matchCount"]
             item_out["matchRole"] = hit["matchRole"]
             item_out["matchSnippet"] = hit["matchSnippet"]
+        if skipped < offset:
+            skipped += 1
+            continue
         result.append(item_out)
+        if len(result) > 20:
+            break
     return dict(
-        items=result[offset : offset + 20], more=len(result) > offset + 20, capabilities=capabilities()
+        items=result[:20], more=len(result) > 20, capabilities=capabilities()
     )
 
 

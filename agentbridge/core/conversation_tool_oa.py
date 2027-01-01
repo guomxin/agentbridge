@@ -45,7 +45,7 @@ _HINTS = {
     "oa.addressbook.private_contact.get": "按私人目录的 contactRef 核验本人私人联系人。",
     "oa.addressbook.private_contact.search": "仅查本人私人联系人。可用私人组的 groupRef。",
     "oa.document.certificate.search": "按 name、names 或 documents 查询 OA 证照候选。保留歧义和未匹配项，不下载文件。",
-    "oa.meeting_room.availability.list": "查会议室容量、空闲和占用时段内可见的预订人及部门。指定起止时间 YYYY-MM-DD HH:MM，仅查空闲时用 only_available。别名匹配多个候选时请本人选择。",
+    "oa.meeting_room.availability.list": "查会议室容量、空闲、可见预订人和部门。起止时间 YYYY-MM-DD HH:MM，宽泛时段可先查并说明所用范围。仅查空闲用 only_available。别名匹配多个候选时请本人选择。",
     "oa.meeting_room.my_applications.list": "按申请日期、使用日期或审核状态查本人会议室申请。",
     "oa.template.list": "查可用 OA 表单模板，只返回本人有创建权限的模板。",
     "oa.workflow.pending.list": "查本人待办。按列表展示日期筛选，日期依据不足或未取全时不能断言没有匹配项。部分清单不能办理。",
@@ -54,7 +54,7 @@ _HINTS = {
     "oa.workflow.tracked.list": "仅列 OA 内本人跟踪的流程，范围不同于已发和持续关注。",
     "oa.workflow.detail.get": "用原列表 rowRef 读真实详情及正文，continueText 续读同一版本。",
     "oa.workflow.opinions.list": "用原列表 rowRef 读可见处理意见。",
-    "oa.workflow.history.query": "按受理时本地日期查已发或已办历史及状态。coverage 和 delivery 分别表示查询覆盖和交付进度。",
+    "oa.workflow.history.query": "按日期查已发或已办，可按结果行提议关注。只需清单或禁止打开详情时用 list_only=true。默认会补查缺失节点。",
     "oa.workflow.history.next": "按原历史查询本轮最新 cursorRef 继续查询或取下一页。",
     "oa.workflow.state.get": "仅用历史查询中 canCheckState=true 的 rowRef 复核当前状态、节点与办理人。不创建关注。"
 }
@@ -165,13 +165,26 @@ def definitions(service, subject, credential, route):
                 except (PermissionError, KeyError):
                     continue
             description = _LOCAL.get(key) or _HINTS[_READS[key]]
-            if key in _MAY_MARK_READ:
+            if key in {_HISTORY, _NEXT}:
+                description += " 仅查列表全程不进详情，其他模式可能标已读，无需额外确认。"
+            elif key in _MAY_MARK_READ:
                 description += " 直接读取，可能标为已读，无需额外确认。不提交或发送回执。"
             if route.get("autonomy") and key in _DATE_LISTS:
                 description += " 可传 temporal 或 start_date/end_date，多周期可并查。"
             tools.append(dict(name=key, description=description,
                               parameters=_schema(key, types, autonomous=route.get("autonomy"))))
     return tools
+
+
+def list_only_schema(tool):
+    if tool["name"] == _NEXT:
+        return dict(tool, description="仅可继续本轮未打开详情的历史清单。")
+    spec = tool["parameters"]
+    fields = dict(spec["properties"])
+    fields.pop("selection")
+    fields["list_only"] = dict(type="boolean", enum=[True])
+    return dict(tool, description="按日期查本人已发或已办历史清单。必须传 list_only=true，不打开详情，不核验节点。",
+                parameters=dict(spec, properties=fields, required=[*spec["required"], "list_only"]))
 
 
 def pin(service, subject, credential, route):
@@ -218,6 +231,8 @@ def validate(key, args):
     elif key == "oa_meeting_room_my_applications_list":
         _normalize_my_applications_arguments(args)
     elif key == _HISTORY or key in _DATE_LISTS and "temporal" in args:
+        if args.get("list_only") and "selection" in args:
+            raise ValueError
         if {"start_date", "end_date"} & args.keys():
             raise ValueError
         validate_oa_query_temporal(args["temporal"])
@@ -278,13 +293,23 @@ def _arguments(row, state, key, args):
     return data
 
 
+def list_only(state, key, args):
+    if key == _HISTORY:
+        return args.get("list_only") is True and "selection" not in args
+    if key == _NEXT:
+        return results.resolve(state, args["cursorRef"], "cursorRef").get("list_only") is True
+    return False
+
+
 def preflight(service, subject, credential, row, state, key, args):
     validate(key, args)
     limits = state.get("limits", {})
     if ((limits.get("noFetch") and key != _PROGRESS)
-            or (limits.get("previewOnly") and key in _MAY_MARK_READ)
             or ((args.get("readThrough") or "continueOpinions" in args) and not state["route"].get("autonomy"))):
         raise PermissionError
+    if limits.get("previewOnly") and key in _MAY_MARK_READ:
+        if not state["route"].get("autonomy") or not list_only(state, key, args):
+            raise PermissionError
     if state["route"].get("oa") is not True or row["subject"] != subject:
         raise PermissionError
     _authorize(service, subject, credential, {_scope(key)})

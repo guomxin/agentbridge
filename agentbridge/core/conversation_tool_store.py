@@ -414,7 +414,7 @@ def _closing_oa(service, cur, record, identity, name, stamp, expected):
             service.sessions.find(user_subject=cur["subject"], system_id=name)["state"] == "expired")
 
 
-def permitted(db, service, cur, options, proofs, *, strict=False):
+def permitted(db, service, cur, options, proofs, *, strict=False, web_routes=None):
     tid = cur["id"]
     record = run(db, tid)
     if record is None:
@@ -439,7 +439,8 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
                 return False
         from . import conversations as conv
         subject = cur["subject"]
-        route = conv.endpoints(db, subject).get(cur["endpoint"])
+        routes = web_routes if web_routes is not None and not strict else conv.endpoints(db, subject)
+        route = routes.get(cur["endpoint"])
         binding = db.execute("SELECT generation FROM conversation_turn_bindings WHERE turn=?", (tid,)).fetchone()
         if not route or not binding or not conv._matches(route, binding[0]):
             return False
@@ -458,9 +459,13 @@ def permitted(db, service, cur, options, proofs, *, strict=False):
             from .conversation_tool_continuation import result_text_permitted
             if not result_text_permitted(db, service, cur, options["resultSource"], identity, strict=strict):
                 return False
-        stamps = service.skill_catalog_stamps(subject)
+        from .skill_catalog_version import permission_version
+        # Older receipts may bind the whole catalog. Only materialize it
+        # when the live permission digest alone cannot prove this receipt.
+        stamps = (None if options["toolStamp"] == catalog.digest(permission_version(service, subject))
+                  else service.skill_catalog_stamps(subject))
         dynamic = multi and cur["state"] == "answered" and "historyGrantRevision" in options
-        if (options["toolStamp"] != catalog.digest(stamps)
+        if (stamps is not None and options["toolStamp"] != catalog.digest(stamps)
                 and options["toolStamp"] != catalog.digest(stamps["permissionVersion"])):
             if not strict and cur["state"] == "answered" and _is_tool_free_answered(db, tid, record) and service.user_grants.get(subject):
                 return True

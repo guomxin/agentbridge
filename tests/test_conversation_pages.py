@@ -37,6 +37,8 @@ def test_pages_bind_accepted_turns_to_session(gateway):
     with pytest.raises(WorkspaceConflictError):
         read(a, "page")
     va, vb = read(a, "page", headProtocol=1), read(b, "page", headProtocol=1)
+    assert va["recentDirectory"] == read(a, "directory", desktop=1)
+    assert vb["recentDirectory"] == read(b, "directory", desktop=1)
     assert va["activeId"] == vb["activeId"] == initial["activeId"]
     assert va["revision"] == vb["revision"] > initial["revision"]
     with pytest.raises(WorkspaceConflictError):

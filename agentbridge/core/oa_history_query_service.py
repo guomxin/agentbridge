@@ -54,6 +54,7 @@ def history_query_capability_specs() -> list[CapabilitySpec]:
                 "properties": {"collection": {"type": "string", "enum": ["done", "sent"]},
                     "temporal": oa_query_temporal_schema(), "keyword": {"type": "string", "maxLength": 200},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "list_only": {"type": "boolean", "description": "只查列表，不打开详情补查节点，不能同时传 selection。"},
                     "selection": history_selection_schema()},
                 "required": ["collection", "temporal"]}, **base),
         CapabilitySpec(name=NEXT_CAPABILITY,
@@ -90,7 +91,10 @@ class OaHistoryQueryService:
         self.target_ref_factory = target_ref_factory
 
     def query(self, *, user_subject, session_id, principal_ref, adapter, worker, acquire_worker=None,
-              collection, temporal, accepted_at, keyword=None, limit=50, selection=None, pi_task_id=None):
+              collection, temporal, accepted_at, keyword=None, limit=50, selection=None, pi_task_id=None,
+              list_only=False):
+        if type(list_only) is not bool or (list_only and selection is not None):
+            raise OaHistoryQueryError("OA_HISTORY_QUERY_INVALID", "仅查列表时不能核验最新事项。")
         if collection not in {"done", "sent"} or type(limit) is not int or not 1 <= limit <= 50:
             raise OaHistoryQueryError("OA_HISTORY_QUERY_INVALID", "查询集合或结果分页大小不合法。")
         if keyword is not None and (not isinstance(keyword, str) or len(keyword) > 200):
@@ -99,6 +103,8 @@ class OaHistoryQueryService:
             default_date_basis="processed_at" if collection == "done" else "initiated_at",
             supported_date_bases=("processed_at", "initiated_at") if collection == "done" else ("initiated_at",))
         query = {"collection": collection, "temporal": normalized, "keyword": (keyword or "").strip(), "limit": limit}
+        if list_only:
+            query["list_only"] = True
         if pi_task_id is not None:
             query["pi_task_id"] = pi_task_id
         data = {"rows": [], "seen_ids": [], "next_page": 1, "metadata": None,
@@ -137,7 +143,7 @@ class OaHistoryQueryService:
             worker = acquire_worker()
         data = deepcopy(record["state_data"])
         started = self.monotonic()
-        budget = {"source": 0, "details": 0,
+        budget = {"source": 0, "details": 0, "initial_count": data["scanned_count"],
             "deadline": started + min(self.limits.call_seconds,
                 max(0, self.limits.total_seconds - record["execution_seconds"]))}
         state = record["state"]
@@ -146,7 +152,12 @@ class OaHistoryQueryService:
                 if state == "scan":
                     self._scan(record, data, budget, adapter, worker)
                     state = "details"
-                if state == "details":
+                if state == "details" and record["query"].get("list_only") is True:
+                    # Bound to the original query for all scan and delivery pages.
+                    # Never enter either of the two detail readers on this path.
+                    state = "complete"
+                    data["completion_reason"] = "list_only"
+                elif state == "details":
                     if "selection" in record["query"]:
                         self._selection_details(record, data, budget, adapter, worker)
                     else:
@@ -196,6 +207,10 @@ class OaHistoryQueryService:
         if record["scanned_count"] + budget["source"] + expected > self.limits.total_rows:
             raise _Partial("source_row_budget")
         if budget["source"] + expected > self.limits.call_rows:
+            if budget["initial_count"] == data["scanned_count"]:
+                # This call only re-read the frozen anchors. Another identical
+                # cursor cannot make progress within this per-call budget.
+                raise _Partial("source_row_budget")
             raise _Pause()
         try:
             reader = self.read_page
@@ -440,6 +455,10 @@ class OaHistoryQueryService:
         selected = record["query"].get("selection")
         details_complete = (data["selection"]["complete"] if selected else data["details_index"] == len(data["rows"])) and not data["details_failed"]
         complete = data["scan_complete"] and details_complete and record["state"] == "complete"
+        list_only = record["query"].get("list_only") is True
+        if list_only:
+            complete = data["scan_complete"] and record["state"] == "complete"
+            details_complete = False
         envelope = {"schema_version": "agentbridge.oa_history_query.v1", "query_id": record["query_id"],
             "expires_at":record.get('expires_at'),
             "collection": record["query"]["collection"], "state": "scanning" if record["state"] == "scan" else record["state"],
@@ -450,6 +469,8 @@ class OaHistoryQueryService:
             "coverage": {"status": "complete" if complete else "partial",
                 "completionReason": data["completion_reason"] or "query_in_progress",
                 "scan_complete": data["scan_complete"], "details_complete": details_complete}}
+        if list_only:
+            envelope["coverage"]["details_scope"] = "list_only"
         if selected:
             envelope["coverage"]["details_scope"] = "selection_candidates"
             envelope["selection"] = {**selected, "date_basis": record["query"]["temporal"]["dateBasis"],

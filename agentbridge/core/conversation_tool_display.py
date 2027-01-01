@@ -75,11 +75,14 @@ def fields(key):
         return {"display": dict(type="string", enum=["card"], description="出卡即结束本轮")}
     if key not in LAYOUTS and key != "read_result":
         return {}
-    spec = {"display": dict(type="string", enum=["list"], description="单清单固定表格终答，合答或定制请省略")}
+    spec = {"display": dict(type="string", enum=["list"], description="仅单表终答时用")}
+    if key in {DATABASE, catalog.CATALOG, catalog.DETAIL}:
+        spec["display"] = dict(type="string", enum=["data", "list"], description=(
+            "默认 data 可继续。仅用目录终答选 list。"))
     if key == "read_result" or key in HISTORY:
         spec["positions"] = dict(type="array", items=dict(type="integer", minimum=1),
                                  uniqueItems=True, minItems=1, maxItems=100,
-                                 description="与 display=list 一起使用，按所给顺序展示源结果行号，从 1 开始")
+                                 description="display=list 展示顺序，源行号从 1 起")
     return spec
 
 
@@ -207,14 +210,17 @@ def _scope(key, result, rows, *, selected=False):
         # Neither a scan in progress nor the last slice of a longer list proves order.
         delivery = result.get("delivery", {})
         coverage = result.get("coverage", {})
+        list_only = coverage.get("details_scope") == "list_only" and result.get("mayMarkRead") is False
         if (result.get("state") != "complete" or coverage.get("status") != "complete"
-                or coverage.get("scan_complete") is not True or coverage.get("details_complete") is not True
+                or coverage.get("scan_complete") is not True or not list_only and coverage.get("details_complete") is not True
                 or delivery.get("offset") != 0 or delivery.get("complete") is not True
                 or result.get("has_more") is not False or result.get("cursorRef") or result.get("truncated")
                 or result.get("total") != n or result.get("selection", {}).get("selection_complete") is False
                 or any(not row.get("rowRef") or not row.get("title") for row in rows)):
             return
         name = {"sent": "已发", "done": "已办"}[result["collection"]]
+        if list_only:
+            name += "（仅列表，未核验详情）"
         dates = result.get("temporal", {}).get("absoluteRange", {})
         period = " 至 ".join(filter(None, (_cell(dates, k) for k in ("start", "end"))))
         return " · ".join(filter(None, (name, period)))

@@ -113,8 +113,9 @@ def definitions(service, subject, credential, route):
     if reports.EXPORT in names:
         description += reports.GUIDE
     return [
-        dict(name=CATALOG, description="用空参数 {} 列出获准数据库，按 next_after_source_id 续页。"
-             "已知 source_id 和 capability 可直接查看单项参数。勿用库名或空字符串作为 source_id。" + PERSON_SCOPE,
+        dict(name=CATALOG, description="查询库内数据时先用 {} 取有权来源和参数，再用 database_execute 查数据。"
+             "目录没有业务数据。续页传 next_after_source_id 的值到 after_source_id。"
+             "查看单项参数须同时传 source_id 和 capability，库名不能当作 id。" + PERSON_SCOPE,
              parameters=dict(type="object", properties={**fields, "after_source_id": _SOURCE},
                              required=[], additionalProperties=False)),
         dict(name=EXECUTE, description=description,

@@ -85,6 +85,9 @@ def _pending_prepare_keys(state, visible):
     from . import conversation_tool_prepare as prepare
     pending = state.get("private", {}).get("resume", {}).get("oa", {}).get("pending", {})
     found = set()
+    batch = prepare.KEYS.get(prepare.BATCH)
+    if pending and batch in visible:
+        found.add(batch)
     for source in pending.values():
         items = (source.get("original") or {}).get("items") or []
         for item in items:
@@ -425,20 +428,22 @@ def _initial_catalog(view, budget, *, pin=()):
             view["system"] += index
 
 
-def start(db, service, claim, history, notes, *, on_history_fit=None):
+def start(db, service, claim, history, notes, *, on_history_fit=None, initial_tools=None):
     from . import conversation_tool_materials as materials
     row = claim.row
     subject, route, token = row["subject"], row["tool_route"], row["tool_token"]
     catalog.verify(service, subject, row["tool_host"], token)
     options = row.get("context", {}).get("options", {})
     limits = options.get("turnLimits", {})
-    tools = catalog.definitions(service, subject, token, route, limits=limits)
+    # The history audience and the model use the same catalog only on an
+    # unrestricted open in this transaction. Always rebuild on later checks.
+    tools = (initial_tools if initial_tools is not None and not limits
+             else catalog.definitions(service, subject, token, route, limits=limits))
     audience = (row.get("tool_history") if route.get("autonomy") else None) or catalog.audience(
         service, token, tools, route, claim.message)
     if not receipts.can_receive(db, row["id"], audience):
         raise PermissionError
-    stamps = service.skill_catalog_stamps(subject)
-    stamp = catalog.digest(stamps["permissionVersion"] if route.get("autonomy") else stamps)
+    stamp = catalog.digest(catalog.version(service, subject, route))
     private = materials.native(db, service, row, limits, tools) if route.get("autonomy") else {}
     target = options.get("confirmedItem")
     if target:
@@ -495,11 +500,16 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
         if not target:
             view["system"] += ("\n可直接从授权内部系统的结果归纳检索词去查另一系统，自行核对关联和证据。"
                                "resultRef 可用于复查和本地分析。用 list_results 找回移出窗口的结果。"
-                               "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。")
+                               "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。"
+                               "已有满足要求的结果先复用。查全量时不添加筛选，明确禁止回源或撤权的范围不换渠道重试。")
             view["system"] += ("\n只需原样列清单时可在查询中传 display=list，直接以固定表格结束本轮，无法再写答复。"
                                "用户指定格式、列、措辞或要求附言，或还要比较、筛选、解释、办理时，省略 display，取结果后自行完成。"
+                               "查库内数据或使用助手方法时，目录只作中间结果，省略 display。"
                                "可用 read_result 按原行号 positions 排序后直接展示。"
                                "已展示清单按 displayPosition 定位，复用原引用。仅标已读的授权阅读无需另行确认。")
+            if catalog.CATALOG in state["index"] and "search_context" in state["index"] and not limits.get("noFetch"):
+                view["system"] += ("\n专业分析或复盘时，先核对本人可用的助手方法，按需用 search_context(kind=method) 读取匹配规范。"
+                                   "尊重本人禁用和选定的助手。方法不提供数据或权限，未读取不得声称已采用。")
             if route.get("trustedPrepare") or route.get("planManage") or route.get("authoringManage"):
                 view["system"] += ("\n明确要求办理且对象可证时直接准备，勿先预览或重查清单。"
                                    "只需本人核对时各项均用 display=card，全部出卡即结束。需继续分析时省略 display。"

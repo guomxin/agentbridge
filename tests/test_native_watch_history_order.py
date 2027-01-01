@@ -49,11 +49,15 @@ def history(lab, monkeypatch):
                 assert args["collection"] == case.collection
                 record.update(query_id="fixture-history", state="complete",
                               query=dict(collection=case.collection, temporal=args["temporal"], limit=50))
+                if args.get("list_only"):
+                    record["query"]["list_only"] = True
             else:
                 assert args["cursor"] == "fixture-cursor"
             if case.scan and key.endswith(".query"):
                 result = dict(collection=case.collection, query_id=record["query_id"], has_more=True, state="scanning",
                               items=[], next_cursor="fixture-cursor", coverage=dict(status="partial", scan_complete=False))
+                if record["query"].get("list_only"):
+                    result["coverage"]["details_scope"] = "list_only"
             else:
                 rows = []
                 for i in case.order:
@@ -99,6 +103,28 @@ def _display(case, *, positions=(2, 1, 3), shown=True):
     assert not client.rows("SELECT 1 FROM conversation_actions")
     # The upstream order changes. Live position two would now point to a different same-title item.
     case.order[:] = [3, 2, 1]
+
+
+@pytest.mark.parametrize("scan", [False, True])
+def test_preview_history_preserves_list_scope_and_order_without_opening_details(history, scan):
+    client = history.client
+    history.scan = scan
+    view = client.open("只查流程清单", turn_limits={"previewOnly": True})["toolSession"]
+    tools = {t["name"]: t["parameters"] for t in view["tools"]}
+    assert "list_only" in tools[HISTORY]["required"] and "selection" not in tools[HISTORY]["properties"]
+    assert {DETAIL, STATE, OPINIONS}.isdisjoint(tools)
+    key = HISTORY
+    args = dict(collection="sent", temporal=dict(kind="previous_calendar_month"), list_only=True)
+    if scan:
+        page, = client.call((key, args))
+        assert page["result"]["mayMarkRead"] is False
+        key, args = NEXT, dict(cursorRef=page["result"]["cursorRef"])
+    text = direct(history.lab, client.op, client.reply, key, dict(args, positions=[2, 1, 3]))
+    assert "仅列表，未核验详情" in text
+    assert text.index("2026-11-02") < text.index("2026-11-01")
+    assert history.calls[0][1]["list_only"] is True
+    assert len(history.calls) == 1 + int(scan) and not history.lab.observe.called
+    assert not client.rows("SELECT 1 FROM conversation_actions")
 
 
 def _shown(case, **limits):
@@ -279,7 +305,9 @@ def test_history_watch_local_preview_is_read_only(history, restricted):
     ref = _shown(history, **({"previewOnly": True} if restricted else {}))[2]
     if restricted:
         menu = {t["name"]: t["parameters"]["properties"] for t in client.reply["toolSession"]["tools"]}
-        assert not {DETAIL, OPINIONS, STATE, HISTORY, NEXT}.intersection(menu)
+        assert not {DETAIL, OPINIONS, STATE}.intersection(menu)
+        assert menu[HISTORY]["list_only"]["enum"] == [True] and "selection" not in menu[HISTORY]
+        assert "cursorRef" in menu[NEXT]
         assert "proposal" not in menu[CREATE]
     proposed, = client.call((CREATE, dict(displayPosition=2, preview=PROPOSAL)))
     preview = proposed["result"]["preview"]

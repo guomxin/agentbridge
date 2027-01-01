@@ -7,6 +7,7 @@ import re
 from . import conversation_skills as skills, conversation_tasks as tasks
 from . import conversation_tool_resources as resources
 from .chat_mirror import public_mirror_text
+from .user_grants import UserGrants
 
 NAVIGATION = {"discover", "describe", "read_result"}
 
@@ -353,6 +354,8 @@ def _available(key, limits):
         if key in {"agentbridge_task_plan_prepare", "agentbridge_task_plan_selection_prepare"}:
             return False
         if local or preview:
+            if preview and not local and key in {oa._HISTORY, oa._NEXT}:
+                return True  # list_only_schema plus the sealed cursor check in preflight
             if key in {"agentbridge_task_cancel", "agentbridge_task_plan_cancel"}:
                 return False
             if key in oa._MAY_MARK_READ or key.endswith("_session_status"):
@@ -364,7 +367,46 @@ def _available(key, limits):
     return True
 
 
+class _CatalogGrants(UserGrants):
+    """Reuse the grant rules, with one subject and no writable store."""
+
+    def __init__(self, grants, subject):
+        self._subject = subject
+        self._grant = grants.get(subject)
+
+    def get(self, subject):
+        if subject != self._subject:
+            raise PermissionError
+        return self._grant
+
+
+class _CatalogAccess:
+    """One synchronous schema build. Never returned to preflight or execution."""
+
+    def __init__(self, service, subject, credential):
+        self._service = service
+        self._credential = credential
+        self._identities = {}
+        grants = getattr(service, "user_grants", None)
+        self.user_grants = _CatalogGrants(grants, subject) if type(grants) is UserGrants else grants
+
+    def __getattr__(self, name):
+        return getattr(self._service, name)
+
+    def _task_plan_authority_resolver(self, credential, scopes):
+        if credential != self._credential:
+            raise PermissionError
+        key = frozenset(scopes)
+        if key not in self._identities:
+            resolver = self._service._task_plan_authority_resolver
+            if not callable(resolver):
+                raise PermissionError
+            self._identities[key] = resolver(credential, scopes)
+        return self._identities[key]
+
+
 def definitions(service, subject, token, route, *, limits=None):
+    service = _CatalogAccess(service, subject, token)
     limits = limits or {}
     if limits.get("previewOnly") or limits.get("noFetch") or limits.get("noSend"):
         route = dict(route, files=False, reports=bool(route.get("reports") and not (
@@ -380,7 +422,7 @@ def definitions(service, subject, token, route, *, limits=None):
             if tool["name"] in (CATALOG, DETAIL):
                 spec = tools[i] = deepcopy(tool)
                 spec["parameters"]["properties"]["source_id"] = _TEXT
-                spec["description"] += ("可按有权来源筛选。" if tool["name"] == CATALOG else
+                spec["description"] += ("可按有权来源筛选。按 id 和模式用 search_context(kind=method) 读取规范。" if tool["name"] == CATALOG else
                                         "用 display=list 列出该助手可选来源，按原题继续时用 search_context 的 source_id 或 displayPosition。")
     if route.get("yuque") and not limits.get("noFetch"):
         from . import conversation_tool_yuque
@@ -390,6 +432,12 @@ def definitions(service, subject, token, route, *, limits=None):
             continue
         if route.get(name) or name == "smartlight" and route.get("taihua"):
             for tool in _adapter(name).definitions(service, subject, token, route):
+                if name == "oa" and limits.get("previewOnly"):
+                    from . import conversation_tool_oa as oa
+                    if tool["name"] in {oa._HISTORY, oa._NEXT}:
+                        if not route.get("autonomy"):
+                            continue
+                        tool = oa.list_only_schema(tool)
                 if not route.get(domain(tool["name"])):
                     raise PermissionError
                 if name == "database" and limits.get("noFetch"):
@@ -547,13 +595,19 @@ def free_sql_listing(key, output):
                for cap in source["capabilities"])
 
 
+def version(service, subject, route):
+    if not route.get("autonomy"):
+        return service.skill_catalog_stamps(subject)
+    from .skill_catalog_version import permission_version
+    return permission_version(service, subject)
+
+
 def revision(service, subject, token, route, tools):
     # The same schema can describe two different databases. Bind the initial
     # catalog to the actual sources and grant revisions, even before discovery.
     # Native methods have individual version proofs. Other owners' catalog edits
     # must not invalidate an unchanged function snapshot.
-    stamps = service.skill_catalog_stamps(subject)
-    parts = [stamps["permissionVersion"] if route.get("autonomy") else stamps, tools]
+    parts = [version(service, subject, route), tools]
     if any(t["name"] == "database_execute" for t in tools):
         parts.append(_adapter("database").pin(service, subject, token, route))
     return digest(parts)

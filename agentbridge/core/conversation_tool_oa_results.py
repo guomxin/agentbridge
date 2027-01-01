@@ -198,7 +198,11 @@ def _workflow_list(state, key, args, data, raw, task):
     if collection != expected or collection not in {"sent", "pending", "tracked", "done"}:
         raise PermissionError
     if key.startswith("oa_workflow_history_"):
-        public["mayMarkRead"] = True
+        scope = previous if key == "oa_workflow_history_next" else data
+        list_only = scope.get("list_only") is True
+        if list_only != (public.get("coverage", {}).get("details_scope") == "list_only"):
+            raise PermissionError
+        public["mayMarkRead"] = not list_only
         temporal = raw.get("temporal") or {}
         public["temporal"] = {**_project(temporal, "dateBasis acceptedAt timeZone bounds"),
             "absoluteRange": _project(temporal.get("absoluteRange", {}), "start end")}
@@ -209,13 +213,12 @@ def _workflow_list(state, key, args, data, raw, task):
                 public[field] = _project(raw[field], keys)
         if raw.get("has_more") is True and raw.get("next_cursor"):
             # Carry the original scope into the next page without exposing the cursor.
-            scope = previous if key == "oa_workflow_history_next" else data
             dates = scope.get("temporal", {})
             if "date_basis" in dates:
                 dates = dict(dateBasis=dates["date_basis"], absoluteRange=_project(dates, "start end"))
             delivery = public.get("delivery", {})
             public["cursorRef"] = _issue(state, "cursorRef", cursor=raw["next_cursor"],
-                collection=collection, query_id=raw["query_id"], task=task, **_project(scope, "keyword limit"),
+                collection=collection, query_id=raw["query_id"], task=task, **_project(scope, "keyword limit list_only"),
                 temporal=public["temporal"] if public["temporal"]["absoluteRange"] else dates,
                 selection=public.get("selection", scope.get("selection", {})), delivery=delivery,
                 nextOffset=delivery.get("offset", 0) + len(raw["items"]))

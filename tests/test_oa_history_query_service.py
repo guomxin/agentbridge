@@ -70,6 +70,39 @@ class OaHistoryQueryServiceTests(unittest.TestCase):
             rows.extend(response["items"])
         return responses, rows
 
+    def test_list_only_survives_scan_and_delivery_cursors_without_detail_reads(self):
+        self.rows = [row(i, ended=False) for i in range(155)]
+        self.service.limits = QueryLimits(call_rows=150)
+        first = self.query(list_only=True, limit=7)
+        self.assertEqual(first["state"], "scanning")
+        pages, delivered = self.exhaust(first)
+        self.assertEqual(len(delivered), 155)
+        self.assertEqual(self.details, [])
+        self.assertEqual(pages[-1]["coverage"]["status"], "complete")
+        for page in pages:
+            self.assertEqual(page["coverage"]["details_scope"], "list_only")
+            self.assertFalse(page["coverage"]["details_complete"])
+            self.assertEqual(page["progress"]["details_checked"], 0)
+        self.assertTrue(all("current_nodes" in r["unavailable_fields"] for r in delivered))
+        self.assertEqual(self.next(first["next_cursor"]), pages[1])
+        self.assertEqual(self.details, [])
+
+    def test_anchor_budget_cannot_produce_unbounded_scan_cursors(self):
+        self.rows = [row(i, ended=False) for i in range(55)]
+        self.service.limits = QueryLimits(call_rows=50)
+        page = self.next(self.query(list_only=True)["next_cursor"])
+        self.assertEqual(page["state"], "partial")
+        self.assertEqual(page["coverage"]["completionReason"], "source_row_budget")
+        self.assertFalse(page["coverage"]["scan_complete"])
+        self.assertEqual(self.details, [])
+
+    def test_list_only_does_not_silently_downgrade_verified_selection(self):
+        for args in (dict(list_only=1), dict(list_only="true"),
+                     dict(list_only=True, selection=dict(kind="latest", count=1, workflow_state="all"))):
+            with self.assertRaises(OaHistoryQueryError):
+                self.query(**args)
+        self.assertEqual(self.pages, [])
+
     def test_full_source_over_1000_and_results_over_200_are_delivered_without_truncation(self):
         self.rows = [row(i, title=f"业务结算单-{i}" if i % 2 else f"其他-{i}") for i in range(1200)]
         initial = self.query(keyword="业务结算单", limit=50)

@@ -98,20 +98,26 @@ test("directory navigate guards unsaved views via switchView, toggles batch mana
       messages:[],
     },
   };
-  let allowSwitch = false, switched = 0, selected = 0;
+  let allowSwitch = false, switched = 0, selected = 0, reads = 0;
+  const firstPage = {items:[{id:"c1", epoch:1, title:"主会话", activity:1700000000, pinned:false, archived:false}], more:false};
   const dir = createDirectory({
     document, $, state, getScope: () => scope,
     turn: {hasDraft:() => false, saveDraft:() => null, restoreDraft() {}, locate:async () => {}},
     toast() {}, reload: async () => {}, restoreComposer() {}, sync() {}, change: async () => {}, refresh: async () => {},
     confirm: () => true,
     switchView: async view => { assert.equal(view, "chat"); switched++; return allowSwitch; },
-    api: async () => ({items:[{id:"c1", epoch:1, title:"主会话", activity:1700000000, pinned:false, archived:false}], more:false}),
+    api: async () => { reads++; return firstPage; },
     request: async () => { selected++; return state.conversation; },
   });
   const origAdd = globalThis.addEventListener;
   globalThis.addEventListener = () => {};
   try { dir.bind(); } finally { globalThis.addEventListener = origAdd; }
+  state.conversation.recentDirectory = firstPage;
+  dir.update();
+  assert.equal(reads, 0);
+  assert.equal($("#thread-list").children.length, 1);
   await dir.read();
+  assert.equal(reads, 1);
   // Mobile drawer open / close toggles attributes cleanly.
   $("#thread-drawer-open").onclick();
   assert.equal(rail.dataset.drawerOpen, "true");

@@ -40,7 +40,7 @@ _HINTS = {
     "smartlight.rtu.leakage_alarm.analysis": "分析 RTU 支路漏电告警，含电流、门限与分支排行。",
     "smartlight.rtu.leakage_alarm.list": "分页查 RTU 支路漏电告警、支路电流和门限。",
     "smartlight.rtu.off_hours_current.list": "查非亮灯时段支路电流和策略窗口。起止时间成对，最多 7 天。",
-    "smartlight.rtu.status.list": "按关键词、工区、分组、型号或在线状态分页查 RTU，获取设备编号。",
+    "smartlight.rtu.status.list": "分页查 RTU 和设备编号。查全量仅传分页，不传关键词、工区、分组、型号或在线状态。",
     "smartlight.rtu.survey.records": "按已知 rtu_id 或 rtu_keyword 查电测。多候选需确认。起止时间成对，最多 7 天。",
     "smartlight.runtime.overview": "查照明运行快照，RTU 和单灯的在线、开关数不能当作资产总数。",
     "smartlight.system.overview": "查智慧照明资产概览，区分灯杆可检索数与地图明细数。",

@@ -333,7 +333,11 @@ def _preview_page(client, monkeypatch):
     opened = client.open("核对只读计划的编译结果，不启动。", turn_limits={"previewOnly": True})
     visible = {t["name"] for t in opened["toolSession"]["tools"]}
     assert {plans.CATALOG, plans.PREVIEW} <= visible and not visible & plans.SINGLE_ONLY
-    assert "oa_workflow_history_query" not in visible
+    for tool in opened["toolSession"]["tools"]:
+        if tool["name"] == "oa_workflow_history_query":
+            assert "list_only" in tool["parameters"]["required"]
+            assert tool["parameters"]["properties"]["list_only"]["enum"] == [True]
+            assert "selection" not in tool["parameters"]["properties"]
     spec = next(t["parameters"] for t in opened["toolSession"]["tools"] if t["name"] == plans.PREVIEW)
     for window in (spec["properties"]["constraints"], spec["properties"]["windows"]["items"]):
         assert window["required"] == ["temporal"]

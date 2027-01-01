@@ -16,7 +16,9 @@ def instance_key(host, instance):
 def endpoint_instances(db, user_subject):
     endpoints = db.execute("SELECT * FROM client_endpoints WHERE user_subject=? AND state='active'",
                            (user_subject,)).fetchall()
-    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    tables = {row[0] for row in db.execute("""SELECT name FROM sqlite_master WHERE type='table'
+        AND name IN ('workspace_accounts','workspace_host_bindings','agent_host_registrations',
+                     'workspace_telegram_pilot_links','mcp_identity_tokens')""")}
     bindings = {}
     known = defaultdict(set)
     directory = {}

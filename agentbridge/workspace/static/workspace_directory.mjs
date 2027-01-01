@@ -186,7 +186,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
     $("#thread-batch").hidden=!checks.size;
     $("#thread-batch").textContent=(archived?"恢复":"归档")+"所选 ("+checks.size+")";
   }
-  async function read() {
+  async function read(firstPage) {
     const view=state.conversation;
     if (!view?.capabilities?.directory || state.conversationBlocked) return;
     const id=++serial;
@@ -196,7 +196,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
     try {
       const payload={action:"directory",query:query.value,archived,offset};
       if (includeArchived) payload.includeArchived=true;
-      const result=await post(payload);
+      const result=firstPage && !archived && !offset && !activeQuery ? firstPage : await post(payload);
       if (id!==serial) return;
       if (offset && !result.items.length) {offset=0; return read();}
       rail.hidden=false;
@@ -324,12 +324,16 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
     if (!account && state.account) account=state.account;
     pruneStaleDrafts(view);
     renderDraftsBar();
+    // Consume only on adoption of this server view. Explicit refreshes,
+    // archive navigation and search always request their own page.
+    const firstPage=view.recentDirectory;
+    delete view.recentDirectory;
     const next=JSON.stringify([view.activeId,view.activeDirectory?.revision,view.activeDirectory?.titleRevision,view.activeDirectory?.syncRevision,host(),view.endpoints.map(e=>e.paused),view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
     if (stamp!==next) {
       stamp=next;
       // Browser history is not a cursor. A reload or Back must never select
       // an old topic on every other device.
-      void read();
+      void read(firstPage);
     }
   }
   function storagePrefix() {

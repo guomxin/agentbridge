@@ -336,8 +336,13 @@ def test_mark_read_limits_hold_for_valid_original_row_even_with_explicit_words(s
     ref = source["items"][1]["rowRef"]
     op, view = setup.start(LAST, "查看第二项全文和意见，我同意标为已读", turn_limits={limit: True})
     names = {entry["name"] for entry in view["toolSession"]["tools"]}
-    assert not names.intersection({"oa_workflow_detail_get", "oa_workflow_opinions_list",
-                                   "oa_workflow_history_query", "oa_workflow_history_next", "oa_workflow_state_get"})
+    assert not names.intersection({"oa_workflow_detail_get", "oa_workflow_opinions_list", "oa_workflow_state_get"})
+    if limit == "noFetch":
+        assert not names.intersection({"oa_workflow_history_query", "oa_workflow_history_next"})
+    else:
+        query = next(t for t in view["toolSession"]["tools"] if t["name"] == "oa_workflow_history_query")
+        assert "list_only" in query["parameters"]["required"]
+        assert query["parameters"]["properties"]["list_only"]["enum"] == [True]
     with patch.object(setup.service, "invoke") as downstream:
         calls = [dict(key=key, nativeId=uuid4().hex, callId=uuid4().hex, args=args) for key, args in (
             ("oa_workflow_detail_get", dict(rowRef=ref, readThrough=True)),
