@@ -154,8 +154,18 @@ def _propose(case, ref):
 def test_previously_sealed_watch_rechecks_the_entire_authorized_catalog(history, monkeypatch, drift):
     from agentbridge.core import conversation_watch_compat as compat
     definitions = catalog.definitions
+
+    def predecessor(*args, **kwargs):
+        tools = compat._previous(definitions(*args, **kwargs))
+        discovery = next(t for t in tools if t["name"] == "discover")
+        # Match the actual paginated receipt, independently of the projection.
+        assert discovery["description"] == (
+            "遍历本轮授权函数，可按域或关键词筛选。先发现，再用 describe 加载所需函数。保持筛选条件，使用 nextOffset 翻页。"
+        )
+        return tools
+
     with monkeypatch.context() as old:
-        old.setattr(catalog, "definitions", lambda *a, **kw: compat._previous(definitions(*a, **kw)))
+        old.setattr(catalog, "definitions", predecessor)
         _display(history)
         body = _propose(history, _shown(history)[2])
     if drift == "grant":

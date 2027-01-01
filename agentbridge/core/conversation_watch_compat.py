@@ -12,8 +12,8 @@ from . import conversation_tool_watches as watches
 # Current and previous descriptions. A later edit does not match this transition.
 _HINTS = {
     "discover": (
-        "查本轮授权函数。域内按空白分词，任一词命中即可。未加载的函数用 describe 加载。",
-        "遍历本轮授权函数，可按域或关键词筛选。先发现，再用 describe 加载所需函数。",
+        "查本轮授权函数。域内按空白分词，任一词命中即可。未加载的函数用 describe 加载。保持筛选条件，使用 nextOffset 翻页。",
+        "遍历本轮授权函数，可按域或关键词筛选。先发现，再用 describe 加载所需函数。保持筛选条件，使用 nextOffset 翻页。",
     ),
     "agentbridge_server_profile": (
         "只回答有哪些业务域。不列具体能力，不校验单项权限，查询数据无需先调用。",
