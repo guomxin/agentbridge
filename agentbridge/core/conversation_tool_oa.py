@@ -49,14 +49,14 @@ _HINTS = {
     "oa.meeting_room.my_applications.list": "按申请日期、使用日期或审核状态查本人会议室申请。",
     "oa.template.list": "查可用 OA 表单模板，只返回本人有创建权限的模板。",
     "oa.workflow.pending.list": "查本人待办。按列表展示日期筛选，日期依据不足或未取全时不能断言没有匹配项。部分清单不能办理。",
-    "oa.workflow.sent.list": "按发起日期查本人已发流程。按 coverage 说明范围，列表状态不等于已核验当前节点。",
+    "oa.workflow.sent.list": "按发起日期查本人已发。coverage 表示范围。列表行不能复核当前节点，核验状态用历史查询。",
     "oa.workflow.done.list": "按本人处理日期查已办流程，按 coverage 说明范围。",
-    "oa.workflow.tracked.list": "查本人跟踪的流程。",
+    "oa.workflow.tracked.list": "仅列 OA 内本人跟踪的流程，范围不同于已发和持续关注。",
     "oa.workflow.detail.get": "用原列表 rowRef 读真实详情及正文，continueText 续读同一版本。",
     "oa.workflow.opinions.list": "用原列表 rowRef 读可见处理意见。",
     "oa.workflow.history.query": "按受理时本地日期查已发或已办历史及状态。coverage 和 delivery 分别表示查询覆盖和交付进度。",
     "oa.workflow.history.next": "按原历史查询本轮最新 cursorRef 继续查询或取下一页。",
-    "oa.workflow.state.get": "用历史查询中可查状态的 rowRef 复核当前状态、节点与办理人。不创建关注。",
+    "oa.workflow.state.get": "仅用历史查询中 canCheckState=true 的 rowRef 复核当前状态、节点与办理人。不创建关注。"
 }
 _READS = {(_CERTIFICATES if name == "oa.document.certificate.search" else name.replace(".", "_")): name
           for name in _HINTS}

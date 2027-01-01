@@ -317,7 +317,7 @@ def _tool(name, description, required=(), **fields):
 
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 256}
 _BASE = (
-    _tool(PROFILE, "查看当前可用的业务范围。"),
+    _tool(PROFILE, "仅列授权业务域名称，无需在查询业务数据前调用。"),
     _tool(CATALOG, "查看本人可用的业务助手和版本。"),
     _tool(DETAIL, "按目录中的 skill_id 查看助手模式。不会切换或启动助手。",
           ["skill_id"], skill_id=_TEXT, profile=_TEXT, version=dict(type="string", minLength=1, maxLength=128)),

@@ -46,6 +46,20 @@ def test_large_catalog_keeps_navigation_and_bounds_first_message():
     assert len(view["tools"]) == 128
     assert catalog.NAVIGATION <= {t["name"] for t in view["tools"]}
     assert "discover" in view["system"] and len(functions) == 148
+    assert "helper_144" in view["system"]
+
+
+@pytest.mark.parametrize("budget", [64000, 88000, 120000])
+def test_catalog_paging_counts_notice_and_optional_index_against_headroom(budget):
+    functions = [catalog._tool(k, "读取") for k in sorted(catalog.NAVIGATION)]
+    functions += [catalog._tool(f"extra_lookup_{n}", "读取记录" * 40) for n in range(175)]
+    view = dict(tools=functions, history=[], groups=[], system="工作说明" * 180, prompt="查一条记录")
+    tools._initial_catalog(view, budget)
+    assert catalog.NAVIGATION <= {t["name"] for t in view["tools"]}
+    assert "discover" in view["system"]
+    assert len(catalog.encode(view)) + tools.WORK_RESERVE <= budget
+    if budget == 120000:
+        assert "extra_lookup_174" in view["system"]
 
 
 def test_full_native_catalog_roundtrips_through_openclaw(conversation, monkeypatch):

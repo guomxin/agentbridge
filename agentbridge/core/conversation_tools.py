@@ -389,7 +389,11 @@ def _initial_catalog(view, budget, *, pin=()):
     costs = {t["name"]: len(catalog.encode(t)) + 1 for t in tools}
     if len(tools) <= 128 and sum(costs.values()) <= no_page_limit:
         return
-    room = min(raw_room - 4096, tools_cap)
+    note = "\n受请求容量限制，只加载了部分函数。可用 discover 检索完整授权目录，再用 describe 加载所选函数。"
+    # Account for the JSON-encoded notice in the same budget as the schemas.
+    # No hidden names may crowd out the space reserved for subsequent steps.
+    notice_cost = 0 if note in view["system"] else len(catalog.encode(note)) - 2
+    room = min(raw_room - 4096, tools_cap) - notice_cost
     pin_set = set(pin)
     keep = (catalog.NAVIGATION | {resources.LIST}) & costs.keys()
     remaining = room - sum(costs[key] for key in keep) - 2
@@ -412,14 +416,14 @@ def _initial_catalog(view, budget, *, pin=()):
             keep.add(key)
             remaining -= costs[key]
     view["tools"] = [t for t in tools if t["name"] in keep]
-    note = "\n受请求容量限制，只加载了部分函数。可用 discover 检索完整授权目录，再用 describe 加载所选函数。"
     if note not in view["system"]:
         view["system"] += note
         # Only list names from this turn's authorized catalog. Avoid a second
         # discovery round when the host can request a schema directly.
         unloaded = sorted(costs.keys() - keep)
         index = "\n可直接用 describe 加载的其他函数名：" + " ".join(unloaded)
-        if unloaded and len(index.encode()) <= min(4096, max(0, raw_room - room - 4096)):
+        free = budget - reserve - len(catalog.encode(view))
+        if unloaded and len(catalog.encode(index)) - 2 <= min(4096, free):
             view["system"] += index
 
 
