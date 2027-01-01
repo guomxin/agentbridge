@@ -48,6 +48,8 @@ TOOL_PERMISSIONS = {
 }
 SPECIAL_TOOLS = _CATALOG["special_public_tools"]
 REPORT_DEPENDENCIES = _CATALOG["report_dependencies"]
+WATCH_PERMISSION = "oa.workflow.watch"
+WATCH_PERMISSIONS = ("oa.workflow.read", WATCH_PERMISSION)
 
 
 class UserGrantConflict(RuntimeError):

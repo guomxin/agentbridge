@@ -15,9 +15,9 @@ from agentbridge.core import business_watch_authority as approval
 from agentbridge.core.capability import CapabilitySpec
 from agentbridge.core.business_watches import BusinessWatchError, BusinessWatchStore, WATCH_STATES
 from agentbridge.core.oa_digest_settings import telegram_private_label
+from agentbridge.core.user_grants import WATCH_PERMISSION as WATCH_PERMISSION, WATCH_PERMISSIONS
 
 STATE_CAPABILITY = 'oa.workflow.state.get'
-WATCH_PERMISSION = 'oa.workflow.watch'
 
 
 def watch_state_capability():
@@ -137,8 +137,8 @@ class BusinessWatchService:
         return 'sha256:' + hashlib.sha256(self.service.adapter.base_url.encode()).hexdigest()
 
     def require_permission(self, subject):
-        self.service.user_grants.require(subject, 'oa.workflow.read')
-        self.service.user_grants.require(subject, WATCH_PERMISSION)
+        for permission in WATCH_PERMISSIONS:
+            self.service.user_grants.require(subject, permission)
 
     def _session(self, subject, *, principal=None):
         session = self.service.sessions.find(user_subject=subject, system_id='oa')

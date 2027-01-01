@@ -9,7 +9,7 @@ import time
 from . import conversation_presentation as presentation, conversation_tool_catalog as catalog
 from . import conversation_tool_store as store, conversations as conv
 from .conversation_controls import enabled
-from .user_grants import CAPABILITY_PERMISSIONS, TOOL_PERMISSIONS
+from .user_grants import CAPABILITY_PERMISSIONS, TOOL_PERMISSIONS, WATCH_PERMISSION, WATCH_PERMISSIONS
 
 
 def _requirements(db, service, row, record, value):
@@ -61,13 +61,19 @@ def _covers(selected, required):
 
 def continuous(db, subject, grant, original, permissions, required):
     """Every revision must preserve the permission and continue the exact audited chain."""
+    # Older receipts recorded only the watch grant. Check its OA source from
+    # the original revision, even if access was subsequently restored.
+    if WATCH_PERMISSION in required:
+        required = set(required).union(WATCH_PERMISSIONS)
     if not grant or not _covers(grant["permissions"], required) or not 0 < original <= grant["revision"]:
         return False
     revision = original
     for step, before, after in db.execute("""SELECT revision,before_json,after_json FROM user_business_grant_events
             WHERE user_subject=? AND revision>? ORDER BY revision""", (subject, original)):
         selected = json.loads(after)
-        if (step != revision + 1 or catalog.digest(json.loads(before)) != permissions
+        prior = json.loads(before)
+        if (step != revision + 1 or catalog.digest(prior) != permissions
+                or not isinstance(prior, list) or not _covers(prior, required)
                 or not isinstance(selected, list) or not _covers(selected, required)):
             return False
         revision, permissions = step, catalog.digest(selected)
@@ -202,6 +208,8 @@ def _extra_sources(db, service, row, state, names):
             return
         perms = (state["private"].get("pendingPermissions", {}).get(key)
                  or state.get("directPermissions", {}).get(key) or [TOOL_PERMISSIONS.get(key)])
+        if WATCH_PERMISSION in perms:
+            perms = set(perms).union(WATCH_PERMISSIONS)
         if not all(perms) or not _covers(grant["permissions"], perms):
             return
         generation = resources._generation(service, subject, token, domain)
