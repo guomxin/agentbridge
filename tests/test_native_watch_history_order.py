@@ -7,6 +7,7 @@ import pytest
 
 from agentbridge.core import conversation_tool_catalog as catalog
 from agentbridge.core import conversation_tool_store as store
+from agentbridge.core import conversation_tool_watches as watches
 from agentbridge.core.business_content_identity import principal_binding
 from agentbridge.core.conversation_tool_watches import CREATE
 from agentbridge.workspace.stores import WorkspaceConflictError
@@ -369,3 +370,48 @@ def test_ordered_watch_confirmation_binds_the_original_selection(history):
         post(history.lab.service, OWNER, body, decision="confirm")
     assert not client.rows("SELECT 1 FROM business_watches")
     history.lab.observe.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["omitted", "empty", "preview", "restricted"])
+def test_watch_defaults_preserve_the_displayed_target_and_confirmation(history, mode):
+    _display(history)
+    _shown(history, **({"previewOnly": True} if mode == "restricted" else {}))
+    client = history.client
+    options = dict(omitted={}, empty=dict(proposal={}), preview=dict(preview={}), restricted=dict(proposal={}))
+    reply, = client.call((CREATE, dict(displayPosition=2, **options[mode])))
+    assert not history.lab.observe.called and not client.rows("SELECT 1 FROM business_watches")
+    if mode in ("preview", "restricted"):
+        assert not client.rows("SELECT 1 FROM conversation_actions")
+        if mode == "restricted":
+            assert reply["status"] == "invalid_arguments" and not reply["executed"]
+        else:
+            preview = reply["result"]["preview"]
+            assert preview["displayPosition"] == 2 and not preview["changed"] and not preview["sent"]
+            assert preview["proposed"] == dict(interval_seconds=3600, expires_in_days=7,
+                                              event_types=["nodes", "handlers", "ended"], endpointRefs=[])
+        return
+    assert reply["status"] == "confirmation_required" and not reply["executed"]
+    client.finish("请核对默认设置，确认后才开始。")
+    (item, body), = present(history.lab.service, OWNER)
+    assert all(s in item["summary"] for s in ("原清单序号：2", "2026-11-01", "3600", "7", "nodes", "handlers", "ended"))
+    assert not history.lab.observe.called
+    assert post(history.lab.service, OWNER, body, decision="confirm")["state"] == "completed"
+    saved, = history.lab.watches.list(OWNER)["items"]
+    assert not saved["endpoint_ids"] and saved["interval_seconds"] == 3600
+    assert set(saved["event_types"]) == {"nodes", "handlers", "ended"}
+    assert history.lab.observe.call_args.args[1]["affair_id"] == history.rows[0]["affair_id"]
+    history.lab.observe.assert_called_once()
+
+
+@pytest.mark.parametrize("key,args", [
+    (watches.GET, dict(watchRef="a" * 32, preview={})),
+    (watches.UPDATE, dict(watchRef="a" * 32, expected_version=1, action="configure", proposal={})),
+    (CREATE, dict(displayPosition=2, proposal={}, preview={})),
+    (CREATE, dict(displayPosition=2, proposal=None)),
+    (CREATE, dict(displayPosition=2, proposal=dict(event_types=["nodes", "nodes"]))),
+    (CREATE, dict(displayPosition=2, proposal=dict(interval_seconds=1))),
+    (CREATE, dict(displayPosition=2, proposal=dict(endpoint_ids=[]))),
+])
+def test_creation_defaults_do_not_allow_invalid_settings_or_empty_updates(key, args):
+    with pytest.raises(ValueError):
+        watches.validate(key, args)

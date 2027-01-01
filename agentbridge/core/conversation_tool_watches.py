@@ -107,7 +107,9 @@ def validate(key, args):
         raise ValueError
     if "preview" in args or "proposal" in args:
         preview = args.get("preview", args.get("proposal"))
-        if not preview or any(len(set(v)) != len(v) for v in preview.values() if isinstance(v, list)):
+        # On creation all settings are optional. An empty object requests the
+        # advertised defaults. Comparing or changing an existing watch needs a field.
+        if (not preview and key != CREATE) or any(len(set(v)) != len(v) for v in preview.values() if isinstance(v, list)):
             raise ValueError
 
 
@@ -228,12 +230,16 @@ def _event(item):
     return dict(result, diff=changes)
 
 
+def _creation_options(options):
+    return dict({"interval_seconds": 3600, "expires_in_days": 7,
+                 "event_types": list(_EVENTS), "endpointRefs": []}, **options)
+
+
 def summary(state, args):
     """Make the defaults and actual host choices explicit on the signed confirmation."""
     options = dict(args.get("proposal", {}))
     if "rowRef" in args or "displayPosition" in args:
-        options = dict({"interval_seconds": 3600, "expires_in_days": 7,
-                        "event_types": list(_EVENTS), "endpointRefs": []}, **options)
+        options = _creation_options(options)
     elif args["action"] in ("resume", "configure"):
         current = _resume(state)["watches"][args["watchRef"]]
         options = {**{k: current[k] for k in ("interval_seconds", "event_types") if k in current}, **options}
@@ -280,6 +286,7 @@ def _manage(service, row, state, key, args, source):
     if "preview" in args:
         candidate = args["preview"]
         if key == CREATE:
+            candidate = _creation_options(candidate)
             _candidate(service, row, state, candidate)
             _verify_target(watches, subject, source)
             preview = dict(proposed=candidate, changed=False, sent=False, requiresConfirmation=True,
