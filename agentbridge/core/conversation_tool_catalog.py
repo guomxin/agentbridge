@@ -642,9 +642,13 @@ def checkpoint_reader(refs, *, paging=False):
 
 def visible(state):
     from .conversation_tool_scope import enabled
+    from . import conversation_tool_watches as watches
     result = _visible(state)
     if limits := state.get("limits"):
         result = {k: t for k, t in result.items() if _available(k, limits)}
+    if watches.CREATE in result and (positions := state.get("private", {}).get("watchPositions")):
+        result = result.copy()
+        result[watches.CREATE] = watches.positioned(result[watches.CREATE], positions)
     if state.get("route", {}).get("autonomy") and not enabled(state):
         # Media and legacy continuation calls have exact argument contracts.
         # Leave the sealed, revision-bound catalog untouched.

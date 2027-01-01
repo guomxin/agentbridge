@@ -81,10 +81,26 @@ def limited(tool, limits):
                 parameters=dict(spec, properties=fields))
 
 
+def positioned(tool, positions=None):
+    """Use only the original delivered list for a positional watch proposal."""
+    spec = tool["parameters"]
+    fields = dict(spec["properties"])
+    del fields["rowRef"]
+    fields["displayPosition"] = dict(type="integer", minimum=1)
+    if positions is not None:
+        fields["displayPosition"]["enum"] = sorted(map(int, positions))
+    required = ["displayPosition" if k == "rowRef" else k for k in spec["required"]]
+    return dict(tool, description=tool["description"] + " displayPosition 只传用户所指的上轮实收清单序号，与详情读取顺序无关。",
+                parameters=dict(spec, required=required, properties=fields))
+
+
 def validate(key, args):
     if key not in KEYS:
         raise PermissionError
-    oa._validate(args, next(t["parameters"] for t in _tools(True, True) if t["name"] == key))
+    tool = next(t for t in _tools(True, True) if t["name"] == key)
+    if key == CREATE and "displayPosition" in args:
+        tool = positioned(tool)
+    oa._validate(args, tool["parameters"])
     if (("preview" in args and "proposal" in args)
             or args.get("action") in ("stop", "pause") and "proposal" in args
             or args.get("action") == "configure" and not ("proposal" in args or "preview" in args)):
@@ -97,6 +113,23 @@ def validate(key, args):
 
 def _resume(state):
     return state["private"].get("resume", {}).get("oa", {})
+
+
+def target(state, args):
+    rows = _resume(state).get("rows", {})
+    positions = state["private"].get("watchPositions")
+    if positions is not None:
+        rank = args.get("displayPosition")
+        if type(rank) is not int or "rowRef" in args:
+            raise ValueError
+        item = rows.get(positions.get(str(rank)))
+        if not item or item.get("displayPosition") != rank:
+            raise PermissionError
+    else:
+        item = rows.get(args.get("rowRef"))
+    if not item or item["kind"] != "rowRef" or not item.get("target_ref") or item["collection"] not in ("sent", "done"):
+        raise PermissionError
+    return item
 
 
 def _hosts(state, refs):
@@ -117,6 +150,8 @@ def preflight(service, subject, credential, row, state, key, args):
         selected = limited(original, limits)
         if not selected:
             raise PermissionError
+        if key == CREATE and (positions := state["private"].get("watchPositions")):
+            selected = positioned(selected, positions)
         oa._validate(args, selected["parameters"])
     _require(service, subject, credential, route)
     if ("preview" in args or "proposal" in args) and not (route.get("autonomy") and route.get("watchCreate")):
@@ -131,10 +166,7 @@ def preflight(service, subject, credential, row, state, key, args):
             raise ValueError
         return page["cursor"]
     if key == CREATE:
-        item = _resume(state).get("rows", {}).get(args["rowRef"])
-        if not item or item["kind"] != "rowRef" or not item.get("target_ref") or item["collection"] not in ("sent", "done"):
-            raise PermissionError
-        return item
+        return target(state, args)
     watches = _resume(state).get("watches", {})
     source = watches.get(args["watchRef"])
     if not source or key == UPDATE and source["version"] != args["expected_version"]:
@@ -199,7 +231,7 @@ def _event(item):
 def summary(state, args):
     """Make the defaults and actual host choices explicit on the signed confirmation."""
     options = dict(args.get("proposal", {}))
-    if "rowRef" in args:
+    if "rowRef" in args or "displayPosition" in args:
         options = dict({"interval_seconds": 3600, "expires_in_days": 7,
                         "event_types": list(_EVENTS), "endpointRefs": []}, **options)
     elif args["action"] in ("resume", "configure"):
@@ -219,6 +251,8 @@ def summary(state, args):
             options["提醒端核对码"] = [codes[ref] for ref in selected]
     if "watchRef" in args and state["route"].get("autonomy"):
         return dict(args, 关注核对码=_watch_code(_resume(state)["watches"][args["watchRef"]]), proposal=options)
+    if "displayPosition" in args:
+        return dict(原清单序号=args["displayPosition"], proposal=options)
     return dict(args, proposal=options)
 
 
@@ -250,6 +284,8 @@ def _manage(service, row, state, key, args, source):
             _verify_target(watches, subject, source)
             preview = dict(proposed=candidate, changed=False, sent=False, requiresConfirmation=True,
                            markReadConsent=False)
+            if "displayPosition" in args:
+                preview.update(_project(source, "displayPosition title date collection"))
         else:
             current = watches.get(subject, source["watch_id"])["watch"]
             if current["version"] != source["version"]:

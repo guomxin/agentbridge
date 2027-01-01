@@ -106,17 +106,19 @@ def _shown(case, **limits):
     assert prefix in view["system"]
     hints, _ = json.JSONDecoder().raw_decode(view["system"], view["system"].index(prefix))
     rows = hints["oa"]["rows"]
+    assert [r["displayPosition"] for r in rows.values()] == sorted(r["displayPosition"] for r in rows.values())
     return {item["displayPosition"]: ref for ref, item in rows.items()}
 
 
 def _propose(case, ref):
     lab, client = case.lab, case.client
-    result, = client.call((CREATE, dict(rowRef=ref, proposal=PROPOSAL)))
+    result, = client.call((CREATE, dict(displayPosition=2, proposal=PROPOSAL)))
     assert result["status"] == "confirmation_required" and not result["executed"]
     client.finish("已拟好持续检查方案，请核对。")
     (item, body), = present(lab.service, OWNER)
     assert item["kind"] == "confirm" and item["state"] == "waiting"
     assert TITLE in item["summary"] and "2026-11-01" in item["summary"] and "2026-11-02" not in item["summary"]
+    assert "原清单序号：2" in item["summary"] and ref not in item["summary"]
     assert not lab.watches.list(OWNER)["items"] and not lab.observe.called
     return body
 
@@ -278,9 +280,10 @@ def test_history_watch_local_preview_is_read_only(history, restricted):
         menu = {t["name"]: t["parameters"]["properties"] for t in client.reply["toolSession"]["tools"]}
         assert not {DETAIL, OPINIONS, STATE, HISTORY, NEXT}.intersection(menu)
         assert "proposal" not in menu[CREATE]
-    proposed, = client.call((CREATE, dict(rowRef=ref, preview=PROPOSAL)))
+    proposed, = client.call((CREATE, dict(displayPosition=2, preview=PROPOSAL)))
     preview = proposed["result"]["preview"]
     assert preview["proposed"] == PROPOSAL and preview["requiresConfirmation"]
+    assert preview["displayPosition"] == 2 and ref not in json.dumps(preview)
     assert not preview["changed"] and not preview["sent"]
     client.finish("这是拟议范围，尚未创建。")
     assert len(history.calls) == 1 and not history.lab.observe.called
@@ -311,4 +314,58 @@ def test_unavailable_watch_target_keeps_a_hole_in_the_displayed_order(history):
     refs = _shown(history)
     assert set(refs) == {2, 3}
     _propose(history, refs[2])
+    history.lab.observe.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["missing", "unknown", "boolean", "mixed", "ref_only", "wrong_type"])
+def test_ordered_watch_does_not_guess_or_accept_a_substitute(history, fault):
+    history.missing = 2
+    _display(history)
+    refs = _shown(history)
+    client = history.client
+    schema = next(t["parameters"] for t in client.reply["toolSession"]["tools"] if t["name"] == CREATE)
+    assert schema["required"] == ["displayPosition"] and "rowRef" not in schema["properties"]
+    assert schema["properties"]["displayPosition"]["enum"] == [2, 3]
+    args = dict(missing=dict(displayPosition=1), unknown=dict(displayPosition=4),
+                boolean=dict(displayPosition=True), mixed=dict(displayPosition=2, rowRef=refs[3]),
+                ref_only=dict(rowRef=refs[2]), wrong_type=dict(displayPosition="2"))[fault]
+    result, = client.call((CREATE, args))
+    assert result["status"] == "invalid_arguments" and not result["executed"]
+    assert not client.rows("SELECT 1 FROM conversation_actions")
+    assert not client.rows("SELECT 1 FROM business_watches")
+    assert len(history.calls) == 1 and not history.lab.observe.called
+
+
+def test_new_query_does_not_change_the_last_delivered_order(history):
+    _display(history)
+    refs = _shown(history)
+    client = history.client
+    fresh, = client.call((HISTORY, dict(collection=history.collection, temporal=dict(kind="previous_calendar_month"))))
+    assert fresh["status"] == "succeeded" and fresh["result"]["items"][1]["rowRef"] not in refs.values()
+    body = _propose(history, refs[2])
+    assert post(history.lab.service, OWNER, body, decision="confirm")["state"] == "completed"
+    assert history.lab.observe.call_args.args[1]["affair_id"] == history.rows[2]["affair_id"]
+    history.lab.observe.assert_called_once()
+
+
+def test_ordered_watch_confirmation_binds_the_original_selection(history):
+    _display(history)
+    refs = _shown(history)
+    client = history.client
+    body = _propose(history, refs[2])
+    with client.store._connect() as db:
+        aid = body["actionId"]
+        blob = db.execute("SELECT sealed FROM conversation_actions WHERE action_id=?", (aid,)).fetchone()[0]
+        payload = store.unseal(client.service, dict(turn="action/" + aid, sealed=blob))
+        private = payload["state"]["private"]
+        assert private["watchPositions"]["2"] == refs[2]
+        # Model arguments and text stay the same, but the recovered binding is different.
+        private["watchPositions"]["2"] = refs[1]
+        private["resume"]["oa"]["rows"][refs[1]]["displayPosition"] = 2
+        changed = store.seal(client.service, "action/" + aid, payload)
+        db.execute("UPDATE conversation_actions SET sealed=? WHERE action_id=?", (changed, aid))
+        db.commit()
+    with pytest.raises(WorkspaceConflictError):
+        post(history.lab.service, OWNER, body, decision="confirm")
+    assert not client.rows("SELECT 1 FROM business_watches")
     history.lab.observe.assert_not_called()
