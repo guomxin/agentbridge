@@ -91,6 +91,9 @@ def dispatch_root(tmp_path, monkeypatch):
     # production key, repository publication or Full artifact build is performed.
     root = tmp_path / "fixture"
     root.mkdir()
+    # The recorder checks dispatch order. Keep the outer suite's worker
+    # scheduling options out of the fixture's independent pytest invocation.
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     monkeypatch.setenv("AGENTBRIDGE_SESSION_KEY_FILE", "/production/key/must-not-be-used")
     (root / "tests").mkdir()
     (root / "pytest.ini").write_text("[pytest]\nmarkers = browser: local Chromium only\n")

@@ -208,7 +208,16 @@ NATIVE_TESTS = {
     'agentbridge/core/conversation_tool_resume.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_links.py': SHARED_TOOL_TESTS,
     'agentbridge/core/conversation_tool_files.py': ('tests/test_native_files.py', 'tests/test_native_delivery.py'),
+    'agentbridge/core/endpoint_instances.py': (
+        'tests/test_native_six_endpoints.py', 'tests/test_native_cross_endpoint.py',
+        'tests/test_native_workspace_read_cost.py', 'tests/test_conversation_pages.py',
+    ),
+    'agentbridge/core/conversation_watch_compat.py': (
+        'tests/test_native_watch_history_order.py', 'tests/test_native_watches.py',
+        'tests/test_native_workspace_read_cost.py',
+    ),
     'agentbridge/core/conversation_tool_watches.py': (
+        'tests/test_native_watch_history_order.py',
         'tests/test_native_watches.py', 'tests/test_business_watches.py', 'tests/test_business_watch_service.py',
     ),
     'agentbridge/core/conversation_tool_reports.py': (*DATABASE_READ_TESTS, 'tests/test_native_reports.py'),
