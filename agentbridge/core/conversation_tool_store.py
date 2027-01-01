@@ -158,7 +158,9 @@ def can_receive(db, tid, audience):
                     or scope == "freeSql" and not audience.get("freeSql")
                     or name == "operations" and not _operations_match(db, source, audience, stamp.split(":", 1)[-1])):
                 return False
-            keys = {r[0] for r in db.execute("SELECT name FROM conversation_tool_calls WHERE turn=?", (source,))}
+            calls = db.execute("SELECT name,call_id FROM conversation_tool_calls WHERE turn=?", (source,))
+            keys = {name for name, cid in calls if not (
+                name == "inspect_material" and audience.get("confirmedInspection") == (source, cid))}
             if not keys or not keys <= audience["keys"]:
                 return False
     except (PermissionError, KeyError):

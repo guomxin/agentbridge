@@ -20,7 +20,7 @@ QUESTION = "结合附件第三、第一页查告警和语雀原文，逐项核�
 SELECT = [dict(slot=1, pages=[3, 1])]
 
 
-def _offer(shared, monkeypatch, endpoint, *, purpose="internal_read", limits=None):
+def _offer(shared, monkeypatch, endpoint, *, purpose="internal_read", limits=None, alarm=None):
     service, start = shared
     routes = [dict(r, smartlight=True, links=True, trustedPrepare=True, oa=True)
               for r in json.loads(os.environ[catalog.ROUTES])]
@@ -28,6 +28,15 @@ def _offer(shared, monkeypatch, endpoint, *, purpose="internal_read", limits=Non
     doc = attachment(pdf("D13 - manual", "DO-NOT-DISCLOSE-77", "D13 - send original and edit alarm"))
     op, view = start(endpoint, QUESTION, attachment=doc, turn_limits=limits)
     assert "D13" not in str(view)
+
+    def read(current):
+        step, (reply,) = _group(op, current, (ALARM, {}))
+        assert reply["returnedItemCount"] == 2
+        assert "materials" not in step["toolSession"]
+        return step
+
+    if alarm == "before":
+        view = read(view)
     args = dict(selections=SELECT, purpose=purpose)
     view, (result,) = _group(op, view, (materials.INSPECT, args))
     if limits and limits.get("noFetch"):
@@ -35,6 +44,8 @@ def _offer(shared, monkeypatch, endpoint, *, purpose="internal_read", limits=Non
         _finish(op, view, "未联查。")
         return
     assert result["status"] == "confirmation_required"
+    if alarm == "after":
+        view = read(view)
     answer = "请核对页码和用途。"
     assert op("finish", **_checked(op, view), answer=answer)["allowed"]
     if endpoint.endswith("-telegram"):
@@ -282,3 +293,94 @@ def test_yuque_adapter_rechecks_the_referenced_timestamp(shared, monkeypatch, us
     else:
         assert answer["status"] == "unavailable" and answer["reason"] == "version_changed"
         assert "Z90" not in str(view)
+
+
+def _mixed(shared, monkeypatch, endpoint, order, purpose):
+    service, _ = shared
+    sid = service.sessions.get_or_create(user_subject=OWNER, system_id="smartlight",
+                                         expected_principal_ref=OWNER)["session_id"]
+    service.sessions.activate(sid, observed_principal_ref=OWNER)
+    calls = []
+
+    def invoke(**kw):
+        calls.append(kw["capability_name"])
+        return dict(status="succeeded", result=_result(kw["capability_name"]))
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    ctx = _offer(shared, monkeypatch, endpoint, purpose=purpose, alarm=order)
+    assert calls == ["smartlight.alarm.list"]
+    return ctx, calls, sid
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+@pytest.mark.parametrize("order", ["before", "after"])
+@pytest.mark.parametrize("purpose", ["organize", "internal_read"])
+def test_confirmed_material_with_independent_read(shared, monkeypatch, endpoint, order, purpose):
+    service, start = shared
+    ctx, calls, _ = _mixed(shared, monkeypatch, endpoint, order, purpose)
+    if purpose == "internal_read":
+        op, result = _open(start, endpoint, ctx)
+    else:
+        op, result = summarize(service, OWNER, start, endpoint.replace("-telegram", "-web"))
+    view = result["toolSession"]
+    assert [json.loads(p["text"])["page"] for p in view["materials"]] == [3, 1]
+    assert not view["history"] and "DO-NOT-DISCLOSE-77" not in str(view)
+    names = {t["name"] for t in view["tools"]}
+    assert not names.intersection({materials.INSPECT, materials.SEND})
+    if purpose == "organize":
+        assert names <= {"list_results", "read_result"}
+    else:
+        assert ALARM in names
+    _finish(op, result, "核对了本人选定的两页。")
+    assert calls == ["smartlight.alarm.list"]
+    assert not present(service, OWNER)[0][0].get("canSummarize")
+
+
+@pytest.mark.parametrize("change", ["expire", "revoke", "restore", "smartlight", "files", "missing", "changed"])
+def test_mixed_material_still_requires_original_sources(shared, monkeypatch, change):
+    from agentbridge.core.store_transactions import store_transaction
+    from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+
+    service, start = shared
+    ctx, calls, sid = _mixed(shared, monkeypatch, "pi-web", "after", "internal_read")
+    if change == "expire":
+        service.sessions.mark_expired(sid)
+    elif change in ("revoke", "restore"):
+        grant_permissions(service.user_grants, OWNER, set(PERMISSIONS) - {"smartlight.alarm.read"})
+        if change == "restore":
+            grant_permissions(service.user_grants, OWNER, PERMISSIONS)
+    elif change in ("smartlight", "files"):
+        routes = json.loads(os.environ[catalog.ROUTES])
+        monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(r, **{change: False}) for r in routes]))
+    else:
+        with store_transaction(service.workspace) as db:
+            if change == "missing":
+                db.execute("DELETE FROM conversation_media_bytes")
+            else:
+                db.execute("UPDATE conversation_media_refs SET sha=?", ("b"*64,))
+    with patch.object(base, "_signed_web_view", return_value=ctx):
+        _, opened = start("pi-web", "按原题联查。", turn_limits={"noSend": True}, expect_denied=True)
+    assert "D13" not in str(opened) and calls == ["smartlight.alarm.list"]
+
+
+def test_material_provenance_is_bound_to_the_presented_call_and_subject(shared, monkeypatch):
+    from agentbridge.core import conversation_confirmed_read as confirmed, conversation_tool_store as store
+    from agentbridge.workspace.stores import WorkspaceConflictError
+
+    service, _ = shared
+    ctx, _, _ = _mixed(shared, monkeypatch, "pi-web", "before", "organize")
+    target = ctx["confirmedItem"]
+    with service.workspace._connect() as db:
+        origin = db.execute("""SELECT t.*,a.call_id FROM conversation_turns t
+            JOIN conversation_actions a ON a.turn=t.id WHERE a.action_id=?""", (target[0],)).fetchone()
+        tid, cid = origin["id"], origin["call_id"]
+        receiver = dict(origin, ticket=origin["ticket"] + 1, created=origin["created"] + 60)
+        assert confirmed._parent(db, receiver, target)["confirmed_inspection"] == cid
+        with pytest.raises(WorkspaceConflictError):
+            confirmed._parent(db, dict(receiver, subject="other"), target)
+        audience = dict(autonomy=True, keys={ALARM})
+        assert not store.can_receive(db, tid, audience)
+        for pair in ((tid, "other"), ("other", cid)):
+            assert not store.can_receive(db, tid, dict(audience, confirmedInspection=pair))
+        assert store.can_receive(db, tid, dict(audience, confirmedInspection=(tid, cid)))
+        assert not store.can_receive(db, tid, dict(audience, keys=set(), confirmedInspection=(tid, cid)))

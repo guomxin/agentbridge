@@ -58,7 +58,9 @@ def available(db, turn, action):
 
 def _parent(db, row, target):
     allowed = ",".join("?" for _ in SOURCES)
-    parent = db.execute(f"""SELECT t.* FROM conversation_turns t JOIN conversation_actions a ON a.turn=t.id
+    parent = db.execute(f"""SELECT t.*,
+        CASE WHEN c.name='inspect_material' AND a.sealed IS NOT NULL THEN a.call_id END AS confirmed_inspection
+        FROM conversation_turns t JOIN conversation_actions a ON a.turn=t.id
         JOIN conversation_item_receipts r ON r.action_id=a.action_id AND r.turn=t.id AND r.revision=a.revision
         JOIN conversation_tool_calls c ON c.turn=t.id AND c.call_id=a.call_id
         WHERE t.subject=? AND t.conversation=? AND t.epoch=? AND t.ticket<? AND t.state='answered'
@@ -74,6 +76,13 @@ def _parent(db, row, target):
 def bind(db, service, row, audience):
     from . import conversation_compaction as compaction, conversation_tool_store as store
     parent = _parent(db, row, row["context"]["options"]["confirmedItem"])
+    if parent["confirmed_inspection"]:
+        from . import conversation_media
+        if not row["tool_route"].get("files") or not conversation_media.available(row):
+            raise PermissionError
+        # The upload-specific tool is absent from the receiving catalog. Carry only
+        # the presented call's identity through the two provenance checks at open.
+        audience["confirmedInspection"] = (parent["id"], parent["confirmed_inspection"])
     if not store.can_receive(db, parent["id"], audience):
         raise PermissionError
     compaction.inherit(db, row["id"], parent, exact=True)
