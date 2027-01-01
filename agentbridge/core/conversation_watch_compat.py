@@ -1,0 +1,92 @@
+"""Reconstruct the 8869aa8a discovery receipt for already sealed watch cards.
+
+Only these exact changes in presentation and optional read fields are known.
+The live source, grants, route, tools, watch target and all other fields must
+still match. Never use this projection to start a turn or dispatch a call.
+"""
+from copy import deepcopy
+
+from . import conversation_tool_catalog as catalog
+from . import conversation_tool_watches as watches
+
+# Current and previous descriptions. A later edit does not match this transition.
+_HINTS = {
+    "agentbridge_business_watch_create": (
+        "对 OA 历史行提议关注。默认每小时、7 天、所有变化、仅工作台，检查可能标为已读。要求设置时用 proposal，"
+        "另有分析可在出卡后继续。仅比较设置才用 preview。提醒端点仅选 list 提供的 endpointRefs。",
+        "对 OA 历史行提议关注。默认每小时、7 天、所有变化、仅工作台，检查可能标为已读。 可传 preview 仅比较，"
+        "或传 proposal 交本人确认。"
+        "Telegram 提醒须从本轮 list 的 endpointRefs 选择本人端点，空数组仅在工作台查看。",
+    ),
+    "agentbridge_skill_catalog": (
+        "查看本人可用的业务助手和版本。可按有权来源筛选。"
+        "按 id 和模式用 search_context(kind=method) 读取规范。",
+        "查看本人可用的业务助手和版本。可按有权来源筛选。",
+    ),
+    "database_capabilities": (
+        "查询库内数据时先用 {} 取有权来源和参数，再用 database_execute 查数据。目录没有业务数据。"
+        "续页传 next_after_source_id 的值到 after_source_id。"
+        "查看单项参数须同时传 source_id 和 capability，库名不能当作 id。"
+        "独立数据库不提供当前账号到库内人员的本人映射。库权限、人员目录和业务系统登录状态均不能证明本人身份。"
+        "若要查本人但没有明确的库内人员条件，直接说明缺口并请用户补充，不要为此反复查目录、尝试登录或改查其他系统。",
+        "用空参数 {} 列出获准数据库，按 next_after_source_id 续页。"
+        "已知 source_id 和 capability 可直接查看单项参数。勿用库名或空字符串作为 source_id。"
+        "独立数据库不提供当前账号到库内人员的本人映射。库权限、人员目录和业务系统登录状态均不能证明本人身份。"
+        "若要查本人但没有明确的库内人员条件，直接说明缺口并请用户补充，不要为此反复查目录、尝试登录或改查其他系统。",
+    ),
+    "oa_meeting_room_availability_list": (
+        "查会议室容量、空闲、可见预订人和部门。起止时间 YYYY-MM-DD HH:MM，宽泛时段可先查并说明所用范围。"
+        "仅查空闲用 only_available。别名匹配多个候选时请本人选择。",
+        "查会议室容量、空闲和占用时段内可见的预订人及部门。指定起止时间 YYYY-MM-DD HH:MM，"
+        "仅查空闲时用 only_available。别名匹配多个候选时请本人选择。",
+    ),
+    "oa_workflow_history_next": (
+        "按原历史查询本轮最新 cursorRef 继续查询或取下一页。 仅查列表全程不进详情，其他模式可能标已读，"
+        "无需额外确认。",
+        "按原历史查询本轮最新 cursorRef 继续查询或取下一页。 直接读取，可能标为已读，无需额外确认。"
+        "不提交或发送回执。",
+    ),
+    "oa_workflow_history_query": (
+        "按日期查已发或已办，可按结果行提议关注。只需清单或禁止打开详情时用 list_only=true。"
+        "默认会补查缺失节点。 仅查列表全程不进详情，其他模式可能标已读，无需额外确认。",
+        "按受理时本地日期查已发或已办历史及状态。coverage 和 delivery 分别表示查询覆盖和交付进度。"
+        " 直接读取，可能标为已读，无需额外确认。不提交或发送回执。",
+    ),
+    "smartlight_rtu_status_list": (
+        "分页查 RTU 和设备编号。查全量仅传分页，不传关键词、工区、分组、型号或在线状态。",
+        "按关键词、工区、分组、型号或在线状态分页查 RTU，获取设备编号。",
+    ),
+}
+
+
+def _previous(tools):
+    projected = deepcopy(tools)
+    for tool in projected:
+        name = tool["name"]
+        if name in _HINTS:
+            current, previous = _HINTS[name]
+            if tool["description"] == current:
+                tool["description"] = previous
+        fields = tool["parameters"]["properties"]
+        if name == "oa_workflow_history_query" and fields.get("list_only") == {
+            "type": "boolean", "description": "只查列表，不打开详情补查节点，不能同时传 selection。",
+        }:
+            del fields["list_only"]
+        if name in watches.KEYS:
+            for key, description in (("preview", "只看设置效果，不出卡。"), ("proposal", "准备本人确认卡，默认设置传 {}。确认前不执行。")):
+                if fields.get(key, {}).get("description") == description:
+                    del fields[key]["description"]
+        display = fields.get("display")
+        if display in (dict(type="string", enum=["list"], description="仅固定表格终答"),
+                       dict(type="string", enum=["data", "list"], description="默认 data 可继续。仅用目录终答选 list。")):
+            fields["display"] = dict(type="string", enum=["list"], description="单清单固定表格终答，合答或定制请省略")
+        positions = fields.get("positions", {})
+        if positions.get("description") == "display=list 展示顺序，源行号从 1 起":
+            positions["description"] = "与 display=list 一起使用，按所给顺序展示源结果行号，从 1 开始"
+    return projected
+
+
+def matches(service, subject, token, route, tools, revision, key):
+    if key not in {watches.CREATE, watches.UPDATE} or not route.get("autonomy"):
+        return False
+    return revision == catalog.revision(service, subject, token, route, _previous(tools))

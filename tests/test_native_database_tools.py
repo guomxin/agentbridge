@@ -134,6 +134,18 @@ def test_catalog_only_shows_enabled_grants_and_route(lab):
     assert not lab.sql.queries and not lab.sql.previews
 
 
+def test_catalog_explains_only_available_method_lookup_without_loading_it(lab):
+    lab.grant(STATS)
+    lab.state["route"]["autonomy"] = True
+    lab.state["index"] = {"agentbridge_skill_catalog": {}}
+    before = lab.call(CATALOG, {})["result"]
+    assert "methodLookup" not in before
+    lab.state["index"]["search_context"] = {}
+    after = lab.call(CATALOG, {})["result"]
+    assert "search_context" in after.pop("methodLookup") and after == before
+    assert "methodLookup" not in lab.call(CATALOG, dict(source_id=SID, capability=STATS))["result"]
+
+
 def test_catalog_pages_skip_unavailable_sources_and_allow_explicit_selection(lab):
     lab.grant(SCHEMA)
     for index in range(12):

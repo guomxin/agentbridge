@@ -150,6 +150,38 @@ def _propose(case, ref):
     return body
 
 
+@pytest.mark.parametrize("drift", [None, "grant", "schema", "unknown_description"])
+def test_previously_sealed_watch_rechecks_the_entire_authorized_catalog(history, monkeypatch, drift):
+    from agentbridge.core import conversation_watch_compat as compat
+    definitions = catalog.definitions
+    with monkeypatch.context() as old:
+        old.setattr(catalog, "definitions", lambda *a, **kw: compat._previous(definitions(*a, **kw)))
+        _display(history)
+        body = _propose(history, _shown(history)[2])
+    if drift == "grant":
+        grant_permissions(history.lab.service.user_grants, OWNER, set(PERMISSIONS) - {"oa.workflow.watch"})
+    elif drift:
+        def changed(*a, **kw):
+            items = definitions(*a, **kw)
+            tool = next(t for t in items if t["name"] == HISTORY)
+            if drift == "schema":
+                tool["parameters"]["properties"]["list_only"]["type"] = "string"
+            else:
+                tool["description"] += " v2"
+            return items
+        monkeypatch.setattr(catalog, "definitions", changed)
+    if drift:
+        with pytest.raises(WorkspaceConflictError):
+            post(history.lab.service, OWNER, body, decision="confirm")
+        history.lab.observe.assert_not_called()
+        return
+    assert post(history.lab.service, OWNER, body, decision="confirm")["state"] == "completed"
+    assert history.lab.observe.call_args.args[1]["affair_id"] == history.rows[0]["affair_id"]
+    with pytest.raises(WorkspaceConflictError):
+        post(history.lab.service, OWNER, body, decision="confirm")
+    history.lab.observe.assert_called_once()
+
+
 @pytest.mark.parametrize("collection", ["sent", "done"])
 @pytest.mark.parametrize("scan", [False, True])
 def test_watch_creation_after_reordered_history_only_uses_second_displayed_item(history, collection, scan):

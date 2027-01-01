@@ -507,9 +507,6 @@ def start(db, service, claim, history, notes, *, on_history_fit=None, initial_to
                                "查库内数据或使用助手方法时，目录只作中间结果，省略 display。"
                                "可用 read_result 按原行号 positions 排序后直接展示。"
                                "已展示清单按 displayPosition 定位，复用原引用。仅标已读的授权阅读无需另行确认。")
-            if catalog.CATALOG in state["index"] and "search_context" in state["index"] and not limits.get("noFetch"):
-                view["system"] += ("\n专业分析或复盘时，先核对本人可用的助手方法，按需用 search_context(kind=method) 读取匹配规范。"
-                                   "尊重本人禁用和选定的助手。方法不提供数据或权限，未读取不得声称已采用。")
             if route.get("trustedPrepare") or route.get("planManage") or route.get("authoringManage"):
                 view["system"] += ("\n明确要求办理且对象可证时直接准备，勿先预览或重查清单。"
                                    "只需本人核对时各项均用 display=card，全部出卡即结束。需继续分析时省略 display。"

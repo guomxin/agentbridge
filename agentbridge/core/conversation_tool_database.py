@@ -375,6 +375,15 @@ def execute(service, host, credential, row, state, key, args, call_id, *, before
         checked = _prepare(service, subject, credential, row, state, key, args, before_query=before_query)
         if key == CATALOG:
             result = checked
+            # Describe the link from a source to its optional analysis methods.
+            # Discovery never selects or runs an assistant on the user's behalf.
+            if (result.get("sources") and state["route"].get("autonomy")
+                    and {"agentbridge_skill_catalog", "search_context"} <= state.get("index", {}).keys()):
+                result["methodLookup"] = (
+                    "库内内容的分析或复盘可先用 agentbridge_skill_catalog(source_id=本库标识) 核对可用方法。"
+                    "用 search_context(kind=method,query=助手id,profile=模式,source_id=本库标识) 读取匹配规范。"
+                    "尊重本人禁用或选定的方法，未读取不得声称采用。方法不提供数据或权限。"
+                )
         else:
             cap, arguments = args["capability"], args["arguments"]
             db, sid, grant, record, authority = checked

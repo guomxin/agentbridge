@@ -75,7 +75,7 @@ def fields(key):
         return {"display": dict(type="string", enum=["card"], description="出卡即结束本轮")}
     if key not in LAYOUTS and key != "read_result":
         return {}
-    spec = {"display": dict(type="string", enum=["list"], description="仅单表终答时用")}
+    spec = {"display": dict(type="string", enum=["list"], description="仅固定表格终答")}
     if key in {DATABASE, catalog.CATALOG, catalog.DETAIL}:
         spec["display"] = dict(type="string", enum=["data", "list"], description=(
             "默认 data 可继续。仅用目录终答选 list。"))

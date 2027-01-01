@@ -725,7 +725,9 @@ def _check(db, service, aid, *, waiting=False):
         if key in ("inspect_material", "send_original"):
             conversation_tool_materials.recheck(db, service, row, state, args)
     if record["revision"] != catalog.revision(service, subject, token, route, tools):
-        raise PermissionError
+        from . import conversation_watch_compat
+        if not conversation_watch_compat.matches(service, subject, token, route, tools, record["revision"], key):
+            raise PermissionError
     state.update(actionId=aid, confirmed=True, index={t["name"]: t for t in tools}, refs={})
     state["view"]["prompt"] = row["prompt"]
     resume.validate(db, service, row, state)
