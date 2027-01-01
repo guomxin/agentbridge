@@ -106,6 +106,16 @@ def test_legacy_login_notice_does_not_open_a_challenge_or_replay(client, key, ex
         assert client.op("finish", **proof, answer=result["directReply"])["allowed"]
 
 
+def test_discovery_matches_each_term_once_inside_the_requested_domain(client):
+    client.open(PROMPT)
+    result, = client.call(("discover", {"domain": "yuque", "keywords": "UNKNOWN YUQUE_DOCUMENT_SEARCH  公开\t公开"}))
+    names = [t["name"] for t in result["items"]]
+    assert SEARCH in names and len(names) == len(set(names))
+    assert all(t["domain"] == "yuque" for t in result["items"])
+    empty, = client.call(("discover", {"domain": "yuque", "keywords": "OA_CERTIFICATE  unknown_word"}))
+    assert not empty["items"]
+
+
 def test_small_window_discovery_installs_real_schema(client):
     view = client.open(PROMPT, budget=3800)["toolSession"]
     assert SEARCH not in {t["name"] for t in view["tools"]}

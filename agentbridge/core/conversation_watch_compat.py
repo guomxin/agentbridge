@@ -11,6 +11,10 @@ from . import conversation_tool_watches as watches
 
 # Current and previous descriptions. A later edit does not match this transition.
 _HINTS = {
+    "discover": (
+        "查本轮授权函数。域内按空白分词，任一词命中即可。未加载的函数用 describe 加载。",
+        "遍历本轮授权函数，可按域或关键词筛选。先发现，再用 describe 加载所需函数。",
+    ),
     "agentbridge_server_profile": (
         "只回答有哪些业务域。不列具体能力，不校验单项权限，查询数据无需先调用。",
         "仅列授权业务域名称，无需在查询业务数据前调用。",
@@ -85,7 +89,7 @@ def _previous(tools):
                 if fields.get(key, {}).get("description") == description:
                     del fields[key]["description"]
         display = fields.get("display")
-        if display in (dict(type="string", enum=["list"], description="仅固定表格终答"),
+        if display in (dict(type="string", enum=["list"], description="固定表格，定制勿传"),
                        dict(type="string", enum=["data", "list"], description="默认 data 可继续。仅用目录终答选 list。")):
             fields["display"] = dict(type="string", enum=["list"], description="单清单固定表格终答，合答或定制请省略")
         positions = fields.get("positions", {})

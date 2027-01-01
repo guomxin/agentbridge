@@ -339,6 +339,13 @@ def test_given_sql_can_be_revised_and_remains_ephemeral(client, monkeypatch):
         assert client.rows("SELECT COUNT(*) n FROM conversation_tool_runs WHERE phase='answered' AND sealed IS NOT NULL")[0]["n"] == 0
 
 
+def test_discovery_accepts_multiple_filter_terms_without_crossing_domains(client):
+    client.open(PROMPT["B03"], budget=5200)
+    result, = client.call(("discover", {"domain": "oa", "keywords": "营业执照 证照 扫描件 下载 yuque"}))
+    assert "oa_certificate_search" in {tool["name"] for tool in result["items"]}
+    assert all(tool["domain"] == "oa" for tool in result["items"])
+
+
 def test_combined_registry_requires_discovery_in_small_windows(client):
     opened = client.open(PROMPT["B12"], budget=5200)
     assert _names(opened) == catalog.NAVIGATION

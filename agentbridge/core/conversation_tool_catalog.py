@@ -322,7 +322,7 @@ _BASE = (
     _tool(CATALOG, "查看本人可用的业务助手和版本。"),
     _tool(DETAIL, "按目录中的 skill_id 查看助手模式。不会切换或启动助手。",
           ["skill_id"], skill_id=_TEXT, profile=_TEXT, version=dict(type="string", minLength=1, maxLength=128)),
-    _tool("discover", "遍历本轮授权函数，可按域或关键词筛选。先发现，再用 describe 加载所需函数。", domain=_TEXT, keywords={"type": "string", "maxLength": 256}),
+    _tool("discover", "查本轮授权函数。域内按空白分词，任一词命中即可。未加载的函数用 describe 加载。", domain=_TEXT, keywords={"type": "string", "maxLength": 256}),
     _tool("describe", "查看已授权函数的参数。", ["keys"],
           keys={"type": "array", "items": _TEXT, "minItems": 1, "uniqueItems": True}),
     _tool("read_result", "在本轮脱敏结果中选字段，按字符位置续读。翻页时保留 fields。",
@@ -807,10 +807,19 @@ def _execute(service, host, token, row, state, key, args, call_id, check_current
         from . import conversation_tool_links as links
         return links.execute(service, host, token, row, state, args, call_id)
     if key == "discover":
-        keyword = args.get("keywords", "").casefold()
-        entries = [dict(name=k, description=t["description"], domain=domain(k))
-                   for k, t in tools.items()
-                   if args.get("domain", domain(k)) == domain(k) and keyword in (k + t["description"]).casefold()]
+        # Search only the supplied catalog filter. Never derive terms from
+        # the turn or expand the caller's already scoped tool set.
+        terms = set(args.get("keywords", "").casefold().split())
+        entries = []
+        for name, tool in tools.items():
+            scope = domain(name)
+            if args.get("domain", scope) != scope:
+                continue
+            if terms:
+                text = (name + " " + tool["description"]).casefold()
+                if not any(term in text for term in terms):
+                    continue
+            entries.append(dict(name=name, description=tool["description"], domain=scope))
         if state["route"].get("autonomy"):
             result = resources.bounded_page(sorted(entries, key=lambda i: i["name"]), args.get("offset", 0))
             if result["nextOffset"] is None:

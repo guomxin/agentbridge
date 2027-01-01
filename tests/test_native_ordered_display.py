@@ -17,6 +17,7 @@ def test_format_is_a_host_decision_and_ordinary_reads_return_to_the_model(setup,
     session = view["toolSession"]
     tool = next(tool for tool in session["tools"] if tool["name"] == lists.PENDING)
     assert "固定表格" in tool["parameters"]["properties"]["display"]["description"]
+    assert "定制勿传" in tool["parameters"]["properties"]["display"]["description"]
     assert "省略 display" in session["system"]
     view, (result,) = _group(op, view, (lists.PENDING, dict(limit=10)))
     assert view["mode"] == "continue" and len(result["result"]["items"]) == 2
