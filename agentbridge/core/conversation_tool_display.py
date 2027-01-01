@@ -73,7 +73,7 @@ def fields(key):
         return {"display": dict(type="string", enum=["card"], description="出卡即结束本轮")}
     if key not in LAYOUTS and key != "read_result":
         return {}
-    spec = {"display": dict(type="string", enum=["list"], description="列出即结束")}
+    spec = {"display": dict(type="string", enum=["list"], description="仅用固定表格终答")}
     if key == "read_result":
         spec["positions"] = dict(type="array", items=dict(type="integer", minimum=1),
                                  uniqueItems=True, minItems=1, maxItems=100,

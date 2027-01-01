@@ -4,9 +4,25 @@ import pytest
 
 from agentbridge.core import conversation_tool_display as display
 from tests.support.native_display import direct as _direct
+from tests.test_native_cross_endpoint import _checked
 from tests.test_native_workflow_lists import (
     setup, conversation, _seed, _hint, _group, _only_queries, lists, BATCH, FIRST, LAST,
 )
+
+
+@pytest.mark.parametrize("prompt", ["列清单", "把标题用分隔符连起来，最后附上一句说明"])
+def test_format_is_a_host_decision_and_ordinary_reads_return_to_the_model(setup, prompt):
+    _seed(setup, 2)
+    op, view = setup.start(FIRST, prompt)
+    session = view["toolSession"]
+    tool = next(tool for tool in session["tools"] if tool["name"] == lists.PENDING)
+    assert "固定表格" in tool["parameters"]["properties"]["display"]["description"]
+    assert "省略 display" in session["system"]
+    view, (result,) = _group(op, view, (lists.PENDING, dict(limit=10)))
+    assert view["mode"] == "continue" and len(result["result"]["items"]) == 2
+    answer = " / ".join(item["title"] for item in result["result"]["items"])
+    assert op("finish", **_checked(op, view), answer=answer)["allowed"]
+    _only_queries(setup, 1)
 
 
 @pytest.mark.parametrize("count", [7, 8])

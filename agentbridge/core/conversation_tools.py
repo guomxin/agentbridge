@@ -481,8 +481,9 @@ def start(db, service, claim, history, notes, *, on_history_fit=None):
             view["system"] += ("\n可直接从授权内部系统的结果归纳检索词去查另一系统，自行核对关联和证据。"
                                "resultRef 可用于复查和本地分析。用 list_results 找回移出窗口的结果。"
                                "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。")
-            view["system"] += ("\n只需列清单时可在查询中传 display=list，直接呈现并结束本轮。"
-                               "需要比较、筛选、解释或继续办理时先取结果。可用 read_result 按原行号 positions 排序后直接展示。"
+            view["system"] += ("\n只需原样列清单时可在查询中传 display=list，直接以固定表格结束本轮，无法再写答复。"
+                               "用户指定格式、列、措辞或要求附言，或还要比较、筛选、解释、办理时，省略 display，取结果后自行完成。"
+                               "可用 read_result 按原行号 positions 排序后直接展示。"
                                "已展示清单按 displayPosition 定位，复用原引用。仅标已读的授权阅读无需另行确认。")
             if route.get("trustedPrepare") or route.get("planManage") or route.get("authoringManage"):
                 view["system"] += ("\n明确要求办理且对象可证时直接准备，勿先预览或重查清单。"
