@@ -75,7 +75,7 @@ def fields(key):
         return {"display": dict(type="string", enum=["card"], description="出卡即结束本轮")}
     if key not in LAYOUTS and key != "read_result":
         return {}
-    spec = {"display": dict(type="string", enum=["list"], description="固定表格直接终答，定制格式或附言须省略")}
+    spec = {"display": dict(type="string", enum=["list"], description="单清单固定表格终答，合答或定制请省略")}
     if key == "read_result" or key in HISTORY:
         spec["positions"] = dict(type="array", items=dict(type="integer", minimum=1),
                                  uniqueItems=True, minItems=1, maxItems=100,
@@ -136,7 +136,8 @@ def continuation_page(args):
 
 def validate(state, call, count):
     if "display" in call["args"]:
-        if ((count != 1 and call["args"]["display"] != "card")
+        # Never consume an explicit row projection as an ordinary unfiltered read.
+        if (("positions" in call["args"] and (count != 1 or state["private"].get("groupedLists")))
                 or "display" not in state["index"][call["key"]]["parameters"]["properties"]):
             raise ValueError
         if call["key"] == "read_result":
@@ -272,10 +273,24 @@ def _scope(key, result, rows, *, selected=False):
     return " 至 ".join(filter(None, (_cell(dates, k) for k in ("startDate", "endDate"))))
 
 
+def remember_grouped_lists(state, calls):
+    """A single display receipt cannot represent a group of requested tables."""
+    if len(calls) < 2 or state["private"].get("groupedLists"):
+        return
+    tables = [c for c in calls if c["key"] in LAYOUTS or c["key"] == "read_result"]
+    if len(tables) < 2 or not any(c["args"].get("display") == "list" for c in tables):
+        return
+    state["private"]["groupedLists"] = True
+    state["view"]["system"] += (
+        "\n组合调用的清单未直接展示。请依据各项结果自行合答，说明未取得的部分。"
+        "本轮后续 display=list 也只返回数据，勿重复调用来展示单表。")
+
+
 def prepare(state, calls, outputs):
     """Only present verified rows with an explicit, bounded scope."""
     if (len(calls) != 1 or calls[0]["args"].get("display") != "list" or state.get("analysis")
-            or state.get("pendingReads") or state.get("confirmedItem") or state.get("choice")
+            or state["private"].get("groupedLists") or state.get("pendingReads")
+            or state.get("confirmedItem") or state.get("choice")
             or state["private"].get("pendingPreview") or not enabled("presentation-use")):
         return
     call, output = calls[0], outputs[0]

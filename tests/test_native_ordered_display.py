@@ -25,6 +25,51 @@ def test_format_is_a_host_decision_and_ordinary_reads_return_to_the_model(setup,
     _only_queries(setup, 1)
 
 
+@pytest.mark.parametrize("endpoint", ["openclaw-web", "openclaw-telegram", "nanobot-web",
+                                      "nanobot-telegram", "pi-web", "pi-telegram"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_grouped_list_requests_return_both_results_and_cannot_finish_with_one(
+        conversation, monkeypatch, endpoint, reverse):
+    from tests.test_native_direct_delivery import CASES, _fixtures
+    from tests.test_native_cross_files import _end
+    service, start, _ = conversation
+    skill, _, _, _, names = _fixtures(service, monkeypatch, "T101")
+    db = CASES["T108"][0]
+    op, view = start(endpoint, "列出可用的助手和数据库")
+    calls = [(skill, {"display": "list"}), (db, {"display": "list"})]
+    if reverse:
+        calls.reverse()
+    view, results = _group(op, view, *calls)
+    methods, databases = results[::-1] if reverse else results
+    source = databases["result"]["sources"][0]["name"]
+    assert methods["items"][0]["name"] == names[0] and source == "合成日志库"
+    assert "未直接展示" in view["toolSession"]["system"]
+    view, _ = _group(op, view, calls[0])
+    view, (invalid,) = _group(op, view, ("read_result", dict(
+        resultRef=methods["resultRef"], display="list", positions=[1])))
+    assert invalid["reason"] == "invalid_display" and not invalid["executed"]
+    view, _ = _group(op, view, ("read_result", dict(resultRef=methods["resultRef"], display="list")))
+    answer = names[0] + " / " + source
+    _end(service, endpoint, op, view, answer, True)
+    _, followup = start(endpoint, "按刚才的顺序")
+    assert "原端已展示的目录或计划" not in followup["toolSession"]["system"]
+
+
+def test_grouped_lists_keep_valid_peer_and_refuse_ambiguous_positions(conversation, monkeypatch):
+    from tests.test_native_direct_delivery import CASES, _fixtures
+    service, start, _ = conversation
+    skill, _, _, _, names = _fixtures(service, monkeypatch, "T101")
+    op, view = start("nanobot-web", "分别列出两个目录")
+    view, (methods, bad) = _group(op, view, (skill, dict(display="list")),
+                                 (CASES["T108"][0], dict(display="list", source_id="")))
+    assert bad["status"] == "invalid_arguments" and not bad["executed"]
+    assert methods["items"][0]["name"] == names[0]
+    view, (bad, sources) = _group(op, view, ("read_result", dict(
+        resultRef=methods["resultRef"], display="list", positions=[1])), (CASES["T108"][0], {}))
+    assert bad["reason"] == "invalid_display" and not bad["executed"]
+    assert sources["result"]["sources"][0]["name"] == "合成日志库"
+
+
 @pytest.mark.parametrize("count", [7, 8])
 def test_direct_table_uses_one_attempt_replays_without_read_and_restores_every_row(setup, count):
     _seed(setup, count, long=True)

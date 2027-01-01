@@ -1116,6 +1116,7 @@ def _advance(db, service, state, claim, outputs):
                 proof["version"] = list(pair)
             state["private"]["displayReceipt"] = proof
     if autonomous:
+        display_tools.remember_grouped_lists(state, claim.calls)
         from .conversation_quality import record_tool_outcomes
         record_tool_outcomes(db, tid, step, claim.calls, outputs, claim.errors or {},
                              state["private"].get("reused", {}), direct=bool(text))

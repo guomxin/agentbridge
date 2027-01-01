@@ -53,7 +53,10 @@ def _invalid(state, call):
         reason, revise = "missing_fields", sorted(missing)
     elif "display" in args or "positions" in args:
         reason = "invalid_display"
-        text = "单独调用直接展示。重排请用本轮完整结果的 resultRef 和不重复的原行号，不传分页或字段。"
+        if state["private"].get("groupedLists"):
+            text = "本轮有组合清单，请省略 display 和 positions，核对各项结果后自行整理答复。"
+        else:
+            text = "重排需单独调用，使用完整结果的 resultRef 和不重复的原行号，不传分页或字段。"
     elif "listRef" in args:
         ref = args["listRef"]
         source = state["private"].get("workflowLists", {}).get(ref) if isinstance(ref, str) else None
