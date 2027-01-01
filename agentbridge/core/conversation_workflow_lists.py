@@ -327,6 +327,24 @@ def _index(state, key, hint, explicit):
                 hint="按 read_result 读取已展示项，可选 fields 缩短结果。")
 
 
+def _watch_summaries(view, receipt, state):
+    """A plain list proves displayed labels, never a target for observation or creation."""
+    from . import conversation_tool_watches as watches
+    limits = state.get("limits", {})
+    if (not (limits.get("previewOnly") or limits.get("noFetch")) or watches.CREATE not in state["index"]
+            or not view.get("shown") or not view["scope"]["complete"]
+            or view["collection"] not in {"sent", "done"} or receipt.get("key") != view["key"]
+            or view["key"] != f"oa_workflow_{view['collection']}_list"):
+        return
+    rows = view["rows"]
+    if (not rows or receipt.get("rowRefs") != [r["rowRef"] for r in rows]
+            or any(r.get("displayPosition") != i for i, r in enumerate(rows, 1))):
+        return
+    return {r["rowRef"]: dict(collection=view["collection"],
+                              **{k: r[k] for k in ("displayPosition", "title", "date") if k in r})
+            for r in rows}
+
+
 def restore(db, service, row, state, audience, *, parent=None):
     """Offer this display only for the selected receipt, never a nearest matching older query."""
     from . import conversation_context as context, conversation_tool_continuation as prior
@@ -359,6 +377,14 @@ def restore(db, service, row, state, audience, *, parent=None):
     proof = dict(prior.proof(db, parent, value), historical=True)
     prior.validate(db, service, row, proof)
     proofs.setdefault(parent["id"], proof)
+    receipt = value.get("displayReceipt", {})
+    displayed = candidates.get(receipt.get("workflow"))
+    if (not explicit and displayed and receipt.get("answer") == value["answer"]
+            and (summaries := _watch_summaries(displayed, receipt, state))):
+        private["watchSummaries"] = summaries
+        private["watchSummaryPin"] = pin
+        private["watchPositions"] = {str(r["displayPosition"]): r["rowRef"] for r in displayed["rows"]}
+        private["resumeExpiry"] = min(private.get("resumeExpiry", float("inf")), value["expires"])
     private["resumeExpiry"] = min(private.get("resumeExpiry", float("inf")),
                                   *(v["expires"] for v in candidates.values()))
     current = private.setdefault("workflowLists", {})

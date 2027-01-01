@@ -182,6 +182,16 @@ def preflight(service, subject, credential, row, state, key, args):
             raise ValueError
         return page["cursor"]
     if key == CREATE:
+        if summaries := state["private"].get("watchSummaries"):
+            rank = args.get("displayPosition")
+            summary = summaries.get(state["private"]["watchPositions"].get(str(rank)))
+            if (type(rank) is not int or not summary or summary["displayPosition"] != rank
+                    or set(args) != {"displayPosition", "preview"}
+                    or state["private"]["watchSummaryPin"] != oa.pin(service, subject, credential, route)
+                    or not any(state.get("limits", {}).get(k) for k in ("previewOnly", "noFetch"))
+                    or state.get("confirmed") or state["private"].get("resumeExpiry", 0) <= time.time()):
+                raise PermissionError
+            return summary
         return target(state, args)
     watches = _resume(state).get("watches", {})
     source = watches.get(args["watchRef"])
@@ -403,6 +413,13 @@ def execute(service, host, credential, row, state, key, args, call_id):
                       events=[_event(item) for item in detail["events"]])}
             if "preview" in args:
                 result["result"]["preview"] = _preview(service, row, state, detail["watch"], args["preview"])
+        elif key == CREATE and state["private"].get("watchSummaries"):
+            # A settings comparison has no target_ref. Keep it out of the management path.
+            candidate = _creation_options(args["preview"])
+            _candidate(service, row, state, candidate)
+            preview = dict(source, proposed=candidate, settingsOnly=True, changed=False, sent=False,
+                           requiresConfirmation=True, markReadConsent=False)
+            result = dict(status="succeeded", result=dict(preview=preview))
         else:
             result = _manage(service, row, state, key, args, source)
     except BusinessWatchError as exc:

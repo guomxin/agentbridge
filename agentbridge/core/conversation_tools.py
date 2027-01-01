@@ -548,6 +548,9 @@ def start(db, service, claim, history, notes, *, on_history_fit=None, initial_to
         pinned = _pending_prepare_keys(state, visible)
         if CREATE in visible and state["private"].get("watchPositions"):
             pinned.add(CREATE)
+            if "preview" in visible[CREATE]["parameters"]["required"]:
+                view["system"] += (f"\n已核验原清单序号。{CREATE} 本轮只在本地比较关注设置，"
+                                   "传 displayPosition 和 preview={} 可预览默认值，不会创建、出卡或回源。")
         # Only the owner's explicit handoff changes catalog priority. No draft is
         # loaded and no action is inferred from the wording of the prompt.
         if SELECTED_PREVIEW in visible and service.daily_work.has_handoff(subject, row["endpoint"]):

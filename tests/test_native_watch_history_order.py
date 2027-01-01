@@ -44,7 +44,12 @@ def history(lab, monkeypatch):
         assert kw["user_subject"] == OWNER
         key, args = kw["capability_name"], kw["arguments"]
         case.calls.append((key, args))
-        if key in ("oa.workflow.history.query", "oa.workflow.history.next"):
+        if key in ("oa.workflow.sent.list", "oa.workflow.done.list"):
+            rows = [dict(title=TITLE if i < 3 else "另一份申请", affair_id=str(1000+i),
+                         date=f"2026-11-0{i}") for i in case.order]
+            result = dict(collection=key.split(".")[2], count=len(rows), total=len(rows),
+                          items=rows, coverage=dict(status="complete", hasMore=False))
+        elif key in ("oa.workflow.history.query", "oa.workflow.history.next"):
             if key.endswith(".query"):
                 assert args["collection"] == case.collection
                 record.update(query_id="fixture-history", state="complete",
@@ -369,6 +374,50 @@ def test_no_fetch_preview_only_uses_delivered_positions_and_never_restores_oa_ha
     assert len(history.calls) == 1 and not history.lab.observe.called
     assert not client.rows("SELECT 1 FROM conversation_actions")
     assert not client.rows("SELECT 1 FROM business_watches")
+
+
+@pytest.mark.parametrize("collection", ["sent", "done"])
+@pytest.mark.parametrize("case", ["preview", "noFetch", "both", "normal", "undelivered", "noHistory", "revoked", "expired"])
+def test_plain_list_only_proves_displayed_watch_settings(history, collection, case):
+    client = history.client
+    client.open("只看流程清单", turn_limits={"previewOnly": True})
+    history.order[:] = [2, 1]
+    direct(history.lab, client.op, client.reply, f"oa_workflow_{collection}_list",
+           {}, shown=case != "undelivered")
+    history.order[:] = [3, 2, 1]
+    if case == "revoked":
+        grant_permissions(history.lab.service.user_grants, OWNER, set(PERMISSIONS) - {"oa.workflow.watch"})
+    if case == "expired":
+        with client.store._connect() as db:
+            db.execute("UPDATE conversation_tool_resume SET expires=0")
+    limits = dict(noFetch=True, previewOnly=True)
+    if case in {"preview", "noFetch", "normal"}:
+        limits = {"preview": dict(previewOnly=True), "noFetch": dict(noFetch=True), "normal": {}}[case]
+    if case == "noHistory":
+        limits["noHistory"] = True
+    view = client.open("只预览原第二项的关注设置", turn_limits=limits)["toolSession"]
+    params = next((t["parameters"] for t in view["tools"] if t["name"] == CREATE), {})
+    fields = params.get("properties", {})
+    if case in {"preview", "noFetch", "both"}:
+        assert fields["displayPosition"]["enum"] == [1, 2]
+        assert "只在本地比较关注设置" in view["system"]
+        assert "preview" in params["required"] and {"rowRef", "proposal"}.isdisjoint(fields)
+        for wrong in (dict(displayPosition=1, proposal={}), dict(displayPosition=3, preview={})):
+            denied, = client.call((CREATE, wrong))
+            assert not denied["executed"]
+        response, = client.call((CREATE, dict(displayPosition=2, preview={})))
+        result = response["result"]["preview"]
+        assert result["displayPosition"] == 2 and result["date"] == "2026-11-01"
+        assert result["collection"] == collection and result["settingsOnly"]
+        assert not result["changed"] and not result["sent"]
+        assert result["proposed"]["interval_seconds"] == 3600
+        assert not {"rowRef", "affair_id", "target_ref"}.intersection(result)
+        client.finish("只预览配置，未创建。")
+    else:
+        assert "displayPosition" not in fields
+    assert len(history.calls) == 1 and not history.lab.observe.called
+    assert not client.rows("SELECT 1 FROM business_watches")
+    assert not client.rows("SELECT 1 FROM conversation_actions")
 
 
 @pytest.mark.parametrize("fault", ["noHistory", "undelivered", "expired", "revoked", "missing"])
