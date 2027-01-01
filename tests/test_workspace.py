@@ -2789,11 +2789,22 @@ class WorkspaceHttpServerTests(unittest.TestCase):
 
                 check_early_auth_rejection(body)
 
+                def check_early_size_rejection(target, limit):
+                    # Length alone exceeds the route's absolute cap. As with
+                    # early auth rejection, do not race a closed socket with a body.
+                    status, _, rejected = _request(port, "POST", target, origin=origin,
+                                                   expect_continue_bytes=limit + 1, **auth)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(rejected["error"]["code"], "INVALID_REQUEST")
+                    self.assertEqual(rejected["error"]["message"], "invalid request body length")
+
+                check_early_size_rejection("/api/logout", 128 * 1024)
+                check_early_size_rejection(path, 514 * 1024)
+
                 # The JSON object is unchanged by padding, so these failures must
                 # come from the wire byte budget, before any action is dispatched.
                 ordinary = b'{"action":"list","data":{}}'
                 for target, raw in [(path, ordinary.ljust(128 * 1024 + 1)),
-                                    ("/api/logout", b"{}".ljust(128 * 1024 + 1)),
                                     (path, body.ljust(386 * 1024 + 1))]:
                     with self.subTest(target=target, length=len(raw)):
                         status, _, _ = _request(port, "POST", target, body=raw, origin=origin, **auth)
@@ -2833,9 +2844,8 @@ class WorkspaceHttpServerTests(unittest.TestCase):
                             "SKILL.md": value["instructions"], **value["references"]})
                         self.assertEqual(set(fresh["bundle"]["manifest"]["profiles"]), set("abcdefgh"))
 
-                for raw in (wire.ljust(514 * 1024 + 1),
-                            json.dumps({**request, "owner": "user-b"}).encode()):
-                    self.assertEqual(_request(port, "POST", path, body=raw, origin=origin, **auth)[0], 400)
+                raw = json.dumps({**request, "owner": "user-b"}).encode()
+                self.assertEqual(_request(port, "POST", path, body=raw, origin=origin, **auth)[0], 400)
 
                 # Transport headroom never expands the saved content contract.
                 request["data"].update(expected_revision=4, request_key="over-content")
