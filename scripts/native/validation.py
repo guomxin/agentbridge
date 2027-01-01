@@ -217,7 +217,7 @@ NATIVE_TESTS = {
         'tests/test_native_workspace_read_cost.py',
     ),
     'agentbridge/core/conversation_tool_watches.py': (
-        'tests/test_native_watch_history_order.py',
+        'tests/test_native_watch_history_order.py', 'tests/test_native_restricted_actions.py',
         'tests/test_native_watches.py', 'tests/test_business_watches.py', 'tests/test_business_watch_service.py',
     ),
     'agentbridge/core/conversation_tool_reports.py': (*DATABASE_READ_TESTS, 'tests/test_native_reports.py'),

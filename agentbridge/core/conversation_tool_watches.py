@@ -126,11 +126,14 @@ def _resume(state):
 def target(state, args):
     rows = _resume(state).get("rows", {})
     positions = state["private"].get("watchPositions")
-    if state.get("limits", {}).get("noFetch"):
-        if (not positions or "preview" not in args or "proposal" in args
+    # Only cross-turn previews need the receipt-bound map and its expiry.
+    # Locally held rows still use the normal preview-only schema in preflight.
+    if "watchPreviewRows" in state["private"]:
+        if (not state.get("limits", {}).get("noFetch") or not positions
+                or "preview" not in args or "proposal" in args
                 or state["private"].get("resumeExpiry", 0) <= time.time()):
             raise PermissionError
-        rows = state["private"].get("watchPreviewRows", {})
+        rows = state["private"]["watchPreviewRows"]
     if positions is not None:
         rank = args.get("displayPosition")
         if type(rank) is not int or "rowRef" in args:

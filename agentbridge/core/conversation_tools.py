@@ -504,7 +504,7 @@ def start(db, service, claim, history, notes, *, on_history_fit=None, initial_to
                                "复用已有结果。直接用已提供的函数，无需预查业务域或助手。查全量不加筛选。"
                                "缺少所需能力且用户禁止替代时直接说明，不试探其他来源。")
             view["system"] += ("\n用户指定格式、列、措辞、分隔符、附言，或还要比较、筛选、解释、办理时必须省略 display，自行答复。"
-                               "限制读取范围不等于要求表格。仅需原样表格时传 display=list，以固定表格结束本轮，无法再写答复。"
+                               "限制读取范围不覆盖上述要求。普通清单查询默认传 display=list，直接以固定表格结束本轮并保留可选序号。"
                                "查库内数据或使用助手方法时，目录只作中间结果，省略 display。"
                                "可用 read_result 按原行号 positions 排序后直接展示。"
                                "已展示清单按 displayPosition 定位，复用原引用。仅标已读的授权阅读无需另行确认。")
