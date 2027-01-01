@@ -147,6 +147,8 @@ def _watch(state, watch):
     hints = state["private"].setdefault("hints", {}).setdefault("oa", {}).setdefault("watches", {})
     source = {k: watch[k] for k in ("watch_id", "version", "title", "interval_seconds", "expires_at", "event_types")}
     source["pushCount"] = len(watch.get("endpoint_ids", []))
+    if source["pushCount"]:
+        source["recipientCodes"] = [_recipient_code(eid) for eid in watch["endpoint_ids"]]
     # Replace older versions, never promote a newly observed version to a user selection.
     for ref, old in list(resume.items()):
         if old["watch_id"] == watch["watch_id"] and old != source:
@@ -165,6 +167,8 @@ def _watch(state, watch):
         # A visible comparison aid only. An operation still needs an issued
         # reference, owner binding, version and an explicit confirmation.
         public["watchCode"] = hints[ref]["watchCode"] = _watch_code(watch)
+        if source["pushCount"]:
+            public["recipientCodes"] = source["recipientCodes"]
     if watch.get("snapshot"):
         public["snapshot"] = _workflow_row(watch["snapshot"])
     return public
@@ -172,6 +176,10 @@ def _watch(state, watch):
 
 def _watch_code(watch):
     return digest(["watch", watch["watch_id"]])[:12].upper()
+
+
+def _recipient_code(eid):
+    return digest(["watch-recipient", eid])[:12].upper()
 
 
 def _event(item):
@@ -201,8 +209,14 @@ def summary(state, args):
             options["expires_at"] = current["expires_at"]
         if "endpointRefs" not in options and "pushCount" in current:
             options["保留原提醒端点数"] = current["pushCount"]
+            if current.get("recipientCodes"):
+                options["保留原提醒端核对码"] = current["recipientCodes"]
     if "endpointRefs" in options:
-        options["telegram"] = _hosts(state, options.pop("endpointRefs"))
+        selected = options.pop("endpointRefs")
+        options["telegram"] = _hosts(state, selected)
+        if selected:
+            codes = {ref: _recipient_code(eid) for eid, ref in state["private"]["watchEndpoints"].items()}
+            options["提醒端核对码"] = [codes[ref] for ref in selected]
     if "watchRef" in args and state["route"].get("autonomy"):
         return dict(args, 关注核对码=_watch_code(_resume(state)["watches"][args["watchRef"]]), proposal=options)
     return dict(args, proposal=options)
@@ -247,9 +261,10 @@ def _manage(service, row, state, key, args, source):
     options = dict(args.get("proposal", {}))
     if "endpointRefs" in options:
         options["endpoint_ids"] = _candidate(service, row, state, options)
+        if options["endpoint_ids"]:
+            options["recipient_choices"] = {eid: state["private"]["watchEndpointProofs"][eid]
+                                            for eid in options["endpoint_ids"]}
         del options["endpointRefs"]
-    if key == CREATE or args["action"] == "resume":
-        options["allow_mark_read"] = True
     if key == CREATE:
         _verify_target(watches, subject, source)
         options.update(target_ref=source["target_ref"], idempotency_key=digest(["native-watch", subject, state["actionId"]]))
@@ -258,6 +273,8 @@ def _manage(service, row, state, key, args, source):
         current = watches.get(subject, source["watch_id"])["watch"]
         if any(current[k] != source[k] for k in ("watch_id", "title", "version")):
             return {"status": "stale", "nextStep": "关注已变化，请重新查看并确认。"}
+        if args["action"] == "resume" and not current["allow_mark_read"]:
+            return {"status": "unavailable", "nextStep": "该关注已限制标为已读。请本人在工作台调整后再恢复。"}
         options.update(action=args["action"], expected_version=source["version"])
         outcome = watches.update(subject, source["watch_id"], options)
     saved = outcome["watch"]
@@ -270,30 +287,21 @@ def _manage(service, row, state, key, args, source):
 def _endpoints(service, row, state):
     """Expose opaque, turn-local choices only. Never return downstream identifiers."""
     from uuid import uuid4
-    from .oa_daily_digest import check_digest_telegram_endpoint
-    subject = row["subject"]
-    owned = {e["endpoint_id"]: e for e in service.tasks.list_endpoints(
-        user_subject=subject, active_only=True, limit=500)}
+    from .business_watch_authority import choice_id
     refs = state["private"].setdefault("watchEndpoints", {})
     stamps = state["private"].setdefault("watchEndpointProofs", {})
     options = {}
-    for endpoint in service.business_watch.options(subject)["endpoints"]:
-        identity = endpoint["endpoint_id"]
-        if identity not in owned:
+    for endpoint in service.business_watch._recipient_endpoints(row["subject"]):
+        if endpoint["client_type"] != "telegram":
             continue
-        if endpoint["client_type"] == "telegram":
-            try:
-                with service.tasks._connect() as db:
-                    db.execute("BEGIN")
-                    checked = check_digest_telegram_endpoint(db, subject, identity)
-            except (ValueError, PermissionError):
-                continue
-            if stamps.get(identity) != checked["_binding_hash"]:
-                stamps[identity] = checked["_binding_hash"]
-                refs[identity] = uuid4().hex
-        ref = refs.setdefault(identity, uuid4().hex)
-        options[ref] = dict(endpointRef=ref, channel=endpoint["client_type"],
-                            host=owned[identity]["agent_host"], current=identity == row["endpoint"])
+        identity = endpoint["endpoint_id"]
+        stamp = choice_id(identity, endpoint["_proof"])
+        if stamps.get(identity) != stamp:
+            stamps[identity] = stamp
+            refs[identity] = uuid4().hex
+        ref = refs[identity]
+        options[ref] = dict(endpointRef=ref, recipientCode=_recipient_code(identity), channel=endpoint["client_type"],
+                            host=endpoint["agent_host"], current=identity == row["endpoint"])
     state["private"]["watchHosts"] = {k: v["host"] for k, v in options.items() if v["channel"] == "telegram"}
     return options
 
@@ -332,6 +340,8 @@ def execute(service, host, credential, row, state, key, args, call_id):
             result = {"status": "succeeded", "result": public}
         elif key == GET:
             detail = watches.get(subject, source["watch_id"])
+            if "preview" in args and source["version"] != detail["watch"]["version"]:
+                return {"status": "stale", "nextStep": "关注已更新，请重新查看后再比较设置。"}
             result = {"status": "succeeded", "result": dict(watch=_watch(state, detail["watch"]),
                       events=[_event(item) for item in detail["events"]])}
             if "preview" in args:
@@ -341,7 +351,8 @@ def execute(service, host, credential, row, state, key, args, call_id):
     except BusinessWatchError as exc:
         if exc.code == "WATCH_SESSION_UNAVAILABLE":
             return {"status": "login_required", "nextStep": "登录 OA"}
-        if exc.code in ("WATCH_REFERENCE_EXPIRED", "WATCH_REFERENCE_INVALID", "BUSINESS_WATCH_VERSION_CONFLICT"):
+        if exc.code in ("WATCH_REFERENCE_EXPIRED", "WATCH_REFERENCE_INVALID", "BUSINESS_WATCH_VERSION_CONFLICT",
+                        "WATCH_ENDPOINT_CHANGED", "WATCH_AUTHORITY_CHANGED"):
             return {"status": "stale", "nextStep": "请重新查看流程或关注列表后再确认。"}
         if key in SINGLE_ONLY and state.get("confirmed"):
             raise

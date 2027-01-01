@@ -850,6 +850,11 @@ class TaskHubStore:
                         "client endpoint is already bound to another user"
                     )
                 endpoint_id = existing["endpoint_id"]
+                if (existing["state"] != "active" or existing["account_id"] != normalized_account or
+                        any(existing[k] != values[k] for k in (
+                            "client_type", "external_subject", "conversation_ref", "token_id"))):
+                    from .business_watch_authority import invalidate_destination
+                    invalidate_destination(connection, user_subject, endpoint_id, rebind=True)
                 existing_capabilities = set(
                     json.loads(existing["capabilities_json"])
                 )
@@ -4680,6 +4685,16 @@ class TaskHubStore:
                                         endpoint["endpoint_key"], pairing_token_id, pairing_protocol):
                     return []
             predicate, parameters = _delivery_scope(connection, ownership, endpoint)
+            # A lost lease after the host received watch text is ambiguous.
+            # Do not issue a second send. Unopened claims remain recoverable.
+            connection.execute("""
+                UPDATE notification_outbox SET state='failed', updated_at=?,
+                    payload_json=json_set(payload_json,'$.watchOutcome','delivery_unknown')
+                WHERE user_subject=? AND endpoint_id=? AND state='delivering' AND next_attempt_at<=?
+                    AND payload_type='task_event'
+                    AND json_extract(payload_json,'$.eventType') IN ('business_watch.changed','business_watch.completed')
+                    AND json_extract(payload_json,'$.watchDispatchAttempt')=attempt_count
+                """, (now, user_subject, endpoint_id, now))
             connection.execute(f"""
                 UPDATE notification_outbox AS d SET state='failed', updated_at=?
                 WHERE d.user_subject=? AND d.endpoint_id=? AND d.state IN ('pending','deferred','delivering')
@@ -4769,6 +4784,7 @@ class TaskHubStore:
         expected_attempt_count: int | None = None,
         terminal_failure: bool = False,
         service_message_id: int | None = None,
+        watch_ack: str | None = None,
     ) -> dict:
         if expected_attempt_count is not None and (type(expected_attempt_count) is not int or not 1 <= expected_attempt_count <= 5):
             raise ValueError("notification attempt count is invalid")
@@ -4797,6 +4813,18 @@ class TaskHubStore:
                 # the lease now owned by another attempt. Legacy callers keep
                 # their existing behavior when no attempt fence is supplied.
                 return _outbox_from_row(row)
+            if watch_ack is not None:
+                issued = json.loads(row["payload_json"]).get("watchDispatchAttempt") == expected_attempt_count
+                if succeeded and not issued:
+                    # A no-op after revocation is not a confirmed delivery.
+                    succeeded, watch_ack = False, "revoked"
+                if watch_ack == "legacy":
+                    watch_ack = ("sent" if succeeded else "not_sent" if defer_until_activity or not issued
+                                 else "delivery_unknown")
+                terminal_failure = watch_ack in ("revoked", "delivery_unknown")
+                connection.execute("""UPDATE notification_outbox
+                    SET payload_json=json_set(payload_json,'$.watchOutcome',?) WHERE delivery_id=?""",
+                    (watch_ack, delivery_id))
             if succeeded:
                 connection.execute(
                     """

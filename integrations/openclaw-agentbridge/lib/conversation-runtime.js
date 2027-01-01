@@ -9,6 +9,18 @@ import { watchGeneration } from './conversation-native.js';
 
 export const runtimeModelSupported = value => typeof value === 'string'
   && /^openai\/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(value);
+export const acceptsImageInput = input => Array.isArray(input) && input.includes('image');
+
+export function configuredImages(cfg, pinned) {
+  const [provider, id] = pinned.split('/');
+  const models = cfg?.models?.providers?.[provider]?.models;
+  if (models != null && !Array.isArray(models)) return false;
+  const selected = models?.filter(m => m?.id === id) ?? [];
+  // Absent overrides use OpenClaw's built-in catalog. The actual resolved
+  // model must still advertise image input before sending a single page.
+  if (!selected.length) return runtimeModelSupported(pinned);
+  return selected.length === 1 && acceptsImageInput(selected[0].input);
+}
 const BASE = 'https://chatgpt.com/backend-api/codex';
 const URL = BASE + '/responses';
 
@@ -39,7 +51,7 @@ export async function loadRuntimeSdk(entry = process.argv[1]) {
   };
 }
 
-async function prepare(api, sdk, modelId) {
+async function prepare(api, sdk, modelId, withImages) {
   check(api.runtime.version === '2026.7.1' && typeof api.runtime.llm?.complete === 'function');
   const cfg = api.runtime.config.current();
   const agentId = sdk.resolveDefaultAgentId(cfg);
@@ -50,6 +62,7 @@ async function prepare(api, sdk, modelId) {
     && (!selection.runtimeProvider || selection.runtimeProvider === 'openai')
     && model?.provider === 'openai' && model.id === modelId
     && model.api === 'openai-chatgpt-responses' && model.baseUrl === BASE
+    && (!withImages || acceptsImageInput(model.input))
     && !Object.keys(model.headers ?? {}).length && !sdk.getModelProviderRequestTransport(model)
     && ['oauth', 'token'].includes(auth?.mode) && auth.profileId && auth.source === 'profile:' + auth.profileId
     && (!selection.profileId || selection.profileId === auth.profileId)
@@ -90,9 +103,13 @@ export async function runtimeNativeReply(api, pinned, ticket, active, load = loa
   const send = (body, allowed, authorize, preview) => watchGeneration(ticket, active, async parent => {
     const abort = new AbortController();
     const signal = AbortSignal.any([parent, abort.signal, AbortSignal.timeout(90000)]);
-    const current = () => active() && !signal.aborted;
+    const payload = JSON.parse(body);
+    const withImages = payload.input.some(item => Array.isArray(item.content) &&
+      item.content.some(part => part.type === 'input_image'));
+    const current = () => active() && !signal.aborted &&
+      (!withImages || configuredImages(api.runtime.config.current(), pinned));
     check(current());
-    const selected = await prepare(api, sdk, modelId);
+    const selected = await prepare(api, sdk, modelId, withImages);
     const { agentId, auth, headers } = selected;
     identity ??= { agentId, agentDir: selected.agentDir, mode: auth.mode, profile: auth.profileId, key: auth.apiKey };
     const sameAccount = value => value.agentId === identity.agentId && value.agentDir === identity.agentDir
@@ -115,7 +132,7 @@ export async function runtimeNativeReply(api, pinned, ticket, active, load = loa
             && init.body === body && outgoing.get('authorization') === 'Bearer ' + auth.apiKey
             && outgoing.get('accept') === 'text/event-stream' && outgoing.get('content-type') === 'application/json');
           if (started) {
-            const fresh = await prepare(api, sdk, modelId);
+            const fresh = await prepare(api, sdk, modelId, withImages);
             check(sameAccount(fresh) && current());
           }
           started = true;
@@ -157,7 +174,7 @@ export async function runtimeNativeReply(api, pinned, ticket, active, load = loa
       },
     });
     try {
-      const response = await client.responses.create(JSON.parse(body), {
+      const response = await client.responses.create(payload, {
         signal, headers: { Accept: 'text/event-stream' },
       }).asResponse();
       check(current() && lease?.response === response);

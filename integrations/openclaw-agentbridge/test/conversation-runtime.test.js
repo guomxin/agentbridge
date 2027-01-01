@@ -4,6 +4,7 @@ import { nativeRequest } from '../lib/conversation-native.js';
 import { readResponses } from '../lib/conversation-responses.js';
 const RUNTIME_MODEL = 'openai/gpt-5.6-luna';
 import { loadRuntimeSdk, runtimeNativeReply } from '../lib/conversation-runtime.js';
+import { capability } from '../lib/conversation-page.js';
 
 const model = RUNTIME_MODEL.split('/')[1];
 const tool = { name: 'search', description: '查询', parameters: { type: 'object' } };
@@ -94,11 +95,12 @@ test('Responses stream accepts omitted added arguments with direct output_item.d
 const baseUrl = 'https://chatgpt.com/backend-api/codex';
 const sdkFile = process.env.AGENTBRIDGE_TEST_OPENCLAW_SSRF_MODULE;
 const endpoint = baseUrl + '/responses';
-async function exercise({ change, fail, deny, useSdk, twice, firstResponse, active = () => true, control }) {
+async function exercise({ change, fail, deny, useSdk, twice, firstResponse, active = () => true, control,
+  materials, config = {}, onCheck }) {
   const actions = [], logs = [], requests = [];
-  const api = { runtime: { version: '2026.7.1', config: { current: () => ({}) }, llm: { complete: assert.fail } },
+  const api = { runtime: { version: '2026.7.1', config: { current: () => config }, llm: { complete: assert.fail } },
     logger: { info: line => logs.push(line) } };
-  const { body, allowed } = request();
+  const { body, allowed } = request(materials ? { materials } : {});
   let count = 0;
   class Stub {
     constructor(opts) {
@@ -134,6 +136,7 @@ async function exercise({ change, fail, deny, useSdk, twice, firstResponse, acti
     assert.equal(pinned, RUNTIME_MODEL);
     const run = () => send(body, allowed, async () => {
       actions.push('check');
+      onCheck?.();
       if (deny && requests.length) throw Object.assign(new Error('denied'), { code: 'ECONNRESET' });
     });
     const value = await run();
@@ -154,6 +157,32 @@ async function exercise({ change, fail, deny, useSdk, twice, firstResponse, acti
   }
   return { result, actions };
 }
+
+test('shared image pages follow the pinned model on every attempt, including after authorization', async () => {
+  const selected = { id: model, input: ['text', 'image'] };
+  const config = { models: { providers: { openai: { models: [selected] } } } };
+  const image = Buffer.from([255,216,255,10,12]).toString('base64');
+  const materials = [{ text: '正文', image }];
+  const sent = ['check', 'send', 'release'];
+  const vision = r => { r.model.input = ['text', 'image']; };
+  assert.equal(capability({ config }, RUNTIME_MODEL).images, true);
+  assert.deepEqual(await exercise({ config, materials, fail: vision }), { result: { answer: 'answer' }, actions: sent });
+  for (const input of [undefined, ['text'], 'no-image']) {
+    assert.deepEqual(await exercise({ config, materials, fail: r => { r.model.input = input; } }),
+      { result: 'stopped', actions: [] });
+  }
+  assert.deepEqual(await exercise({ config, materials, twice: true, fail: (r,n) => { if (n === 1) vision(r); } }),
+    { result: 'stopped', actions: sent });
+  assert.deepEqual(await exercise({ config, materials, fail: vision, onCheck: () => { selected.input = ['text']; } }),
+    { result: 'stopped', actions: ['check'] });
+  for (const input of [undefined, ['text'], 'no-image']) {
+    selected.input = input;
+    assert.equal(capability({ config }, RUNTIME_MODEL).images, false);
+    assert.deepEqual(await exercise({ config, materials, fail: vision }), { result: 'stopped', actions: [] });
+    assert.deepEqual(await exercise({ config, materials: [{ text: '正文', image: '' }] }),
+      { result: { answer: 'answer' }, actions: sent });
+  }
+});
 
 test('H01: foreign routes, injected continuation or credentials stop before check or egress', async () => {
   for (const change of [r => r.url += '?other', r => r.method = 'GET', r => r.headers.authorization = 'Bearer other',

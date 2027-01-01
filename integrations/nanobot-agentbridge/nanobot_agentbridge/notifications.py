@@ -108,7 +108,7 @@ async def notifications(host, record, action, body, *, paired_session=None):
             await scope(session, meta, record)
         endpoint_params = {"agent_host": req.get("hostType", "nanobot"), "endpoint_key": req["endpointKey"]}
 
-        async def ack(delivery, attempt, succeeded, artifact_outcome=None, *, telegram_message_id=None):
+        async def ack(delivery, attempt, succeeded, artifact_outcome=None, *, telegram_message_id=None, watch_outcome=None):
             reply = await session.call_tool(
                 "agentbridge_host_notification_ack",
                 {
@@ -118,6 +118,7 @@ async def notifications(host, record, action, body, *, paired_session=None):
                     "succeeded": succeeded,
                     "retry_after_seconds": 5,
                     **({"artifact_outcome": artifact_outcome} if artifact_outcome else {}),
+                    **({"watch_outcome": watch_outcome} if watch_outcome else {}),
                     **({"telegram_message_id": telegram_message_id} if telegram_message_id is not None else {}),
                 },
                 meta=meta,
@@ -209,7 +210,11 @@ async def notifications(host, record, action, body, *, paired_session=None):
             if outcome is not None and (not claim[0].startswith("artifact:") or outcome not in ("attachment_sent", "delivery_unknown")
                                         or ok != (outcome == "attachment_sent")):
                 raise web.HTTPBadRequest()
-            return {"recorded": await ack(delivery, attempt, ok, outcome)}
+            watch_outcome = body.get("watchOutcome")
+            if watch_outcome is not None and (
+                    not claim[0].startswith("watch:") or ok or watch_outcome not in ("not_sent", "delivery_unknown")):
+                raise web.HTTPBadRequest()
+            return {"recorded": await ack(delivery, attempt, ok, outcome, watch_outcome=watch_outcome)}
         claim_args = {
             **endpoint_params,
             "limit": 32,
@@ -636,23 +641,17 @@ class TerminalMessages:
         ).fetchone()
         return bool(row and row[0] == "delivered")
 
-    def _ack_receipt(self, binding, delivery, run_id, attempt, delivered):
+    def _ack_receipt(self, binding, delivery, run_id, attempt, delivered, *, watch_outcome=None):
+        body = {"binding": dict(binding), "deliveryId": delivery, "runId": run_id,
+                "attempt": attempt, "delivered": bool(delivered)}
+        if watch_outcome is not None:
+            body["watchOutcome"] = watch_outcome
         if self.async_io:
             from .channel_steps import Request, one
-            request = Request("telegram-notification-receipt", {"binding": dict(binding),
-                "deliveryId": delivery, "runId": run_id, "attempt": attempt, "delivered": bool(delivered)})
+            request = Request("telegram-notification-receipt", body)
             self.steps.submit(("notification-receipt", delivery, attempt), one(request))
             return
-        self.pilot.gateway._request(
-            "telegram-notification-receipt",
-            {
-                "binding": binding,
-                "deliveryId": delivery,
-                "runId": run_id,
-                "attempt": attempt,
-                "delivered": bool(delivered),
-            },
-        )
+        self.pilot.gateway._request("telegram-notification-receipt", body)
 
     def _deliver_terminal_event(self, chat, binding, digest, event, original_message):
         from .telegram_errors import TelegramUnavailable, numeric

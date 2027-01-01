@@ -13,6 +13,7 @@ import sqlite3
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from agentbridge.core.business_watches import BusinessWatchError
+from agentbridge.core.business_watch_authority import delivery_generation
 from agentbridge.core.conversation_heads import paused
 from agentbridge.core.tasks import TaskIntegrityError, TaskNotFound
 
@@ -78,11 +79,16 @@ def on_watch_change(service, connection: sqlite3.Connection, event: dict, privat
     connection.execute("UPDATE task_subscriptions SET state='paused',updated_at=? WHERE task_id=?", (now, task_id))
     selected = set(private_watch.get("endpoints") or [])
     pair_proofs = {}
+    generations = {}
     for endpoint in endpoints:
         if endpoint["endpoint_id"] not in selected or str(endpoint["client_type"]).lower() in {"web", "webchat"}:
             continue
         if paused(connection, owner, endpoint["endpoint_id"]):
             continue
+        generation = delivery_generation(connection, owner, watch_id, endpoint["endpoint_id"])
+        if not generation:
+            continue
+        generations[endpoint["endpoint_id"]] = generation
         if endpoint["agent_host"] in {"nanobot", "pi"}:
             from agentbridge.core.endpoint_instances import endpoint_instances
             from agentbridge.workspace.telegram_pilot_links import mirror_binding, mirror_pair_proof, mirror_sender_ids
@@ -103,9 +109,17 @@ def on_watch_change(service, connection: sqlite3.Connection, event: dict, privat
             "VALUES (?,?,?,?,?,'active',?,?) ON CONFLICT(task_id,endpoint_id) DO UPDATE SET "
             "event_filters_json=excluded.event_filters_json,state='active',updated_at=excluded.updated_at",
             (str(uuid4()), task_id, endpoint["endpoint_id"], owner, _json(sorted(WATCH_EVENT_TYPES)), now, now))
-    service.tasks._append_event(connection, task_id=task_id, user_subject=owner,
+    event_id = service.tasks._append_event(connection, task_id=task_id, user_subject=owner,
         event_type=_EVENT_TYPES[event["event_type"]], payload={"watchId": watch_id, "sequence": sequence},
         causation_ref=causation, created_at=now, watch_pair_proofs=pair_proofs)
+    # Keep the owner-only timeline reference unchanged. The destination's
+    # generation exists on its outbox row only. Pre-upgrade validators reject
+    # unknown reference fields, so they cannot replay a newer queued delivery.
+    triggered = private_watch.get("triggered_at") or now
+    connection.executemany("""UPDATE notification_outbox SET payload_json=json_set(
+        payload_json,'$.payload.generation',?,'$.watchTriggeredAt',?)
+        WHERE event_id=? AND endpoint_id=? AND user_subject=?""",
+        ((value, triggered, event_id, eid, owner) for eid, value in generations.items()))
 
 
 def _display(value, maximum):
@@ -130,9 +144,16 @@ def _summary(watch, event, rules):
     return "\n".join(lines)
 
 
-def _current_delivery_watch(service, owner, watch_id, endpoint_id):
+def _current_delivery_watch(service, owner, watch_id, endpoint_id, delivery, generation):
     with service.tasks._connect() as db:
-        if paused(db, owner, endpoint_id):
+        db.execute("BEGIN")
+        if (paused(db, owner, endpoint_id) or not generation
+                or delivery_generation(db, owner, watch_id, endpoint_id) != generation):
+            return None
+        current = db.execute("""SELECT payload_json FROM notification_outbox
+            WHERE delivery_id=? AND user_subject=? AND endpoint_id=? AND event_id=?""",
+            (delivery["delivery_id"], owner, endpoint_id, delivery["event_id"])).fetchone()
+        if not current or json.loads(current[0]) != delivery["payload"]:
             return None
     watches = service.business_watch
     if watches.controls.is_paused(owner):
@@ -149,12 +170,36 @@ def _current_delivery_watch(service, owner, watch_id, endpoint_id):
     return watch
 
 
-def validate_watch_delivery(service, delivery: dict) -> dict | None:
+def _issue(service, delivery, watch):
+    """Fence the disclosure that can lead to a send, before returning text."""
+    from .tasks import _utc_now
+    owner, eid, wid = delivery["user_subject"], delivery["endpoint_id"], watch["watch_id"]
+    with service.tasks._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = service.business_watch.store._owned(db, wid, owner)
+        if (watch["version"] != current["version"] or paused(db, owner, eid)
+                or service.business_watch.controls.is_paused(owner, connection=db)
+                or delivery_generation(db, owner, wid, eid) != delivery["payload"]["payload"]["generation"]):
+            return False
+        now = _utc_now()
+        # OpenClaw rechecks immediately before transport. Reissuing the same
+        # live lease does not reset its first disclosure time or extend it.
+        return db.execute("""UPDATE notification_outbox SET payload_json=json_set(payload_json,
+            '$.watchDispatchAttempt',attempt_count,'$.watchDispatchAt',CASE
+                WHEN json_extract(payload_json,'$.watchDispatchAttempt')=attempt_count
+                THEN json_extract(payload_json,'$.watchDispatchAt') ELSE ? END)
+            WHERE delivery_id=? AND user_subject=? AND endpoint_id=? AND state='delivering'
+              AND attempt_count=? AND next_attempt_at>? AND json_type(payload_json,'$.payload.invalidated') IS NULL""",
+            (now, delivery["delivery_id"], owner, eid, delivery["attempt_count"], now)).rowcount == 1
+
+
+def validate_watch_delivery(service, delivery: dict, *, issue=False) -> dict | None:
     """Return ephemeral, currently authorized content for claim/ACK, or None.
 
     ``delivery`` is the real ``TaskHubStore.claim_outbox/get_delivery`` shape.
     The caller handles None as no-op/cancelled, without a payload retry. This
-    function performs no OA read, model call, task execution or delivery write.
+    function performs no OA read, model call or task execution. Only a host
+    request for the actual message records the disclosure on the lease.
     """
     try:
         wrapper = delivery["payload"]
@@ -163,7 +208,7 @@ def validate_watch_delivery(service, delivery: dict) -> dict | None:
                 or wrapper.get("eventId") != delivery.get("event_id")):
             return None
         reference = wrapper.get("payload")
-        if not isinstance(reference, dict) or set(reference) != {"watchId", "sequence"}:
+        if not isinstance(reference, dict) or set(reference) != {"watchId", "sequence", "generation"}:
             return None
         watch_id, sequence = reference["watchId"], reference["sequence"]
         if not isinstance(watch_id, str) or type(sequence) is not int or sequence < 1:
@@ -174,7 +219,7 @@ def validate_watch_delivery(service, delivery: dict) -> dict | None:
         task = service.tasks.get_task(delivery["task_id"], user_subject=owner)
         if task["summary"] != {"businessWatchId": watch_id}:
             return None
-        watch = _current_delivery_watch(service, owner, watch_id, endpoint_id)
+        watch = _current_delivery_watch(service, owner, watch_id, endpoint_id, delivery, reference["generation"])
         if watch is None:
             return None
         events = service.business_watch.store.history(watch_id, user_subject=owner, limit=1, before_seq=sequence + 1)
@@ -188,8 +233,10 @@ def validate_watch_delivery(service, delivery: dict) -> dict | None:
                 (event["event_type"] != "watch.completed" or sequence != watch["change_seq"])):
             return None
         message = _summary(watch, event, rules)
-        current = _current_delivery_watch(service, owner, watch_id, endpoint_id)
+        current = _current_delivery_watch(service, owner, watch_id, endpoint_id, delivery, reference["generation"])
         if current is None or current["version"] != watch["version"]:
+            return None
+        if issue and not _issue(service, delivery, watch):
             return None
         return {"message": message, "watchId": watch_id, "sequence": sequence,
                 "eventTypes": rules, "observedAt": event["observed_at"]}

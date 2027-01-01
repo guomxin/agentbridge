@@ -21,7 +21,7 @@ SHARED_TOOL_TESTS = (
     'tests/test_material_internal_reads.py', 'tests/test_native_method_sources.py', 'tests/test_native_daily_selection.py',
     'tests/test_native_database_continuity.py', 'tests/test_native_trial_continuity.py',
     'tests/test_native_tool_protocol.py', 'tests/test_native_tool_baseline.py',
-    'tests/test_native_six_endpoints.py', 'tests/test_native_cross_endpoint.py',
+    'tests/test_native_six_endpoints.py', 'tests/test_native_cross_endpoint.py', 'tests/test_native_concurrency.py',
     'tests/test_native_tool_yuque.py', 'tests/test_native_read_routes.py',
     'tests/test_native_read_groups.py', 'tests/test_native_database_history.py',
     'tests/test_native_read_schemas.py', 'tests/test_native_links.py', 'tests/test_central_storage.py',
@@ -409,6 +409,29 @@ NATIVE_TESTS = {
     'tests/support/conversation_acceptance_manifest.py': (
         'tests/test_conversation_acceptance_manifest.py',
     ),
+    'agentbridge/core/business_watch_authority.py': (
+        'tests/test_business_watch_service.py', 'tests/test_business_watch_notifications.py',
+        'tests/test_business_watch_delivery_races.py', 'tests/test_native_watches.py',
+    ),
+    'tests/watch_recipients.py': (
+        'tests/test_business_watch_notifications.py', 'tests/test_business_watch_delivery_races.py',
+    ),
+    'integrations/openclaw-agentbridge/lib/agentbridge-tools.json': (
+        'tests/test_openclaw_tool_catalog.py', 'tests/test_business_watch_mcp.py',
+    ),
+    **{f'integrations/nanobot-agentbridge/nanobot_agentbridge/{part}.py': (
+        'tests/test_nanobot_business_watch.py', 'tests/test_pi_workspace_notifications.py',
+        'tests/test_telegram_notification_delivery_v2.py', 'tests/test_native_nanopi_files.py',
+    ) for part in ('notifications', 'watch_actions', 'watch_delivery')},
+    'tests/support/nanobot_watch_tool_probe.py': ('tests/test_nanobot_business_watch.py',),
+    'tests/support/conversation_upgrade.py': (
+        'tests/test_conversation_fact_scope.py', 'tests/test_conversation_fact_semantics.py',
+    ),
+    **{f'tests/support/conversation_matrix_{part}.py': (
+        'tests/test_conversation_matrix_coverage.py', 'tests/test_conversation_matrix_handoff.py',
+        'tests/test_native_cross_endpoint.py',
+        'tests/test_native_six_endpoints.py', 'tests/test_native_result_isolation.py',
+    ) for part in ('authority', 'directions', 'handoff', 'receipts')},
 }
 
 

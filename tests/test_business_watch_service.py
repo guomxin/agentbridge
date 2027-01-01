@@ -129,9 +129,9 @@ def test_create_requires_both_grants_before_downstream_io(context, missing):
     assert ctx.workers == [] and counts(ctx) == (0, 0, 0)
 
 
-def test_consent_defaults_false_and_rejected_options_never_navigate(context):
+def test_explicit_read_restriction_and_rejected_options_never_navigate(context):
     ctx = context
-    for changes in ({}, {"allow_mark_read": False}, {"allow_mark_read": "true"},
+    for changes in ({"allow_mark_read": False}, {"allow_mark_read": "true"},
                     {"allow_mark_read": True, "endpoint_ids": [ctx.accounts["user-b"]["endpoint_id"]]}):
         with patch("agentbridge.adapters.seeyon_watch.read_workflow_state") as io:
             with pytest.raises(BusinessWatchError):
@@ -440,3 +440,142 @@ def test_same_session_principal_reauthentication_generation_discards_inflight_re
             create(ctx)
     assert error.value.code == "WATCH_SESSION_CHANGED" and counts(ctx) == (0, 0, 0)
     assert ctx.workers[0].closed and not ctx.workers[0].captured
+
+
+def test_watch_create_with_only_mark_read_effect_needs_no_second_authorization(context):
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot()) as io:
+        watch = context.watches.create("user-a", {"target_ref": reference(context)})["watch"]
+    assert watch["state"] == "active" and watch["allow_mark_read"]
+    io.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["grant", "principal"])
+def test_history_reference_and_active_watch_cannot_survive_authority_aba(context, change):
+    ctx = context
+    target = reference(ctx, number=2)
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot()) as io:
+        watch = create(ctx)
+        if change == "grant":
+            grant = ctx.service.user_grants.get("user-a")
+            permissions(ctx, without=["oa.workflow.watch"])
+            grant_permissions(ctx.service.user_grants, "user-a", grant["permissions"])
+        else:
+            sid = ctx.sessions["user-a"]["session_id"]
+            for principal in ("Carol", "Alice"):
+                ctx.service.sessions.rebind_expected_principal(sid, expected_principal_ref=principal, reason="switch")
+                ctx.service.sessions.activate(sid, observed_principal_ref=principal)
+        with pytest.raises(BusinessWatchError):
+            ctx.watches.create("user-a", {"target_ref": target, "allow_mark_read": True})
+        with pytest.raises(BusinessWatchError):
+            ctx.watches.check("user-a", watch["watch_id"], expected_version=watch["version"])
+        io.assert_called_once()
+    assert counts(ctx) == (1, 1, 0)
+
+
+def test_stop_while_probing_prevents_opening_detail(context):
+    ctx = context
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot()) as io:
+        watch = create(ctx)
+        def stop(worker):
+            ctx.watches.update("user-a", watch["watch_id"], {"action": "stop", "expected_version": watch["version"]})
+            return {"authenticated": True, "observed_principal_ref": worker.expected}
+        ctx.probe.side_effect = stop
+        with pytest.raises(BusinessWatchError):
+            ctx.watches.check("user-a", watch["watch_id"], expected_version=watch["version"])
+        io.assert_called_once()
+    assert counts(ctx) == (1, 1, 0)
+
+
+def test_same_workflow_cannot_reopen_a_detail_after_owner_restricted_reading(context):
+    ctx = context
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot()) as io:
+        watch = create(ctx)
+        paused = ctx.watches.update("user-a", watch["watch_id"], {
+            "action": "configure", "allow_mark_read": False, "expected_version": watch["version"]})["watch"]
+        with pytest.raises(BusinessWatchError, match="已限制"):
+            ctx.watches.update("user-a", watch["watch_id"], {
+                "action": "resume", "expected_version": paused["version"]})
+        with pytest.raises(BusinessWatchError, match="暂停"):
+            create(ctx, idempotency_key="different-user-request")
+        io.assert_called_once()
+    assert ctx.watches.get("user-a", watch["watch_id"])["watch"] == paused
+
+
+def test_invalid_baseline_rolls_back_approval_and_creation_receipts(context):
+    ctx = context
+    original = snapshot()
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state",
+               return_value={**original, "current_handlers": ["不匹配"]}):
+        with pytest.raises(BusinessWatchError):
+            create(ctx, idempotency_key="rollback-create")
+    assert counts(ctx) == (0, 0, 0)
+    with ctx.service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM business_watch_create_requests").fetchone()
+
+
+def test_private_approval_receipts_are_disjoint_and_survive_restart(context):
+    from agentbridge.core.business_watch_service import BusinessWatchService
+    from agentbridge.core.business_watch_authority import _PREFIX
+    ctx = context
+    subject = "user-a"
+    public_key = "watch-approval-v1:looks-similar"
+    body = dict(target_ref=reference(ctx), idempotency_key=public_key)
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot()) as io:
+        watch = ctx.watches.create(subject, body)["watch"]
+        wid = watch["watch_id"]
+        private_key = _PREFIX + wid + ":"
+        with pytest.raises(BusinessWatchError):
+            ctx.watches.create(subject, dict(body, idempotency_key=private_key))
+        with pytest.raises(BusinessWatchError):
+            ctx.watches.store.create(user_subject=subject, principal_ref=principal_binding(ctx.sessions[subject]),
+                system_instance=ctx.watches.system_instance, source=dict(source(), collection="done"),
+                title=watch["title"], idempotency_key=private_key, receipt_only=True)
+        restarted = BusinessWatchService(ctx.service)
+        assert restarted.create(subject, body) == {"watch": watch, "reused": True}
+        restarted.check(subject, wid, expected_version=watch["version"])
+        assert io.call_count == 2
+    with ctx.service.tasks._connect() as db:
+        keys = dict(db.execute("SELECT idempotency_key,request_hash FROM business_watch_create_requests"))
+        assert private_key in keys and public_key in keys
+        assert keys[private_key] != keys[public_key]
+    assert "watch-approval-v1" not in str(restarted.get(subject, wid))
+
+
+def test_recipient_changed_during_initial_observation_cannot_be_substituted(context):
+    from tests.watch_recipients import recipient
+    ctx = context
+    endpoint = recipient(ctx.service, "user-a", "8012")
+    def rebind(*_args, **_kwargs):
+        recipient(ctx.service, "user-a", "8012")
+        return snapshot()
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", side_effect=rebind):
+        with pytest.raises(BusinessWatchError) as error:
+            create(ctx, endpoint_ids=[endpoint["endpoint_id"]])
+        assert error.value.code == "WATCH_ENDPOINT_CHANGED"
+    assert counts(ctx) == (0, 0, 0)
+
+
+def test_legacy_watch_keeps_verified_history_and_checks_without_guessing_the_recipient(context):
+    from agentbridge.core.business_watches import BusinessWatchStore
+    from tests.watch_recipients import recipient
+    ctx = context
+    owner = "user-a"
+    endpoint = recipient(ctx.service, owner, "9401")["endpoint_id"]
+    legacy = BusinessWatchStore(ctx.service.db_path)
+    row, _ = legacy.create(user_subject=owner, principal_ref=principal_binding(ctx.sessions[owner]),
+        system_instance=ctx.watches.system_instance, source=dict(source(), collection="done"), title=source()["title"],
+        allow_mark_read=True, endpoints=[endpoint], idempotency_key="pre-upgrade")
+    wid = row["watch_id"]
+    watch = legacy.apply_observation(wid, user_subject=owner, expected_version=row["version"],
+                                     snapshot=snapshot())["watch"]
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot(name="原关注变化")):
+        checked = ctx.watches.check(owner, wid, expected_version=watch["version"])["watch"]
+        assert checked["state"] == "active" and checked["unavailable_endpoint_ids"] == [endpoint]
+        assert not ctx.service.tasks.list_outbox(user_subject=owner)
+    saved = ctx.watches.update(owner, wid, {"action": "configure", "expected_version": checked["version"],
+                                             "endpoint_ids": [endpoint]})["watch"]
+    with patch("agentbridge.adapters.seeyon_watch.read_workflow_state", return_value=snapshot(name="新变化")):
+        result = ctx.watches.check(owner, wid, expected_version=saved["version"])
+        assert len(result["events"]) == 2 and len(ctx.service.tasks.list_outbox(user_subject=owner)) == 1
+    with ctx.service.tasks._connect() as db:
+        assert db.execute("SELECT watch_id FROM business_watch_create_requests WHERE idempotency_key='pre-upgrade'").fetchone()[0] == wid

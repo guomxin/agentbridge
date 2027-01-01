@@ -375,6 +375,7 @@ def claim(
     context_protocol=0,
     media_capability=None,
     tool_request=(None, None),
+    control_route=None,
 ):
     from .conversation_turns import STOP
 
@@ -386,19 +387,22 @@ def claim(
         "UPDATE conversation_turns SET state='running',run=?,prompt=? WHERE id=?", (run, message, row["id"])
     )
     choice = db.execute("SELECT choice FROM conversation_decisions WHERE turn=?", (row["id"],)).fetchone()
-    frozen = db.execute("SELECT preference FROM conversation_turn_bindings WHERE turn=?", (row["id"],)).fetchone()
     context = conversation_context.at_head(db, row)
-    routing = intents.parse(message)
-    if memory.skip_requested(message) or routing.limited:
+    routing = preferred = None
+    if not control_route:
+        routing = intents.parse(message)
+        frozen = db.execute("SELECT preference FROM conversation_turn_bindings WHERE turn=?", (row["id"],)).fetchone()
+        preferred = json.loads(frozen[0]) if frozen else preference(db, row["conversation"])
+    if control_route or memory.skip_requested(message) or routing.limited:
         context["options"]["skipMemory"] = True
     return Claim(
         dict(row, context=context, input_budget=input_budget, context_protocol=context_protocol,
              media_capability=consent.capability(media_capability),
-             tool_request=tool_request),
+             tool_request=tool_request, control_route=control_route),
         run,
         message,
         json.loads(choice[0]) if choice else None,
-        json.loads(frozen[0]) if frozen else preference(db, row["conversation"]),
+        preferred,
         routing,
     )
 
@@ -729,6 +733,29 @@ def _prepare(db, service, claim, decision):
     return dict(mode="shared", turnId=tid, snapshotId=snapshot, history=history, **payload)
 
 
+def _resolve_control(store, service, host, token, claim, still_active):
+    """Handle only exact private controls and one-use attachment confirmations."""
+    from . import conversation_commands
+    from .conversation_turns import STOP
+
+    row = claim.row
+    if row["context"]["selection"] == "unavailable":
+        decision = quality.direct("未能核实这条引用。请切换到原会话并选择已投递的消息。",
+                                  "reselect", "reference_unavailable")
+    elif media.confirmation(claim.message):
+        try:
+            decision = media.resolve(store, claim)
+        except media.Refused as exc:
+            decision = exc.decision("attachment")
+    else:
+        decision = conversation_commands.resolve(store, service, host, token, claim, still_active)
+    with store_transaction(store) as db:
+        if not _live(db, claim):
+            return STOP
+        return _prepare(db, service, claim, decision or quality.direct(
+            "该操作已不可用，请重新选择。", "reselect", "task_scope"))
+
+
 def resolve_claim(store, service, host, token, claim):
     from .conversation_turns import STOP
 
@@ -741,6 +768,11 @@ def resolve_claim(store, service, host, token, claim):
         row = claim.row
         row["tool_route"] = tool_catalog.select(row, host, *row.get("tool_request", (None, None)))
         trusted_route = row["tool_route"]
+        if row.get("control_route") or (trusted_route or {}).get("autonomy"):
+            if row.get("control_route") != trusted_route:
+                raise PermissionError("Control route changed")
+            row["tool_host"], row["tool_token"] = host, token
+            return _resolve_control(store, service, host, token, claim, still_active)
         if trusted_route and not trusted_route.get("autonomy") and tool_catalog.legacy_request(claim.message, trusted_route):
             row["tool_route"] = None
         if row["tool_route"]:

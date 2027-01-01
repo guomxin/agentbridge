@@ -188,8 +188,57 @@ def test_shared_daily_text_skips_private_shortcuts(tmp_path, host):
             matches.assert_called_once()
             daily.assert_called_once_with(pilot, 501, 2, {"user_subject": "owner"}, "bound", text)
             send.assert_called_once()
+            compound = "汇总今天工作，顺便查故障维修"
+            receive.side_effect = [dict(ack, conversation={"mode": "shared"})]
+            pilot.ingest(update(3, message=3, text=compound))
+            matches.assert_called_once()
+            daily.assert_called_once()
+            assert send.call_args.args[2] == compound and send.call_args.args[0]["requireShared"]
     finally:
         close(pilot)
+
+
+@pytest.mark.parametrize("endpoint", ENDS)
+def test_daily_and_maintenance_reach_three_distinct_reads_and_same_turn_receipt(conversation, monkeypatch, endpoint):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from agentbridge.core import conversation_tasks
+    from tests.test_native_actions import _group
+    from tests.test_native_cross_endpoint import _finish
+
+    service, start, _ = conversation
+    enable(monkeypatch, autonomy=True, navigation=True, oa=True, taihua=True, smartlight=True)
+    monkeypatch.setattr(conversation_tasks, "route", lambda *args: pytest.fail("Legacy business dispatch"))
+    observed = []
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    window = dict(start_date=day, end_date=day)
+    reads = {
+        "oa.workflow.done.list": dict(collection="done", count=1, items=[dict(title="甲项", affair_id="31")]),
+        "taihua.work_log.my.list": dict(startDate=day, endDate=day, items=[dict(logDate=day, content="乙项")]),
+        "smartlight.maintenance_record.list": dict(items=[dict(recordId="1", deviceCode="RT-063")]),
+    }
+
+    def invoke(**kw):
+        observed.append((kw["capability_name"], kw["arguments"]))
+        return dict(status="succeeded", result=reads[kw["capability_name"]])
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    prompt = "汇总今天工作，顺便查故障维修"
+    op, view = start(endpoint, prompt)
+    assert view["toolSession"]["prompt"] == prompt
+    reply, outputs = _group(op, view, ("oa_workflow_done_list", window), ("taihua_work_log_my_list", window),
+                            ("smartlight_maintenance_record_list", {"last_days": 1}))
+    assert len(observed) == 3 and dict(observed) == dict(zip(reads, [window, window, {"last_days": 1}]))
+    assert all(item["status"] == "succeeded" for item in outputs)
+    assert all(word in str(outputs) for word in ("甲项", "乙项", "RT-063"))
+    answer = "今天 OA 已办有甲项，泰华记录有乙项。另查到 RT-063 的故障维修记录。"
+    _finish(op, reply, answer)
+    if endpoint.endswith("-telegram"):
+        proof = dict(answerHash=_hash(answer), presentationVersion=3)
+        receipt = op("deliver", **proof)
+        assert receipt["allowed"] and receipt["partCount"] == 1
+        assert op("present", **proof, complete=True, displayHash=receipt["displayHash"],
+                  messageIds=[start.next_message()], partCount=1)["allowed"]
 
 
 @pytest.mark.parametrize("host", HOSTS)
@@ -209,6 +258,49 @@ def test_private_commands_are_central_only_and_status_is_receipt_bound(conversat
     with service.workspace._connect() as db:
         assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
         assert not db.execute("SELECT 1 FROM conversation_resumptions").fetchone()
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_autonomous_status_projects_only_the_current_directory(conversation, monkeypatch, host):
+    from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+
+    service, _, _ = conversation
+    enable(monkeypatch, navigation=True, autonomy=True)
+    status, _ = private(conversation, host, "/agentbridge")
+    assert "业务助手" in status and "语雀公共知识库" in status
+    assert "智慧照明" not in status and "数据库" not in status and "OA" not in status
+    grant_permissions(service.user_grants, OWNER, set(PERMISSIONS) - {"yuque.content.read"})
+    restricted, _ = private(conversation, host, "/agentbridge status")
+    assert "业务助手" in restricted and "语雀公共知识库" not in restricted
+    assert "/pending" in restricted and host.lower() in restricted.lower()
+
+
+@pytest.mark.parametrize("host", ["nanobot", "pi"])
+def test_unpaired_status_never_admits_or_exposes_a_business_directory(tmp_path, host):
+    from types import SimpleNamespace
+    from tests.support.channel_idle import close
+    from tests.support.nanobot_telegram_loopback import TelegramPilot, update
+
+    sent = []
+    pilot = TelegramPilot(tmp_path / "tg.db", bot_id=BOT, instance=host, gateway=SimpleNamespace(host_type=host),
+                          bindings=lambda: {}, api=None, sender_subject=lambda chat: "owner" if chat == 501 else None,
+                          allow_pairing=True)
+    try:
+        pilot._binding = lambda _: (None, None)
+        pilot._send = lambda *args: sent.append(args)
+        for n, (chat, text, extra) in enumerate([
+            (501, "/pending", {}), (501, "汇总今天工作", {}), (501, "/agentbridge", {"reply_to_message": {}}),
+            (502, "/agentbridge", {}), (501, "/agentbridge status", {}), (501, "/status", {}),
+        ], 1):
+            value = update(n, chat, message=n, text=text, **extra)
+            pilot.ingest(value)
+            pilot.ingest(value)
+        assert [(chat, mid) for chat, mid, _ in sent] == [(501, 5), (501, 6)]
+        for _, _, text in sent:
+            assert "未绑定" in text and "工作台" in text
+            assert all(word not in text for word in ("owner", "501", "OA", "语雀", "/pending"))
+    finally:
+        close(pilot)
 
 
 @pytest.mark.parametrize("endpoint", ENDS)

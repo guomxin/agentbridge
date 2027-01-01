@@ -2016,8 +2016,11 @@ class CentralCapabilityService:
                 validated=validate_watch_delivery(self,delivery)
                 if validated is None:
                     self.tasks.acknowledge_outbox(user_subject=user_subject,endpoint_id=endpoint['endpoint_id'],
-                        delivery_id=delivery['delivery_id'],succeeded=True,expected_attempt_count=delivery['attempt_count'])
+                        delivery_id=delivery['delivery_id'],succeeded=False,terminal_failure=True,
+                        expected_attempt_count=delivery['attempt_count'])
                     continue
+                event = {**{k:event[k] for k in ('eventId','taskId','eventType')},
+                         'payload':{k:event['payload'][k] for k in ('watchId','sequence')}}
                 notifications.append({'deliveryId':delivery['delivery_id'],'attemptCount':delivery['attempt_count'],
                     'task':task_response(self.tasks.get_task(delivery['task_id'],user_subject=user_subject)),
                     'event':event,'deliveryMode':'business_watch','interaction':None,'artifact':None,
@@ -2241,7 +2244,7 @@ class CentralCapabilityService:
         from agentbridge.core.business_watch_notifications import validate_watch_delivery, WATCH_EVENT_TYPES
         if delivery['payload'].get('eventType') not in WATCH_EVENT_TYPES:
             return {"allowed": True}
-        value=validate_watch_delivery(self,delivery)
+        value=validate_watch_delivery(self,delivery,issue=True)
         return {'allowed':False} if value is None else {'allowed':True,**value}
 
     def acknowledge_host_notification(
@@ -2257,6 +2260,7 @@ class CentralCapabilityService:
         attempt_count: int | None = None,
         host_instance_id: str | None = None,
         artifact_outcome: str | None = None,
+        watch_outcome: str | None = None,
         telegram_message_id: int | None = None,
     ) -> dict:
         endpoint = self.tasks.endpoint_for_key(
@@ -2303,11 +2307,15 @@ class CentralCapabilityService:
                 raise ValueError("Invalid task file receipt")
         from agentbridge.core.business_watch_notifications import WATCH_EVENT_TYPES, validate_watch_delivery
         watch_delivery=pending['payload'].get('eventType') in WATCH_EVENT_TYPES
+        if watch_outcome is not None and (not watch_delivery or succeeded
+                or watch_outcome not in ("not_sent", "delivery_unknown")
+                or watch_outcome == "delivery_unknown" and defer_until_activity):
+            raise ValueError("Invalid watch notification outcome")
         if watch_delivery:
             if type(attempt_count) is not int or not 1<=attempt_count<=5:
                 raise ValueError('Watch notification acknowledgement requires its current attempt count')
-            if validate_watch_delivery(self,pending) is None:
-                succeeded,defer_until_activity=True,False
+            if not succeeded and validate_watch_delivery(self,pending) is None:
+                watch_outcome, defer_until_activity = "revoked", False
         scheduled = (pending["payload_type"] == "timeline_message" and
                      "targetEndpointBinding" in pending["payload"])
         if telegram_message_id is not None:
@@ -2325,6 +2333,7 @@ class CentralCapabilityService:
             expected_attempt_count=attempt_count if (
                 watch_delivery or scheduled or artifact_outcome is not None or agent_host in PRIVATE_BOT_HOSTS) else None,
             **({"service_message_id": telegram_message_id} if telegram_message_id is not None else {}),
+            **({"watch_ack": watch_outcome or "legacy"} if watch_delivery else {}),
             terminal_failure=artifact_outcome == "delivery_unknown",
         )
         if delivery.get("task_id"):

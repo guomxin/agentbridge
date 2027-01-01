@@ -52,8 +52,8 @@ def _open(lab, monkeypatch, message, *, rendered=True):
         tid = turns._enqueue(db, owner, lab.cid, routes, eid, run, turns._hash(message), message,
                              context=view.get("context"))
         row = db.execute("SELECT * FROM conversation_turns WHERE id=?", (tid,)).fetchone()
-        claim = decisions.claim(db, row, run, message, tool_request=(1, ROUTE))
-    client.reply = decisions.resolve_claim(service.workspace, service, lab.host, token, claim)
+        client.reply = turns._open(db, row, dict(message=message, hasExtras=False,
+            skillProtocol=1, contextProtocol=1, toolProtocol=1, toolRoute=ROUTE), run, service, lab.host, token)
     assert "toolSession" in client.reply
     client.attempt = 0
 

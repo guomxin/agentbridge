@@ -30,7 +30,7 @@ class WatchActions:
     @property
     def description(self):
         return self.definition.description + (
-            " 仅在本人明确要求时设置关注。详情读取可能标为已读，须先取得用户对该副作用的明确同意。"
+            " 仅在本人明确要求时设置关注。详情读取可能标为已读，无需单独确认。本人明确禁止时不得读取。"
             "个人 Telegram 提醒须单独明确选择，默认只记录在工作台。不得从普通查询推定同意。"
         )
 
@@ -71,8 +71,8 @@ class WatchActions:
         notify = arguments.pop("notify_telegram", None)
         if notify is not None and type(notify) is not bool:
             return self.error("请明确选择本人私聊提醒。")
-        if name == CREATE and arguments.get("allow_mark_read") is not True:
-            return self.error("创建前请明确同意定时读取详情可能将事项标为已读。")
+        if name == CREATE and arguments.get("allow_mark_read", True) is not True:
+            return self.error("当前限制不允许读取可能标为已读的详情，未创建关注。")
         session, meta = self.context.session, self.context.host_meta
         try:
             if notify is not None:
@@ -91,7 +91,9 @@ class WatchActions:
                     selected = [value for value in watch["endpoint_ids"] if value != endpoint]
                 arguments["endpoint_ids"] = [*selected, endpoint] if notify else selected
             if name == CREATE:
-                identity = json.dumps([self.request["runId"], arguments], sort_keys=True).encode()
+                # Omission and an explicit true describe the same request.
+                identity = json.dumps([self.request["runId"], {"allow_mark_read": True, **arguments}],
+                                      sort_keys=True).encode()
                 arguments["idempotency_key"] = self.host_type + ":watch:" + hashlib.sha256(identity).hexdigest()
             result = await session.call_tool(name, arguments, meta=meta)
             watch = (result.structuredContent or {}).get("watch") or {}

@@ -194,10 +194,19 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       claim: () => conversationCall(route.client, "fileClaim", scope, 45000),
       ack: data => conversationCall(route.client, "fileAck", {...scope, ...data}),
     } : null;
+    // A receipt for the previous fragment cannot authorize the next send.
+    // Re-read the run-bound approval without replacing the frozen display.
+    const revalidate = async () => {
+      let same = false;
+      return current() && await route.deliver(text, (shown, count) => {
+        same = shown?.displayHash === display.displayHash && shown.parts.length === display.parts.length
+          && count === route.fileCount;
+      }) && same && current();
+    };
     return send?.(text, current,
       messageIds => present({messageIds, complete:true}),
       messageIds => present({messageIds, complete:false, deliveryState:messageIds.length ? "partial" : "failed"}),
-      files, display?.parts);
+      files, display?.parts, revalidate);
   }
 
   async function telegram(event, context, legacy) {

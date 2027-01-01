@@ -570,6 +570,17 @@ class TelegramPilot:
             return
         binding, digest = self._binding(chat_id)
         if binding is None:
+            # A private sender admitted for pairing may ask for their own
+            # status. Do not start a model turn, resolve a quote or show tools.
+            if (self.allow_pairing and msg["text"].strip() in {"/start", "/agentbridge", "/agentbridge status", "/status"}
+                    and not any(key in msg for key in ("reply_to_message", "quote", "external_reply"))):
+                with self.db:
+                    accepted = self.db.execute(
+                        "INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?,'unpaired',NULL,NULL)",
+                        (self.bot_id, chat_id, message_id, "", ""),
+                    ).rowcount
+                if accepted:
+                    self._send(chat_id, message_id, "本私聊尚未绑定。请在本人已登录的工作台发起配对，再按提示回到本私聊。")
             return
         from .telegram_reception import preflight
         if not preflight(self,msg,chat_id,message_id,binding,digest):
@@ -726,7 +737,7 @@ class TelegramPilot:
             self._state(chat, message, "binding_changed")
             return
         if ordinary:
-            self._send_public_reply(chat, message, answer, digest)
+            self._send_public_reply(chat, message, answer, digest, binding=binding)
         else:
             self._send(chat, message, answer)
 
@@ -833,11 +844,11 @@ class TelegramPilot:
             )
         return "handled"
 
-    def _send_public_reply(self, chat, message, answer, binding_digest):
+    def _send_public_reply(self, chat, message, answer, binding_digest, *, binding):
         from .channel_work import started
         timing = started()
         try:
-            self._send_public_reply_parts(chat, message, answer, binding_digest)
+            self._send_public_reply_parts(chat, message, answer, binding_digest, binding=binding)
         finally:
             row = self._record(chat, message)
             state = row["state"] if row else "unavailable"
@@ -869,7 +880,7 @@ class TelegramPilot:
                 return
         return parts, display_digest
 
-    def _send_public_reply_parts(self, chat, message, answer, binding_digest):
+    def _send_public_reply_parts(self, chat, message, answer, binding_digest, *, binding=None):
         if self.direct_replies.send(chat, message, answer, binding_digest):
             return
         key = (self.bot_id, chat, message)
@@ -885,7 +896,7 @@ class TelegramPilot:
         content_digest = hashlib.sha256((answer.strip() if shared else answer).encode()).hexdigest()
         display_digest = None
         while parts is None or index < len(parts):
-            if shared or index:
+            if (shared and binding is None) or (not shared and index):
                 try:
                     binding, digest = self._binding(chat)
                 except TelegramUnavailable:
@@ -900,7 +911,14 @@ class TelegramPilot:
                         "conversation": {"kind": "deliver", "runId": row["run_id"],
                                          "answerHash": content_digest, "presentationVersion": 3},
                     })
+                    # Pairing may change while Central prepares the display.
+                    # Check after that call and keep the original target for
+                    # every fragment, including a restart at a known prefix.
+                    current, digest = self._binding(chat)
                 except (TelegramUnavailable, GatewayRequestError):
+                    return
+                if not current or (current, digest) != (binding, binding_digest):
+                    self._state(chat, message, "binding_changed")
                     return
                 if result.get("stopped") is True and not index:
                     self._send(chat, message, "共享会话本轮已停止，未保存回答。请检查会话状态。")
@@ -946,7 +964,7 @@ class TelegramPilot:
                         receipt=receipt if final else None, confirmed_part=(index, display_digest or content_digest, receipt),
                         public_answer=answer if final else None)
             index += 1
-            if shared and index == 1 and not final:
+            if shared and not final:
                 self._shared_receipt(binding, key, content_digest, display_digest, len(parts), index)
         if shared:
             # The final fragment is durable. After interruption reconcile the

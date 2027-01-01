@@ -57,6 +57,8 @@ def channel(request, tmp_path, monkeypatch):
                     result.update(partCount=1)
             if state.count is not None:
                 result["fileCount"] = state.count
+            if state.outcome == f"rebind_at_part_{len(state.messages) + 1}":
+                state.binding = ({"endpoint_key": "telegram:8001:8"}, "new-pair")
         elif action == "present":
             if state.tails:
                 assert data["displayHash"] == sha256("\n\n".join([answer, *state.tails]).encode()).hexdigest()
@@ -101,6 +103,8 @@ def channel(request, tmp_path, monkeypatch):
 
     def send(method, **kwargs):
         assert method == "sendMessage"
+        assert kwargs["chat_id"] == 7
+        assert kwargs["reply_parameters"] == {"message_id": 1, "allow_sending_without_reply": False}
         if state.outcome == "text_lost" and state.messages:
             raise TelegramUnavailable()
         state.wire.append(kwargs["text"])
@@ -245,3 +249,14 @@ def test_lost_final_presentation_resumes_only_the_exact_receipt(channel):
     channel.send()
     assert channel.messages == [10, 11] and len(channel.acks) == 2
     assert channel.actions == ["deliver", "present"] * 3 + ["fileClaim", "fileAck"] * 2
+
+
+@pytest.mark.parametrize("part", [1, 2])
+def test_changed_pairing_during_delivery_stops_before_sending_fragment(channel, part):
+    channel.tails = ["第 1 项需要本人确认。"]
+    channel.outcome = f"rebind_at_part_{part}"
+    channel.send()
+    channel.send()
+    assert channel.messages == [10][:part - 1]
+    assert channel.actions == ["deliver", "present"] * (part - 1) + ["deliver"]
+    assert not channel.claims and not channel.uploads

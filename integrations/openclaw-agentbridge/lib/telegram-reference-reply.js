@@ -203,7 +203,7 @@ export class TelegramReferenceReply {
         source.route.accountId, source.route.to) === source.botRouteRef;
     if (!current()) return null;
     let used = false;
-    return async (answer, active, onConfirmed, onRejected, files, parts) => {
+    return async (answer, active, onConfirmed, onRejected, files, parts, revalidate) => {
       if (used || !answer || !current() || !active()) return false;
       used = true;
       const adapter = await this.api.runtime.channel.outbound.loadAdapter('telegram');
@@ -216,6 +216,7 @@ export class TelegramReferenceReply {
       }
       const ids = [];
       for (const part of parts) {
+        if (ids.length && (!current() || !active() || !await revalidate?.())) return false;
         if (!current() || !active()) return false;
         const text = telegramText(part);
         let receipt, invalid = false;
@@ -240,7 +241,7 @@ export class TelegramReferenceReply {
         }
         if (invalid || !receipt) return false;
         ids.push(receipt);
-        if (ids.length === 1 && parts.length > 1 && current() && active()) {
+        if (ids.length < parts.length && current() && active()) {
           await onRejected([...ids]).catch(() => {}); // Diagnostic only.
         }
       }

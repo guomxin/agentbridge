@@ -40,8 +40,11 @@ async def main():
     await create.execute(target_ref="owned", allow_mark_read=True,endpoint_ids=["foreign"])
     await tool(CREATE,SimpleNamespace(selection="fixed",pending=False)).execute(target_ref="owned",allow_mark_read=True)
     assert not calls
+    await create.execute(target_ref="owned")
+    assert calls[-1][0] == CREATE and "allow_mark_read" not in calls[-1][1]
+    previous = calls[-1][1]["idempotency_key"]
     await create.execute(target_ref="owned",allow_mark_read=True)
-    assert "endpoint_ids" not in calls[-1][1]
+    assert "endpoint_ids" not in calls[-1][1] and calls[-1][1]["idempotency_key"] == previous
     await create.execute(target_ref="owned",allow_mark_read=True,notify_telegram=True)
     first=calls[-1][1].copy()
     await create.execute(target_ref="owned",allow_mark_read=True,notify_telegram=True)
@@ -53,7 +56,7 @@ async def main():
     assert not any(n==UPDATE for n,_ in calls[before:])
     await update.execute(watch_id=watch_id,expected_version=3,action="stop")
     assert calls[-1] == (UPDATE,{"watch_id":watch_id,"expected_version":3,"action":"stop"})
-    print("NanoBot SDK watch registry, explicit consent, verified destination, idempotence, CAS and stop passed.")
+    print("NanoBot SDK watch registry, read restrictions, verified destination, idempotence, CAS and stop passed.")
 
 
 if __name__=="__main__":

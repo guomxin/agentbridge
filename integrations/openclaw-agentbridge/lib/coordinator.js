@@ -9,7 +9,7 @@ import { interactionResumeAllowed, resumeClaimAllowed } from "./recovery-policy.
 import { normalizeTrustedResultView, resultViewPresentation } from "./result-view.js";
 import { canonicalTelegramAccount, sameTelegramAccount } from "./telegram-identity.js";
 import { taskNotificationMode } from "./task-notification.js";
-import { WorkspaceQueryDelivery, checkedReceipt, singleAttemptConfig } from "./workspace-query-delivery.js";
+import { WorkspaceQueryDelivery, checkedReceipt, sendFailure, singleAttemptConfig } from "./workspace-query-delivery.js";
 import { TelegramArtifactDelivery } from "./telegram-artifact-delivery.js";
 import { TelegramNativeCards } from "./telegram-native-cards.js";
 
@@ -1676,6 +1676,7 @@ export class InteractionCoordinator {
         return;
       }
       const watchNotification = notification?.deliveryMode === 'business_watch';
+      let watchOutcome = 'not_sent';
       let staleDelivery = false;
       const validateDelivery = async () => {
         const validation = await client.callTool('agentbridge_host_notification_validate', {
@@ -1694,10 +1695,15 @@ export class InteractionCoordinator {
         }
         return validation;
       };
-      const protectPayload = !watchNotification && notification.requiresRouteCheck === true
+      const protectPayload = watchNotification
+        ? async () => {
+            const current = await validateDelivery();
+            return current?.allowed === true ? {text:current.message} : null;
+          }
+        : notification.requiresRouteCheck === true
         ? async payload => (await validateDelivery())?.allowed === true ? payload : null
         : null;
-      if (protectPayload && !(await protectPayload(true))) return;
+      if (!watchNotification && protectPayload && !(await protectPayload(true))) return;
       if (watchNotification) {
         const validation = await validateDelivery();
         if (staleDelivery) return;
@@ -1723,7 +1729,7 @@ export class InteractionCoordinator {
         notification?.deliveryMode === "origin_handled" ||
         notification?.deliveryMode === "no_op"
       ) {
-        delivered = true;
+        delivered = !watchNotification;
       } else if (isPullBasedEndpoint(endpoint, route, binding)) {
         // Agent Workspace reads the same Task Hub event stream directly.
         delivered = true;
@@ -1798,7 +1804,7 @@ export class InteractionCoordinator {
           ) &&
           typeof notification.message === "string"
         ) {
-          if (notification.scheduled === true) {
+          if (notification.scheduled === true || (watchNotification && binding.channel === "telegram")) {
             const peer = /^agent:[^:]+:telegram:(?:direct|dm):([1-9][0-9]*)$/iu.exec(sessionKey)?.[1];
             if (peer && peer === binding.senderId && binding.channel === "telegram" &&
                 endpoint.clientType === "telegram" && endpoint.externalSubject === peer && route.channel === "telegram" &&
@@ -1809,7 +1815,7 @@ export class InteractionCoordinator {
               const direct = {to:peer, accountId:canonicalTelegramAccount(route.accountId)};
               const adapter = await this.api.runtime.channel.outbound.loadAdapter("telegram");
               const payload = await protectPayload({text:notification.message});
-              if (payload && adapter?.sendPayload && !signal.aborted) {
+              if (payload && payload.text.length > 0 && payload.text.length <= 3500 && adapter?.sendPayload && !signal.aborted) {
                 const receipts = new Set();
                 let invalidReceipt = false;
                 const capture = value => {
@@ -1820,20 +1826,25 @@ export class InteractionCoordinator {
                   }
                 };
                 try {
+                  if (watchNotification) watchOutcome = 'delivery_unknown';
                   const result = await this.withNativeDirectDelivery(sessionKey, () => adapter.sendPayload({
                     cfg:singleAttemptConfig(this.api.config), ...direct, text:payload.text, payload, onDeliveryResult:capture,
                   }));
                   if (result != null) capture(result);
                   if (!invalidReceipt && receipts.size === 1) scheduledReceipt = [...receipts][0];
                   delivered = Boolean(scheduledReceipt);
-                } catch { /* The send may have completed. Do not retry an uncertain result. */ }
+                } catch (error) {
+                  if (watchNotification && !invalidReceipt && !receipts.size &&
+                      ['rejected', 'retry_after'].includes(sendFailure(error).outcome)) watchOutcome = 'not_sent';
+                }
               }
             }
           } else delivered = watchNotification
             ? await this.sendRoutePayload(sessionKey, this.sessionRoutes.get(sessionKey),
                 {text:notification.message}, null, null, async () => {
-                  const current = await validateDelivery();
-                  return current?.allowed === true ? {text:current.message} : null;
+                  const current = await protectPayload();
+                  if (current) watchOutcome = 'delivery_unknown';
+                  return current || false;
                 })
             : await this.deliverTextDirect(sessionKey, notification.message, protectPayload);
         }
@@ -1841,7 +1852,7 @@ export class InteractionCoordinator {
       if (staleDelivery) return;
       try {
         const deferUntilActivity =
-          !delivered && recovered !== false &&
+          !delivered && recovered !== false && (!watchNotification || watchOutcome === 'not_sent') &&
           isActivityGatedDirectEndpoint(endpoint, route, binding);
         await client.callTool(
           "agentbridge_host_notification_ack",
@@ -1850,7 +1861,8 @@ export class InteractionCoordinator {
             endpoint_key: binding.key,
             delivery_id: notification.deliveryId,
             ...(watchNotification || notification.scheduled ? {attempt_count:notification.attemptCount} : {}),
-            ...(scheduledReceipt ? {telegram_message_id:scheduledReceipt} : {}),
+            ...(scheduledReceipt && !watchNotification ? {telegram_message_id:scheduledReceipt} : {}),
+            ...(watchNotification && !delivered ? {watch_outcome:watchOutcome} : {}),
             succeeded: delivered,
             ...(artifactOutcome ? {artifact_outcome:artifactOutcome,attempt_count:notification.attemptCount} : {}),
             retry_after_seconds: 5,

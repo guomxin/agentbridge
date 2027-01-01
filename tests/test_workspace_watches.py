@@ -17,6 +17,7 @@ from agentbridge.core.central_service import CentralCapabilityService
 from agentbridge.workspace.application import WorkspaceApplication
 from agentbridge.workspace.server import create_workspace_http_server, validate_workspace_server_config
 from tests.authorization_fixtures import grant_permissions
+from tests.watch_recipients import recipient
 from tests.test_workspace import PASSWORD, _cookies, _create_account, _free_port, _request
 
 
@@ -149,7 +150,7 @@ def test_new_mutation_routes_reject_missing_and_foreign_origin_before_dispatch(h
 def test_real_http_create_detail_check_and_lifecycle_routes(http_context):
     ctx=http_context
     status,headers,created=request(ctx,"POST","/api/business-watches",body={"target_ref":reference(ctx),
-        "allow_mark_read":True,"interval_seconds":3600,"expires_in_days":7,
+        "interval_seconds":3600,"expires_in_days":7,
         "event_types":["nodes","handlers","ended"],"endpoint_ids":[],"idempotency_key":"http-create-once"})
     assert status==201 and headers.get("Cache-Control")=="no-store"
     watch=created["watch"];wid=watch["watch_id"]
@@ -328,11 +329,10 @@ def test_invalid_check_versions_update_actions_and_identity_overrides_cannot_rea
     assert ctx.service.business_watch.store.get(wid,user_subject="user-a",include_private=True)==watch
 
 
-def test_missing_mark_read_consent_and_foreign_endpoint_reject_before_navigation(http_context):
+def test_explicit_mark_read_restriction_and_foreign_endpoint_reject_before_navigation(http_context):
     ctx=http_context;token=reference(ctx)
-    for options in ({},{"allow_mark_read":False}):
-        status,_,error=request(ctx,"POST","/api/business-watches",body={"target_ref":token,**options})
-        assert status==409 and error["error"]["code"]=="WATCH_READ_CONSENT_REQUIRED"
+    status,_,error=request(ctx,"POST","/api/business-watches",body={"target_ref":token,"allow_mark_read":False})
+    assert status==409 and error["error"]["code"]=="WATCH_READ_CONSENT_REQUIRED"
     status,_,error=request(ctx,"POST","/api/business-watches",body={"target_ref":token,"allow_mark_read":True,
                            "endpoint_ids":[ctx.accounts["user-b"]["endpoint_id"]]})
     assert status==403 and error["error"]["code"]=="WATCH_ENDPOINT_DENIED"
@@ -377,6 +377,7 @@ def test_http_watch_options_are_authenticated_owned_and_do_not_grant_missing_per
     assert _request(ctx.port,"GET","/api/business-watches/options")[0]==401
     owned={}
     for subject in ("user-a","user-b"):
+        recipient(ctx.service,subject,"synthetic-private-"+subject)
         status,headers,result=request(ctx,"GET","/api/business-watches/options",subject=subject)
         assert status==200 and headers.get("Cache-Control")=="no-store" and result["enabled"] is True
         assert result["defaults"]=={"interval_seconds":3600,"expires_in_days":7,"event_types":["nodes","handlers","ended"]}
@@ -394,6 +395,7 @@ def test_http_watch_options_are_authenticated_owned_and_do_not_grant_missing_per
 
 def test_http_watch_option_labels_distinguish_owned_devices_without_exposing_private_routes(http_context):
     ctx=http_context
+    recipient(ctx.service,"user-a","123456")
     with ctx.service.tasks._connect() as db:
         db.execute("UPDATE client_endpoints SET label=NULL WHERE user_subject='user-a' AND client_type='telegram'")
     status,_,single=request(ctx,"GET","/api/business-watches/options")
@@ -401,10 +403,7 @@ def test_http_watch_option_labels_distinguish_owned_devices_without_exposing_pri
     unnamed=single["endpoints"][0]["endpoint_id"]
     created={}
     for key,label in (("office","办公室电脑"),("same-office","办公室电脑"),("unnamed",None),("phone","我的手机")):
-        endpoint,_=ctx.service.tasks.ensure_endpoint(user_subject="user-a",token_id="synthetic-private-token-"+key,
-            agent_host="synthetic-test",endpoint_key="synthetic:"+key,client_type="telegram",
-            external_subject="synthetic-private-external-"+key,conversation_ref="synthetic-private-conversation-"+key,
-            label=label,route={"private":"synthetic-private-route-"+key})
+        endpoint=recipient(ctx.service,"user-a","synthetic-private-external-"+key,label=label)
         created[key]=endpoint["endpoint_id"]
     status,_,options=request(ctx,"GET","/api/business-watches/options")
     assert status==200
@@ -425,6 +424,7 @@ def test_http_watch_option_labels_distinguish_owned_devices_without_exposing_pri
 
 def test_http_configure_preserves_expiry_when_omitted_and_cancelled_read_consent_pauses_without_oa_io(http_context):
     ctx=http_context
+    recipient(ctx.service,"user-a","123456")
     status,_,created=request(ctx,"POST","/api/business-watches",body={"target_ref":reference(ctx),"allow_mark_read":True})
     assert status==201;watch=created["watch"];wid=watch["watch_id"]
     status,_,options=request(ctx,"GET","/api/business-watches/options")
@@ -461,3 +461,24 @@ def test_http_maintenance_pause_projects_read_only_state_and_still_permits_owner
     status,_,stopped=request(ctx,"POST",f"/api/business-watches/{wid}/update",body={"expected_version":paused["watch"]["version"],"action":"stop"})
     assert status==200 and stopped["watch"]["state"]=="stopped"
     ctx.read.assert_not_called();assert ctx.workers==[]
+
+
+def test_form_recipient_proof_is_bound_through_registration_and_confirmation(http_context):
+    ctx = http_context
+    endpoint = recipient(ctx.service, "user-a", "8703")["endpoint_id"]
+    before = request(ctx, "GET", "/api/business-watches/options")[2]
+    body = {"target_ref": reference(ctx), "endpoint_ids": [endpoint], "recipient_choices": before["recipient_choices"]}
+    assert recipient(ctx.service, "user-a", "8703")["endpoint_id"] == endpoint
+    status, _, denied = request(ctx, "POST", "/api/business-watches", body=body)
+    assert status == 409 and denied["error"]["code"] == "WATCH_ENDPOINT_CHANGED"
+    ctx.read.assert_not_called()
+    current = request(ctx, "GET", "/api/business-watches/options")[2]
+    assert before["recipient_choices"] != current["recipient_choices"]
+    body["recipient_choices"] = current["recipient_choices"]
+    status, _, result = request(ctx, "POST", "/api/business-watches", body=body)
+    assert status == 201 and result["watch"]["endpoint_ids"] == [endpoint]
+    assert "recipient_choices" not in result["watch"]
+    assert recipient(ctx.service, "user-a", "8703")["endpoint_id"] == endpoint
+    detail = request(ctx, "GET", "/api/business-watches/" + result["watch"]["watch_id"])[2]
+    assert detail["watch"]["unavailable_endpoint_ids"] == [endpoint]
+    ctx.read.assert_called_once()

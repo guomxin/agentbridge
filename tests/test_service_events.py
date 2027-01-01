@@ -168,6 +168,10 @@ def test_single_part_telegram_proof_and_web_selection_require_identical_fresh_ta
         native = dict(row, id="synthetic", context=dict(options=dict(row["context"]["options"], unmatchedReply=91)))
         reference = events.digest_reference(service, db, native)
         assert "第 2 项" in reference and event["id"] not in reference
+        resumed = dict(native, context=dict(options=dict(native["context"]["options"],
+            digestSelection={"event": event["id"]})))
+        assert events.digest_reference(service, db, resumed) == reference
+        assert "第 2 项" not in events.digest_reference(service, db, dict(resumed, endpoint="another"))
         assert not db.execute("SELECT 1 FROM workspace_notification_reads").fetchone()
         assert not events.digest_reference(service, db, dict(native, endpoint="another"))
         if web:
@@ -421,3 +425,25 @@ def test_publication_endpoint_stays_anchored_when_alphabetically_earlier_host_is
         all_eps = [ep[0] for ep in events.web_endpoints(db, OWNER, aid)]
     assert after == before
     assert all_eps == [pi_ep["endpoint_id"], nb_ep["endpoint_id"]]
+
+
+@pytest.mark.parametrize("change", ["past_day", "pause_resume", "rebind"])
+def test_queued_digest_cannot_be_revived_by_a_later_day_or_recipient_aba(context, monkeypatch, change):
+    service, target, _, clock, run = _schedule(context, monkeypatch)
+    result = run()
+    if change == "past_day":
+        clock[0] += timedelta(days=1)
+    elif change == "pause_resume":
+        with service.tasks._connect() as db:
+            for pause in (True, False):
+                conversation_heads.pause(db, OWNER, target["endpoint_id"], pause)
+    else:
+        from tests.watch_recipients import recipient
+        recipient(service, OWNER, target["external_subject"])
+        recipient(service, OWNER, target["external_subject"], token_id=target["token_id"])
+    assert not service.claim_host_notifications(**arguments_for_claim(target))["notifications"]
+    row = service.tasks.get_delivery(result["deliveryId"])
+    assert not row["acknowledged_at"]
+    with service.tasks._connect() as db:
+        assert not db.execute("SELECT 1 FROM service_delivery_receipts").fetchone()
+        assert db.execute("SELECT count(*) FROM service_events").fetchone()[0] == 1

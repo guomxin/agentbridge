@@ -225,3 +225,19 @@ def test_paired_private_bot_validates_mirror_and_rebind_before_sending(mirror, p
     assert service.validate_host_notification(**held)["allowed"]
     deploy("8002")
     assert not service.validate_host_notification(**held)["allowed"]
+
+
+def test_delivery_lease_lost_after_publication_does_not_repeat_the_business_check(ctx, monkeypatch):
+    monkeypatch.setattr(tasks, "_utc_after", lambda seconds: (ctx.now + timedelta(seconds=seconds)).isoformat())
+    ctx.due()
+    assert ctx.scheduler.run_due()["published"] == 1
+    first, = ctx.claim()
+    ctx.now += timedelta(seconds=91)
+    ctx.service.taihua_log_reminder = TaihuaLogReminder(ctx.service, clock=lambda: ctx.now)
+    assert ctx.service.taihua_log_reminder.run_due()["claimed"] == 0
+    assert not ctx.claim()
+    assert ctx.get()["telegramStatus"] == "unknown"
+    assert ctx.calls == [("GET", PRINCIPAL), ("GET", RANGE)]
+    row, = ctx.outbox()
+    assert row["delivery_id"] == first["deliveryId"] and not row["acknowledged_at"]
+    assert len(ctx.timeline()) == 1

@@ -11,6 +11,7 @@ import re
 import time
 
 from agentbridge.core.business_content_identity import principal_binding
+from agentbridge.core import business_watch_authority as approval
 from agentbridge.core.capability import CapabilitySpec
 from agentbridge.core.business_watches import BusinessWatchError, BusinessWatchStore, WATCH_STATES
 from agentbridge.core.oa_digest_settings import telegram_private_label
@@ -48,27 +49,34 @@ class BusinessWatchService:
     def __init__(self, service):
         self.service = service
         self.store = BusinessWatchStore(service.db_path)
+        self.store.authority = approval
         from agentbridge.core.business_watch_controls import BusinessWatchControls
         self.controls=BusinessWatchControls(service.db_path)
         from agentbridge.core.business_watch_notifications import on_watch_change
         self.store.on_change=lambda connection,event,watch:on_watch_change(service,connection,event,watch)
 
     def _recipient_endpoints(self, subject):
-        from agentbridge.core.oa_daily_digest import check_digest_telegram_endpoint
         endpoints = self.service.tasks.list_endpoints(user_subject=subject, active_only=True, limit=500)
-        if not any(endpoint['agent_host'] == 'pi' for endpoint in endpoints):
-            return endpoints
-        current = []
         with self.service.tasks._connect() as db:
             db.execute("BEGIN")
-            for endpoint in endpoints:
-                if endpoint['agent_host'] == 'pi' and endpoint['client_type'] == 'telegram':
-                    try:
-                        check_digest_telegram_endpoint(db, subject, endpoint['endpoint_id'])
-                    except (PermissionError, ValueError):
-                        continue
-                current.append(endpoint)
-        return current
+            return [dict(e, _proof=proof) for e in endpoints
+                    if (proof := approval.endpoint_proof(db, subject, e["endpoint_id"]))]
+
+    def _authority(self, subject):
+        with self.service.tasks._connect() as db:
+            return approval.authority(db, subject)
+
+    def _allow_observation(self, subject, watch):
+        self.require_permission(subject)
+        self._session(subject, principal=watch["principal_ref"])
+        with self.service.tasks._connect() as db:
+            db.execute("BEGIN")
+            wid = watch["watch_id"]
+            approval.check_authority(db, subject, wid)
+            current = self.store._owned(db, wid, subject)
+            if (current["version"] != watch["version"] or self.store._state(current, self.store._now()) != "active"
+                    or not current["allow_mark_read"] or self.controls.is_paused(subject, connection=db)):
+                raise BusinessWatchError("WATCH_VERSION_CHANGED", "关注已变化，本轮不再读取。", status=409)
 
     def options(self,subject):
         try: self.require_permission(subject)
@@ -104,12 +112,19 @@ class BusinessWatchService:
                 display+=f' · {identity[:length]}'
             endpoints.append({'endpoint_id':endpoint['endpoint_id'],'client_type':endpoint['client_type'],'label':display})
         return {'enabled':True,'endpoints':endpoints,'backgroundPaused':self.controls.is_paused(subject),
+            'recipient_choices':{e['endpoint_id']: approval.choice_id(e['endpoint_id'], e['_proof']) for e in owned},
             'defaults':{'interval_seconds':3600,'expires_in_days':7,'event_types':['nodes','handlers','ended']},
             'readNotice':'检查可能将事项标为已读。'}
 
     def _public(self,subject,value):
         result=public_watch(value)
         result['background_paused']=self.controls.is_paused(subject)
+        if value.get('endpoints'):
+            with self.service.tasks._connect() as db:
+                db.execute("BEGIN")
+                unavailable = approval.unavailable(db, subject, value["watch_id"], value["endpoints"])
+                if unavailable:
+                    result["unavailable_endpoint_ids"] = unavailable
         if result['background_paused']: result['next_check_at']=None
         return result
 
@@ -158,7 +173,8 @@ class BusinessWatchService:
         if any(not isinstance(source.get(k),str) or not re.fullmatch(r'-?\d{1,20}',source[k]) for k in fields):
             return None
         return self._pack('target',record['user_subject'],{
-            'version':1,'session_id':record['session_id'],'principal_ref':record['principal_ref'],
+            'version':2,'authority':self._authority(record['user_subject']),
+            'session_id':record['session_id'],'principal_ref':record['principal_ref'],
             'system_instance':self.system_instance,'expires_at':record['expires_at'],
             'created_at':record['created_at'],
             'source':{**{k:source[k] for k in fields},'title':row['title']},
@@ -172,7 +188,8 @@ class BusinessWatchService:
     def _reference_session(self, subject, value):
         session, principal = self._session(subject)
         try:
-            valid = (value['version']==1 and value['session_id']==session['session_id']
+            valid = (value['version']==2 and value['authority'] and value['authority']==self._authority(subject)
+                and value['session_id']==session['session_id']
                 and value['principal_ref']==principal and value['system_instance']==self.system_instance
                 and datetime.fromisoformat(value['expires_at']) > _now())
         except (KeyError,TypeError,ValueError):
@@ -181,7 +198,7 @@ class BusinessWatchService:
             raise BusinessWatchError('WATCH_REFERENCE_EXPIRED','原查询或账号已变化，请重新查询后关注。',status=409)
         return session
 
-    def _observe(self, subject, source, collection, *, principal, background=False, context=None):
+    def _observe(self, subject, source, collection, *, principal, background=False, context=None, guard=None):
         """Only fixed adapter reads; no invoke activity, login card, model or retry."""
         from agentbridge.adapters.seeyon_watch import read_workflow_state
         from agentbridge.adapters.seeyon_central import SeeyonLoginRequired
@@ -214,12 +231,16 @@ class BusinessWatchService:
                     if (not probe.get('authenticated') or
                         str(probe.get('observed_principal_ref') or '') != current['expected_principal_ref']):
                         raise BusinessWatchError('WATCH_PRINCIPAL_CHANGED','当前OA账号与绑定身份不符，已停止检查。',status=403)
+                    if guard:
+                        guard()
                     snapshot = read_workflow_state(self.service.adapter,worker,source=source,collection=collection)
                     after,_ = self._session(subject,principal=principal)
                     if (after['session_id'] != current['session_id'] or
                         after.get('authority_generation') != current.get('authority_generation')):
                         raise BusinessWatchError('WATCH_SESSION_CHANGED','OA会话已变化，本次结果未保存。',status=409)
                     self.service.user_grants.require(subject,'oa.workflow.read')
+                    if guard:
+                        guard()
                     self.service.session_states.save(current['session_id'],worker.capture_session_state())
             if trace:
                 self.service.runtime_governance.update_trace(trace_id,status='succeeded',finished=True)
@@ -243,7 +264,7 @@ class BusinessWatchService:
             self.service.user_grants.require(subject,'oa.workflow.read')
             value = self.resolve_reference(subject,target_ref)
             result = self._observe(subject,value['source'],value['collection'],
-                principal=value['principal_ref'],context=context)
+                principal=value['principal_ref'],context=context,guard=lambda: self._reference_session(subject, value))
             return {k:v for k,v in result.items() if k != 'target'}
         except BusinessWatchError as exc:
             if context is not None:
@@ -255,12 +276,12 @@ class BusinessWatchService:
         self.require_permission(subject)
         self._allow_check(subject)
         allowed = {'target_ref','event_types','interval_seconds','expires_in_days','endpoint_ids',
-                   'idempotency_key','allow_mark_read'}
+                   'idempotency_key','allow_mark_read','recipient_choices'}
         if not isinstance(body,dict) or set(body)-allowed or not body.get('target_ref'):
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','请提供当前查询中的具体事项。')
         reference = self._unpack('target', subject, body['target_ref'])
         session = self._reference_session(subject, reference)
-        allow = body.get('allow_mark_read',False)
+        allow = body.get('allow_mark_read',True)
         if type(allow) is not bool:
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','读取设置不合法。')
         key = body.get('idempotency_key')
@@ -274,18 +295,19 @@ class BusinessWatchService:
         if type(interval) is not int or not 900 <= interval <= 86400:
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','检查间隔需要为15分钟至24小时。')
         endpoints = body.get('endpoint_ids',[])
-        self._endpoints(subject,endpoints)
+        recipients = self._endpoints(subject,endpoints,body.get('recipient_choices'))
         rules = body.get('event_types',['nodes','handlers','ended'])
         if (not isinstance(rules,list) or not rules or any(not isinstance(x,str) for x in rules)
             or len(rules)!=len(set(rules)) or set(rules)-{'nodes','handlers','ended'}):
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','请选择需要提醒的变化。')
         if not allow:
-            raise BusinessWatchError('WATCH_READ_CONSENT_REQUIRED','检查会打开OA详情，可能标为已读，请先确认读取方式。',status=409)
+            raise BusinessWatchError('WATCH_READ_CONSENT_REQUIRED','检查可能标为已读，已按你的限制停止。',status=409)
         request = dict(user_subject=subject,principal_ref=reference['principal_ref'],
             system_instance=reference['system_instance'],source={**reference['source'],'collection':reference['collection']},
             title=reference['source']['title'],rules=rules,interval_seconds=interval,
             expires_at=(datetime.fromisoformat(reference['created_at'])+timedelta(days=days)).isoformat(),endpoints=endpoints,
-            idempotency_key=key,allow_mark_read=allow,include_private=True)
+            idempotency_key=key,allow_mark_read=allow,include_private=True,
+            expected_authority=(reference['authority'], recipients))
         if key is not None:
             # An exact receipt returns the existing watch. A new key, even for
             # the same target, must still go through the live OA observation.
@@ -301,23 +323,28 @@ class BusinessWatchService:
                         or watch['system_instance'] != reference['system_instance']):
                     raise BusinessWatchError('WATCH_SESSION_CHANGED','OA会话已变化，请稍后重新核对。',status=409)
                 return {'watch':self._public(subject,watch),'reused':reused}
-        snapshot = self._observe(subject,reference['source'],reference['collection'],principal=reference['principal_ref'])
-        self.require_permission(subject)
+
+        def guard():
+            self.require_permission(subject)
+            self._allow_check(subject)
+            self._reference_session(subject, reference)
+            self.store.check_creation(subject, reference['principal_ref'], reference['system_instance'], reference['source'])
+
+        guard()
+        snapshot = self._observe(subject,reference['source'],reference['collection'],
+            principal=reference['principal_ref'],guard=guard)
+        guard()
         if snapshot.get('completeness') != 'complete':
             raise BusinessWatchError('WATCH_STATE_INCOMPLETE','当前流程状态未核实完整，暂未建立关注。',status=409)
-        watch,reused = self.store.create(**request)
-        if not reused:
-            outcome = self.store.apply_observation(watch['watch_id'],user_subject=subject,
-                expected_version=watch['version'],snapshot=snapshot,include_private=True)
-            watch = outcome['watch']
+        watch,reused = self.store.create(**request, initial_snapshot=snapshot)
         return {'watch':self._public(subject,watch),'reused':reused}
 
-    def _endpoints(self, subject, endpoints):
+    def _endpoints(self, subject, endpoints, choices=None):
         if not isinstance(endpoints,list) or len(endpoints)>8 or any(not isinstance(e,str) for e in endpoints):
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','提醒端点不合法。')
-        owned = {e['endpoint_id'] for e in self._recipient_endpoints(subject)}
-        if set(endpoints)-owned:
-            raise BusinessWatchError('WATCH_ENDPOINT_DENIED','只能选择本人已绑定的端点。',status=403)
+        with self.service.tasks._connect() as db:
+            db.execute("BEGIN")
+            return approval.recipients(db, subject, endpoints, choices)
 
     def _owned(self, subject, watch_id):
         self.require_permission(subject)
@@ -359,7 +386,7 @@ class BusinessWatchService:
 
     def update(self, subject, watch_id, body):
         if not isinstance(body,dict) or set(body)-{'expected_version','action','event_types',
-            'interval_seconds','expires_in_days','endpoint_ids','allow_mark_read'}:
+            'interval_seconds','expires_in_days','endpoint_ids','allow_mark_read','recipient_choices'}:
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','关注设置不合法。')
         action = body.get('action')
         if not isinstance(action,str) or action not in {'pause','resume','stop','configure'}:
@@ -379,14 +406,18 @@ class BusinessWatchService:
         for source,target in [('event_types','rules'),('interval_seconds','interval_seconds'),
                               ('endpoint_ids','endpoints'),('allow_mark_read','allow_mark_read')]:
             if source in body:
-                if source=='endpoint_ids': self._endpoints(subject,body[source])
                 if source=='interval_seconds' and (type(body[source]) is not int or not 900<=body[source]<=86400):
                     raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','检查间隔需要为15分钟至24小时。')
                 if source=='allow_mark_read' and type(body[source]) is not bool:
                     raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','读取设置不合法。')
                 kwargs[target]=body[source]
+        if action == 'resume' and not body.get('allow_mark_read', value['allow_mark_read']):
+            raise BusinessWatchError('WATCH_READ_CONSENT_REQUIRED','本项已限制标为已读，未恢复检查。',status=409)
         if body.get('allow_mark_read') is False:
             kwargs['state']='paused'
+        if action not in {'pause','stop'}:
+            kwargs['expected_authority'] = (self._authority(subject),
+                self._endpoints(subject, body.get('endpoint_ids', value['endpoints']), body.get('recipient_choices')))
         if 'expires_in_days' in body:
             days=body['expires_in_days']
             if type(days) is not int or not 1<=days<=30:
@@ -412,9 +443,11 @@ class BusinessWatchService:
         if value['state'] != 'active' or datetime.fromisoformat(value['expires_at']) <= _now():
             raise BusinessWatchError('WATCH_NOT_ACTIVE','关注已暂停或结束，请刷新后查看。',status=409)
         if not value.get('allow_mark_read'):
-            raise BusinessWatchError('WATCH_READ_CONSENT_REQUIRED','请先确认允许检查时标为已读。',status=409)
+            raise BusinessWatchError('WATCH_READ_CONSENT_REQUIRED','本项已限制标为已读，未执行检查。',status=409)
         source = {**value['source'],'title':value['title']}; collection = source.pop('collection')
-        snapshot = self._observe(subject,source,collection,principal=value['principal_ref'])
+        self._allow_observation(subject, value)
+        snapshot = self._observe(subject,source,collection,principal=value['principal_ref'],
+            guard=lambda: self._allow_observation(subject, value))
         self.require_permission(subject)
         self._owned(subject,watch_id)
         outcome = self.store.apply_observation(watch_id,user_subject=subject,
@@ -448,8 +481,10 @@ class BusinessWatchService:
                 if not latest.get('allow_mark_read'):
                     raise BusinessWatchError('WATCH_READ_CONSENT_REQUIRED','读取同意已撤销。',status=409)
                 source = {**latest['source'],'title':latest['title']}; collection=source.pop('collection')
+                self._allow_observation(subject, latest)
                 snapshot = self._observe(subject,source,collection,
-                    principal=latest['principal_ref'],background=True,context=context)
+                    principal=latest['principal_ref'],background=True,context=context,
+                    guard=lambda: self._allow_observation(subject, latest))
                 self.require_permission(subject)
                 self._allow_check(subject)
                 self._session(subject,principal=latest['principal_ref'])
@@ -458,7 +493,7 @@ class BusinessWatchService:
             except BusinessWatchError as exc:
                 error=exc.code
                 pause={'WATCH_SESSION_UNAVAILABLE':'session_unavailable','WATCH_PRINCIPAL_CHANGED':'principal_changed',
-                    'WATCH_READ_CONSENT_REQUIRED':'read_consent_required'}.get(error)
+                    'WATCH_AUTHORITY_CHANGED':'authority_changed','WATCH_READ_CONSENT_REQUIRED':'read_consent_required'}.get(error)
             except Exception:
                 # Never store arbitrary exception text, business fields or URLs.
                 error='WATCH_CHECK_FAILED'

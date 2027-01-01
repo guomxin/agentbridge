@@ -65,7 +65,7 @@ def conversation(tmp_path, monkeypatch):
     numbers = count(50)
 
     def start(eid, prompt, *, attachment=None, direct=False, capture_open=False, turn_limits=None,
-              expect_denied=False):
+              expect_denied=False, active=False):
         from agentbridge.core import conversation_media as media
         route = routes[eid]
         host, token = identities[route["hostType"]]
@@ -98,7 +98,8 @@ def conversation(tmp_path, monkeypatch):
         else:
             with store_transaction(service.workspace) as db:
                 files = media.prepare(attachment if isinstance(attachment, list) else [attachment]) if attachment else None
-                _enqueue_web(db, service, route, cid, account, request, message=prompt, files=files, turn_limits=turn_limits)
+                current = conv.cursor(db, OWNER)["active"] if active else cid
+                _enqueue_web(db, service, route, current, account, request, message=prompt, files=files, turn_limits=turn_limits)
         opened = op("open", message=message, hasExtras=False, skillProtocol=1,
                     contextProtocol=1, proposalProtocol=1, toolProtocol=1, toolRoute=ROUTE)
         if expect_denied:

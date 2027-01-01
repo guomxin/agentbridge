@@ -77,6 +77,8 @@ def paused(db, subject, eid):
 def pause(db, subject, eid, value):
     db.execute("INSERT OR REPLACE INTO conversation_delivery_pauses VALUES(?,?,?)", (subject, eid, value))
     if value:
+        from .business_watch_authority import invalidate_destination
+        invalidate_destination(db, subject, eid)
         db.execute("""UPDATE conversation_mirrors SET paused=1 WHERE destination=? AND turn IN
                       (SELECT id FROM conversation_turns WHERE subject=?)""", (eid, subject))
         # A resume is prospective. Leave user-requested interaction cards and

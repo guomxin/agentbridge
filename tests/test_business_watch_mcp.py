@@ -76,7 +76,7 @@ def test_catalog_exposes_exact_watch_contract_and_mutation_annotations(mcp_conte
         assert tool["annotations"]["destructiveHint"] is False
         assert tool["annotations"]["readOnlyHint"] is (name not in {
             "agentbridge_business_watch_create", "agentbridge_business_watch_update"})
-    assert tools["agentbridge_business_watch_create"]["inputSchema"]["properties"]["allow_mark_read"]["default"] is False
+    assert tools["agentbridge_business_watch_create"]["inputSchema"]["properties"]["allow_mark_read"]["default"] is True
     assert set(tools[STATE_TOOL]["inputSchema"]["properties"]) == {"target_ref"}
     assert {"watch_id", "expected_version", "action"} <= set(tools["agentbridge_business_watch_update"]["inputSchema"]["required"])
 
@@ -107,13 +107,13 @@ def test_digest_tools_require_registered_host_and_are_not_model_tools(mcp_contex
     ctx.read.assert_not_called()
 
 
-def test_l3_registered_create_default_consent_and_cas_update(mcp_context):
+def test_l3_registered_create_respects_restrictions_and_cas_update(mcp_context):
     ctx = mcp_context
     target = reference(ctx)
-    rejected = rpc(ctx, "agentbridge_business_watch_create", {"target_ref": target})
+    rejected = rpc(ctx, "agentbridge_business_watch_create", {"target_ref": target, "allow_mark_read": False})
     assert rejected["isError"]
     ctx.read.assert_not_called()
-    request = {"target_ref": target, "allow_mark_read": True, "idempotency_key": "mcp-watch-create-once"}
+    request = {"target_ref": target, "idempotency_key": "mcp-watch-create-once"}
     created = content(rpc(ctx, "agentbridge_business_watch_create", request))["watch"]
     assert created["allow_mark_read"] is True and ctx.read.call_count == 1
     replay = content(rpc(ctx, "agentbridge_business_watch_create", request))
@@ -232,7 +232,7 @@ def test_real_service_outbox_retry_and_permission_revocation_do_not_replay_oa(mc
     ctx = mcp_context
     identity = ctx.identity_store.verify(ctx.tokens["user-a"])
     endpoint = ctx.service.tasks.ensure_endpoint(user_subject="user-a", token_id=identity["token_id"],
-        agent_host="openclaw", endpoint_key="telegram:default:watch-outbox", client_type="telegram",
+        agent_host="openclaw", endpoint_key="telegram:default:1001", client_type="telegram",
         external_subject="1001", account_id="default", conversation_ref="agent:main:telegram:direct:1001",
         route={"channel": "telegram", "to": "telegram:1001", "accountId": "default", "threadId": None},
         capabilities=["direct_status"])[0]
@@ -251,7 +251,7 @@ def test_real_service_outbox_retry_and_permission_revocation_do_not_replay_oa(mc
     assert allowed["allowed"] is True and "真实outbox合成新节点" in allowed["message"]
     assert ctx.service.validate_host_notification(**parameters, delivery_id=delivery_id, attempt_count=attempt+1) == {"allowed": False, "stale": True}
     retried = ctx.service.acknowledge_host_notification(**parameters, delivery_id=delivery_id,
-        succeeded=False, retry_after_seconds=1, attempt_count=attempt)
+        succeeded=False, retry_after_seconds=1, attempt_count=attempt, watch_outcome="not_sent")
     assert retried["delivery"]["state"] == "pending"
     with sqlite3.connect(ctx.service.db_path) as db:
         db.execute("UPDATE notification_outbox SET next_attempt_at=? WHERE delivery_id=?",
@@ -273,7 +273,7 @@ def test_real_service_outbox_retry_and_permission_revocation_do_not_replay_oa(mc
         attempt_count=second["attemptCount"]) == {"allowed": False}
     cancelled = ctx.service.acknowledge_host_notification(**parameters, delivery_id=delivery_id,
         succeeded=False, attempt_count=second["attemptCount"])
-    assert cancelled["delivery"]["state"] == "acknowledged"
+    assert cancelled["delivery"]["state"] == "failed"
     assert ctx.service.claim_host_notifications(**parameters)["notifications"] == []
-    assert ctx.service.tasks.get_delivery(delivery_id)["state"] == "acknowledged"
+    assert ctx.service.tasks.get_delivery(delivery_id)["state"] == "failed"
     ctx.read.assert_not_called()

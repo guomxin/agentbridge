@@ -51,6 +51,8 @@ def test_central_old_ack_does_not_change_new_lease_then_current_attempt_can_ack(
     assert obsolete["status"] == "succeeded" and obsolete["delivery"]["state"] == "delivering"
     assert obsolete["delivery"]["attemptCount"] == second["attemptCount"]
     assert ctx.service.tasks.get_delivery(first["deliveryId"]) == before
+    assert ctx.service.validate_host_notification(**parameters, delivery_id=second["deliveryId"],
+        attempt_count=second["attemptCount"])["allowed"]
     current = ctx.service.acknowledge_host_notification(**parameters, delivery_id=second["deliveryId"],
         succeeded=True, attempt_count=second["attemptCount"])
     assert current["delivery"]["state"] == "acknowledged" and ctx.attempts == []
@@ -101,7 +103,8 @@ def test_current_attempt_revocation_can_cancel_but_cannot_send_content(context):
         attempt_count=first["attemptCount"]) == {"allowed": False}
     result = ctx.service.acknowledge_host_notification(**parameters, delivery_id=first["deliveryId"], succeeded=False,
         attempt_count=first["attemptCount"])
-    assert result["delivery"]["state"] == "acknowledged" and ctx.attempts == []
+    assert result["delivery"]["state"] == "failed" and ctx.attempts == []
+    assert not ctx.service.tasks.get_delivery(first["deliveryId"])["acknowledged_at"]
 
 
 def test_invalid_claim_cleanup_is_fenced_if_another_worker_reclaimed_during_validation(context, monkeypatch):
@@ -171,3 +174,74 @@ def test_pausing_selected_endpoint_suppresses_claimed_and_later_watch_messages(c
     observe(context, create_watch(context, number=2), "paused-change")
     assert len(service.tasks.list_outbox(user_subject=params["user_subject"])) == 1
     assert not context.attempts
+
+
+@pytest.mark.parametrize("outcome", ["lost", "delivery_unknown", "legacy", "not_sent"])
+def test_restarted_notification_after_body_disclosure_has_no_ambiguous_replay(context, outcome):
+    ctx = context
+    params, first = prepare(ctx)
+    assert set(first["event"]["payload"]) == {"watchId", "sequence"}
+    lease = dict(delivery_id=first["deliveryId"], attempt_count=first["attemptCount"])
+    for _ in range(2):  # The same host revalidates immediately before transport.
+        assert ctx.service.validate_host_notification(**params, **lease)["allowed"]
+    if outcome != "lost":
+        ack = {} if outcome == "legacy" else {"watch_outcome": outcome}
+        ctx.service.acknowledge_host_notification(**params, **lease, succeeded=False, **ack)
+    expire(ctx, first["deliveryId"])
+    ctx.service.tasks = TaskHubStore(ctx.service.db_path, maintain_on_startup=False)
+    after = ctx.service.claim_host_notifications(**params)["notifications"]
+    if outcome == "not_sent":
+        second, = after
+        assert second["deliveryId"] == first["deliveryId"] and second["attemptCount"] == 2
+        lease["attempt_count"] = 2
+        assert ctx.service.validate_host_notification(**params, **lease)["allowed"]
+        ctx.service.acknowledge_host_notification(**params, **lease, succeeded=True)
+    else:
+        assert not after
+    row = ctx.service.tasks.get_delivery(first["deliveryId"])
+    assert row["state"] == ("acknowledged" if outcome == "not_sent" else "failed")
+    assert bool(row["acknowledged_at"]) == (outcome == "not_sent")
+    assert row["payload"]["watchOutcome"] == ("sent" if outcome == "not_sent" else "delivery_unknown")
+    ctx.service.acknowledge_host_notification(**params, **lease, succeeded=True)
+    assert ctx.service.tasks.get_delivery(first["deliveryId"]) == row
+    assert not ctx.attempts
+
+
+def test_cannot_claim_delivery_success_without_having_obtained_the_watch_message(context):
+    ctx = context
+    params, first = prepare(ctx)
+    lease = dict(delivery_id=first["deliveryId"], attempt_count=first["attemptCount"])
+    with pytest.raises(ValueError):
+        ctx.service.acknowledge_host_notification(**params, **lease, succeeded=True, watch_outcome="not_sent")
+    ctx.service.acknowledge_host_notification(**params, **lease, succeeded=True)
+    row = ctx.service.tasks.get_delivery(first["deliveryId"])
+    assert row["state"] == "failed" and not row["acknowledged_at"]
+    assert not ctx.attempts
+
+
+def test_partial_delivery_restarts_only_the_unopened_endpoint(context):
+    ctx = context
+    watch = create_watch(ctx)
+    targets = [ctx.endpoints["user-a:" + key] for key in ("selected", "companion")]
+    watch = ctx.store.update(watch["watch_id"], user_subject="user-a", expected_version=watch["version"],
+        endpoints=[e["endpoint_id"] for e in targets], include_private=True)
+    observe(ctx, watch, "双端核验")
+    params = [dict(user_subject="user-a", agent_host="openclaw", endpoint_key=e["endpoint_key"]) for e in targets]
+    claimed = [ctx.service.claim_host_notifications(**p)["notifications"][0] for p in params]
+    lease = dict(delivery_id=claimed[0]["deliveryId"], attempt_count=1)
+    assert ctx.service.validate_host_notification(**params[0], **lease)["allowed"]
+    ctx.service.acknowledge_host_notification(**params[0], **lease, succeeded=True)
+    expire(ctx, claimed[1]["deliveryId"])
+    ctx.service.tasks = TaskHubStore(ctx.service.db_path, maintain_on_startup=False)
+    assert not ctx.service.claim_host_notifications(**params[0])["notifications"]
+    remaining, = ctx.service.claim_host_notifications(**params[1])["notifications"]
+    assert remaining["deliveryId"] == claimed[1]["deliveryId"] and remaining["attemptCount"] == 2
+    lease = dict(delivery_id=remaining["deliveryId"], attempt_count=2)
+    assert ctx.service.validate_host_notification(**params[1], **lease)["allowed"]
+    ctx.service.acknowledge_host_notification(**params[1], **lease, succeeded=True)
+    rows = ctx.service.tasks.list_outbox(user_subject="user-a")
+    assert len(rows) == 2 and all(r["acknowledged_at"] and r["payload"]["watchDispatchAt"] for r in rows)
+    trigger, = {row["payload"]["watchTriggeredAt"] for row in rows}
+    receipts = [row["acknowledged_at"] for row in rows]
+    assert trigger <= min(receipts) <= max(receipts)
+    assert not ctx.attempts

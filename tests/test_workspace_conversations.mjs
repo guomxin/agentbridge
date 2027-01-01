@@ -2228,3 +2228,70 @@ test("database viewer pins the source and scrolls only to an unchanged comment",
     assert.equal(new URL(previous.href).searchParams.get("comment_offset"), "0");
   }
 });
+
+test("hidden pages release read streams and resume at their own cursor without cancelling a turn", async t => {
+  const original = globalThis.EventSource, live = new Set();
+  t.after(() => { globalThis.EventSource = original; });
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; live.add(this); }
+    close() { live.delete(this); }
+    addEventListener(name, listener) { this[name] = listener; }
+  };
+  const tabs = Array.from({length:8}, (_, i) => {
+    const document = {visibilityState: i ? "hidden" : "visible"};
+    const state = {
+      account: {}, conversation:{capabilities:{unified:i % 2 === 0}, revision:3, activity:"prior"},
+      timelineCursor:17, timelineReconnectFailures:0, webPage:"page" + i, taskCards:new Map(),
+      activeStreams:new Map([["job", {}]]), hasTurnDraft:true,
+    };
+    const lifecycle = createLifecycle(), scope = lifecycle.scope(), requests = [];
+    t.after(() => lifecycle.dispose());
+    const observers = createObservers({
+      document, state, lifecycle, getScope:() => scope, inbox:{refresh() {}},
+      $:() => ({querySelector:() => ({}), setAttribute() {}}),
+      scopedApi:() => async url => { requests.push(url); return {}; },
+      conversations:{refresh() { requests.push("refresh"); }, handleHeadEvent() { requests.push("head"); }},
+    });
+    observers.openTimelineStream();
+    observers.startWorkspaceObservers();
+    return {observers, state, document, requests};
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(live.size, 1);
+  assert.ok(tabs.slice(1).every(tab => !tab.requests.length));
+  for (const {state, document, observers, requests} of tabs) {
+    document.visibilityState = "visible";
+    observers.refreshWorkspaceState();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(live.size, 1);
+    const source = [...live][0];
+    assert.ok(requests.includes(state.eventSource ? "/api/timeline?after=17&limit=200" : "refresh"));
+    source.onerror();
+    document.visibilityState = "hidden";
+    observers.scheduleWorkspaceRefresh();
+    assert.equal(state.timelineReconnectTimer, null);
+    assert.equal(state.conversationReconnectTimer, null);
+    assert.equal(state.gatewayStatusTimer, null);
+    state.timelineCursor = 23;
+    state.conversation.revision = 6;
+    document.visibilityState = "visible";
+    observers.refreshWorkspaceState();
+    assert.equal(live.size, 1);
+    const resumed = [...live][0];
+    assert.match(resumed.url, state.eventSource ? /after=23/ : /knownRevision=6&knownActivity=prior&webPage=page/);
+    document.visibilityState = "hidden";
+    observers.scheduleWorkspaceRefresh();
+    resumed.onopen();
+    resumed.head?.({data:"{}"});
+    resumed.cursor?.({lastEventId:100});
+    resumed.reconnect();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(live.size, 0);
+    assert.equal(requests.includes("head"), false);
+    assert.equal(state.timelineCursor, 23);
+    assert.equal(state.conversationStreamOpen, false);
+    assert.equal(state.gatewayStatusTimer, null);
+    assert.equal(state.activeStreams.size, 1);
+    assert.ok(state.hasTurnDraft);
+  }
+});

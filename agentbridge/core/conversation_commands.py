@@ -3,6 +3,7 @@
 from dataclasses import replace
 from hashlib import sha256
 import re
+import unicodedata
 
 
 SLASH = {
@@ -18,11 +19,35 @@ _ALIASES = {
     "停止任务": "cancel", "取消任务": "cancel",
 }
 _PICK = re.compile(r"(?:继续|停止|找回原卡)?\s*([1-9][0-9]?)")
+_NUMBER = re.compile(r"([1-9][0-9]?)")
 _DENIED = "当前私聊未开放此命令。请在工作台查看原任务。"
 
 
 def reserved(digest):
     return isinstance(digest, str) and digest in _HASHES
+
+
+def menu_selection(db, row, options, prompt):
+    """Reserve an exact response to an actual private menu, never an ordinary list."""
+    from . import conversation_task_choices as choices
+
+    text = unicodedata.normalize("NFKC", prompt).strip().replace(" ", "").removesuffix("。")
+    if choices._CODE.fullmatch(text):
+        if options.get("menuParent"):
+            return True
+    elif not (_NUMBER.fullmatch(prompt.strip()) or choices._ORDINAL.fullmatch(text)):
+        return False
+    # A superseded menu must still reject a quote locally. Only pick() can
+    # accept it after checking the live parent, delivery and object versions.
+    return bool(db.execute(
+        """SELECT 1 FROM conversation_turn_contexts c
+           JOIN conversation_turns t ON t.ticket=c.selected
+           JOIN conversation_turn_contexts p ON p.turn=t.id
+           WHERE c.turn=? AND c.selection='reply' AND t.subject=? AND t.conversation=? AND t.epoch=?
+             AND t.endpoint=? AND t.ticket<? AND t.state='answered'
+             AND json_extract(p.options,'$.taskMenu') IS NOT NULL""",
+        (row["id"], row["subject"], row["conversation"], row["epoch"], row["endpoint"], row["ticket"]),
+    ).fetchone())
 
 
 def resolve(store, service, host, token, claim, still_active):
@@ -41,7 +66,12 @@ def resolve(store, service, host, token, claim, still_active):
     ctx = row["context"]
     reply = ctx["selection"] == "reply"
     choice = None
-    if not action and route.get("navigation") and not route.get("autonomy"):
+    if not action and route.get("autonomy"):
+        with store._connect() as db:
+            if menu_selection(db, row, ctx["options"], text):
+                action = "pick"
+                choice = _NUMBER.fullmatch(text)
+    elif not action and route.get("navigation"):
         action = _ALIASES.get(text)
         if reply:
             if choice := _PICK.fullmatch(text):
@@ -111,25 +141,65 @@ def resolve(store, service, host, token, claim, still_active):
         answer = (f"{name} 私聊已绑定，统一会话已连接。发 /pending 查找本会话中的任务，"
                   "回复任务消息发 /continue 查看原卡。/stop 或 /cancel 只申请取消，需在工作台确认。"
                   "暂停推送请用 /pause。")
+        if text in ("/agentbridge", "/agentbridge status"):
+            try:
+                service.user_grants.require_tool(subject, catalog.PROFILE, {})
+                names = {tool["name"] for tool in catalog.definitions(service, subject, token, route)}
+                if catalog.PROFILE in names:
+                    answer += "\n本入口可用服务：" + "、".join(catalog.profile_domains(names)) + "。"
+            except (PermissionError, KeyError, ValueError):
+                answer += "\n暂时无法核实可用服务，请稍后重新查看。"
         if action == "status" and reply:
             answer = "已核实被引用的回复已投递到本私聊。业务进度请在原任务中查看。"
         return direct(answer, "continue", "task_status", purpose="task")
-    if action == "pick":
-        # Keep the real prompt/hash on the turn. Only the original five-minute
-        # same-chat menu may translate a quoted ordinal. Picking never acts.
-        question = "选第" + choice[1] + "项"
-        claim = replace(claim, message=question)
-    else:
-        # "查看" cannot resume a prepared submission. Cancellation only issues
-        # a request for a separate trusted confirmation in the workspace.
-        question = {"list": "选择事项", "show": "查看原任务", "cancel": "取消原任务"}[action]
-    result = tasks.route(service, subject, token, host, claim, {"status": "ordinary"},
-                         {"items": []}, question, None, still_active)
+    if choice:
+        # Translate a quoted ordinal only for pick(). Preserve the input hash
+        # and the original text on the turn.
+        claim = replace(claim, message="选第" + choice[1] + "项")
+    result = _navigate(service, token, claim, action, still_active)
     if action == "list" and result and result.get("reason") in ("task_menu", "task_menu_empty"):
         from .store_transactions import store_transaction
         with store_transaction(store) as db:
             return _pending_page(db, service, row, result, _PAGES.get(text, 1))
     return result or deny()
+
+
+def _navigate(service, token, claim, action, still_active):
+    """Use the command's fixed operation without parsing synthetic business prose."""
+    from . import conversation_followups as followups
+    from . import conversation_task_choices as choices
+    from . import conversation_task_focus as focus
+    from .conversation_controls import enabled
+    from .conversation_quality import direct
+    from .conversation_resume import resume
+
+    row = claim.row
+    try:
+        if action == "list":
+            return choices.offer(service, claim, "task")
+        if action == "pick":
+            picked = choices.pick(service, claim)
+            if picked["reason"] == "task_menu_invalid":
+                focus.block(service, claim)
+                picked["reply"] = "选择已失效或无法核实，未操作。请在本私聊重新发送 /pending。"
+            return picked
+        if action == "cancel" and not enabled("task-actions"):
+            return direct("共享任务操作已暂停。请在工作台核对原任务。", "decline", "task_paused", purpose="task")
+        with service.tasks._connect() as db:
+            focus.guard(db, row)
+        # 查看 cannot advance a submission. 取消 only requests a separate
+        # trusted confirmation in the workspace.
+        operation = {"show": "查看", "cancel": "取消"}[action]
+        return resume(service, row["subject"], token, claim, operation, None, still_active)
+    except followups.Clarify as exc:
+        if exc.menu and not row["context"]["selected"] and still_active():
+            return choices.offer(service, claim, exc.menu, fallback=str(exc))
+        if not exc.menu:
+            focus.block(service, claim)
+        return exc.decision("task")
+    except (ValueError, KeyError, PermissionError):
+        return direct("无法核实原任务或权限。请在工作台查看原任务，勿重复提交。",
+                      "decline", "task_unavailable", purpose="task")
 
 
 def _pending_page(db, service, row, result, page):

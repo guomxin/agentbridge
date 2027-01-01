@@ -625,8 +625,7 @@ def _open(db, row, data, run, service, host=None, token=None):
     prompt = public_mirror_text(data.get("message"), maximum=20000)
     route = decisions.tool_catalog.select(row, host, data.get("toolProtocol"), data.get("toolRoute")) if host else None
     native = bool(service and route and route.get("autonomy"))
-    if not route and service and host and any(r.get("autonomy") and r["channel"] == row["channel"]
-                                             for r in decisions.tool_catalog.approved(row["subject"], host)):
+    if not native and service and host and decisions.tool_catalog.requires_autonomy(row, host):
         conv.stop_turns(db, "id=? AND state='queued'", (row["id"],))
         return STOP
     if (
@@ -684,7 +683,7 @@ def _open(db, row, data, run, service, host=None, token=None):
         if native and (limits or not (
                 decisions.media.confirmation(prompt)
                 or row["channel"] == "telegram" and (conversation_commands.reserved(row["input_hash"])
-                    or _menu_selection(options, prompt)))):
+                    or conversation_commands.menu_selection(db, row, options, prompt)))):
             if row["state"] != "queued":
                 return STOP
             db.execute("SAVEPOINT autonomous_open")
@@ -709,6 +708,7 @@ def _open(db, row, data, run, service, host=None, token=None):
             context_protocol=protocol,
             media_capability=data.get("mediaCapability"),
             tool_request=(data.get("toolProtocol"), data.get("toolRoute")),
+            control_route=route if native else None,
         )
     history = [
         dict(prompt=r["prompt"], answer=r["answer"])
@@ -985,7 +985,3 @@ def host_call(store, subject, token, host, action, data, *, service=None):
     if isinstance(result, conversation_proposals.ProposalClaim):
         return conversation_proposals.resolve_proposal(store, service, host, token, result)
     return result
-
-def _menu_selection(options, prompt):
-    from . import conversation_task_choices
-    return bool(options.get("menuParent") and conversation_task_choices.command(prompt) == "pick")

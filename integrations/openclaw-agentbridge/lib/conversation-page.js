@@ -1,4 +1,4 @@
-import {runtimeModelSupported} from "./conversation-runtime.js";
+import {acceptsImageInput, configuredImages, runtimeModelSupported} from "./conversation-runtime.js";
 // Standard embedded Gateway only. Use the public media SDK hook for the final
 // request. The general runtime completion API accepts string content only.
 import {createHash} from "node:crypto";
@@ -10,13 +10,13 @@ function requireValid(ok) {
 
 export function capability(api, pinned) {
   if (!pinned) return null;
-  const [provider,model]=pinned.split("/");
-  const config=(api.runtime?.config?.current?.() || api.config)?.models?.providers?.[provider];
-  const explicit=config?.models?.find(m=>m.id===model);
+  const [provider]=pinned.split("/");
+  const cfg=api.runtime?.config?.current?.() || api.config;
+  const config=cfg?.models?.providers?.[provider];
   // Only OpenAI's reviewed route and configured local loopback providers.
   const supported=runtimeModelSupported(pinned) || /^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]+(?:\/|$)/u.test(config?.baseUrl || "");
   if (!supported) return null;
-  return {version:1, model:pinned, protocol:"gateway",images:(!explicit || explicit.input?.includes("image")===true)};
+  return {version:1, model:pinned, protocol:"gateway",images:configuredImages(cfg,pinned)};
 }
 
 export function validatePage(page, allowed) {
@@ -55,7 +55,7 @@ export async function describePage(api,pinned,ticket,active,load=()=>import("ope
     mime:page.mime, maxTokens:2048,timeoutMs:85000, cfg:api.runtime?.config?.current?.() || api.config
   }, async (payload,selected) => {
     requireValid(!checked && active() && selected.provider===provider && selected.id===model &&
-      selected.input?.includes("image") && payload.model===model && !payload.tools?.length &&
+      acceptsImageInput(selected.input) && capability(api,pinned)?.images && payload.model===model && !payload.tools?.length &&
       !payload.previous_response_id && !payload.conversation && payload.store!==true);
     const chat=selected.api==="openai-completions";
     // The embedded SDK names its OAuth transport separately from the API-key

@@ -155,7 +155,7 @@ def is_current_digest_destination(service, delivery) -> bool:
     if delivery["payload_type"] != "timeline_message" or "targetEndpointBinding" not in payload:
         return True
     # The previous host may have sent before its lease expired. Never replay it.
-    if delivery.get("attempt_count", 0) > 1:
+    if delivery.get("attempt_count", 0) > 1 or payload.get("serviceInvalidated"):
         return False
     binding = payload["targetEndpointBinding"]
     if not isinstance(binding, str) or payload.get("entryId") != delivery["event_id"]:
@@ -171,7 +171,7 @@ def is_current_digest_destination(service, delivery) -> bool:
         run = None
         if setting is not None:
             run = connection.execute(
-                """SELECT settings_version FROM oa_digest_runs
+                """SELECT settings_version,local_date FROM oa_digest_runs
                    WHERE user_subject = ? AND telegram_delivery_id = ?""",
                 (owner, delivery["delivery_id"]),
             ).fetchone()
@@ -194,6 +194,7 @@ def is_current_digest_destination(service, delivery) -> bool:
         try:
             if run is not None:
                 if (not setting["enabled"] or setting["version"] != run["settings_version"]
+                        or run["local_date"] != service.oa_digest_settings._now().astimezone(_TIMEZONE).date().isoformat()
                         or setting["telegram_endpoint_id"] != delivery["endpoint_id"]):
                     return False
                 workspace = service_events.publication_endpoint(connection, owner, setting["account_id"])

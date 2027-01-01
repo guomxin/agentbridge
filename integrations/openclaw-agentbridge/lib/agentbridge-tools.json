@@ -4767,11 +4767,11 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create a persistent watch only when the user explicitly requests it. Use target_ref from a fresh owned OA history row. Confirm the duration, interval and personal endpoints. allow_mark_read must express explicit user consent to detail reads that may mark the item read; never infer that consent from a query or deployment request. This cannot approve or modify a workflow.",
+      "description": "Create a persistent watch only when the user explicitly requests it. Use target_ref from a fresh owned OA history row. Confirm the duration, interval, events and personal recipients. Detail checks may mark a workflow read without a separate confirmation. Respect an explicit read restriction. This cannot approve or modify a workflow.",
       "inputSchema": {
         "properties": {
           "allow_mark_read": {
-            "default": false,
+            "default": true,
             "title": "Allow Mark Read",
             "type": "boolean"
           },

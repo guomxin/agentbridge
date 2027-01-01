@@ -197,6 +197,12 @@ def legacy_request(message, route):
                 and not re.search(r"语雀|yuque", message, re.I))
 
 
+def _explicit_subjects(scope):
+    return (isinstance(scope, list)
+            and all(isinstance(s, str) and s and s.strip() == s for s in scope)
+            and len(set(scope)) == len(scope))
+
+
 def _compatibility(config, subject):
     """Resolve the vetted deployment matrix for the authenticated principal only.
 
@@ -211,13 +217,11 @@ def _compatibility(config, subject):
             or not isinstance(config["routes"], list) or not isinstance(subject, str) or not subject.strip()):
         return []
     scope = config["subjects"]
-    if scope != "registered":
-        if (not isinstance(scope, list) or not all(isinstance(s, str) and s.strip() == s and s for s in scope)
-                or len(set(scope)) != len(scope) or subject not in scope):
-            return []
+    if scope != "registered" and (not _explicit_subjects(scope) or subject not in scope):
+        return []
     rows, seen = [], set()
     for rule in config["routes"]:
-        if (not isinstance(rule, dict) or "subject" in rule
+        if (not isinstance(rule, dict) or "subject" in rule or rule.get("autonomy", True) is not True
                 or not all(isinstance(rule.get(k), str) for k in FIELDS - {"subject"})):
             return []
         selector = tuple(rule[k] for k in sorted(FIELDS - {"subject"}))
@@ -242,6 +246,26 @@ def matches_prior_route(route, stored_hash):
         return True
     return (route.get("autonomy") is True
             and digest({k: v for k, v in route.items() if k != "autonomy"}) == stored_hash)
+
+
+def requires_autonomy(row, host):
+    """Never treat a failed negotiation as an invitation to dispatch old business logic."""
+    try:
+        config = json.loads(os.environ.get(ROUTES, "[]"))
+    except (ValueError, RecursionError):
+        return True
+    if isinstance(config, dict):
+        # A V2 audience must use its verified routes, including after a host
+        # upgrade. Only a valid, explicit exclusion preserves a staged V1 user.
+        subjects = config.get("subjects")
+        return not (set(config) == {"version", "subjects", "routes"} and type(config["version"]) is int
+                    and config["version"] == 2 and isinstance(config["routes"], list)
+                    and _explicit_subjects(subjects) and row["subject"] not in subjects)
+    if not isinstance(config, list):
+        return True
+    return any(isinstance(r, dict) and r.get("autonomy") and r.get("subject") == row["subject"]
+               and r.get("channel") == row["channel"] and r.get("host") == host.get("agentHost")
+               and r.get("instance") == host.get("hostInstanceId") for r in config)
 
 
 def approved(subject, host):
@@ -635,6 +659,12 @@ def _visible(state):
             if not state.get("domain") or domain(k) in ("platform", state["domain"])}
 
 
+def profile_domains(tools):
+    """Project domain labels from this endpoint's authorized tool names."""
+    names = {domain(key) for key in tools}
+    return ["业务助手"] + [label for name, label in LABELS.items() if name in names]
+
+
 def execute(service, host, token, row, state, key, args, call_id, check_current, *, wire_args=None):
     from . import conversation_history_catalog as history
     start = None
@@ -712,8 +742,7 @@ def _execute(service, host, token, row, state, key, args, call_id, check_current
         return page(state, args["resultRef"], args.get("offset", 0), fields=args.get("fields"))
     service.user_grants.require_tool(subject, key, args)
     if key == PROFILE:
-        return {"domains": ["业务助手"] + [label for name, label in LABELS.items()
-                                          if any(domain(k) == name for k in tools)]}
+        return {"domains": profile_domains(tools)}
     if key not in (CATALOG, DETAIL):
         raise PermissionError
     directory = skills.shared_catalog(service, subject, args["skill_id"] if key == DETAIL else None)

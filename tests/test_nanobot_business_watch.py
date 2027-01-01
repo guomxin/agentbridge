@@ -58,7 +58,7 @@ def test_native_watch_send_fresh_payload_only_no_unknown_replay(tmp_path, monkey
                 requests.append(action)
                 return {"allowed":permission in {"allowed","lost"},"stale":permission=="stale","message":"新核验的变化"}
             if action == "telegram-notification-receipt":
-                requests.append(body["delivered"])
+                requests.append((body["delivered"], body.get("watchOutcome")))
                 return {"recorded": True}
             return original(action, body, **kwargs)
         monkeypatch.setattr(pilot.gateway, "_request", validate)
@@ -70,9 +70,95 @@ def test_native_watch_send_fresh_payload_only_no_unknown_replay(tmp_path, monkey
         settle(pilot, reconcile=False)
         if permission in {"allowed","lost"}:
             assert [row["text"] for row in state["deliveries"]] == ["新核验的变化"]
-            assert requests == ["telegram-watch-validate", permission=="allowed", permission=="allowed"]
+            outcome = (True, None) if permission == "allowed" else (False, "delivery_unknown")
+            assert requests == ["telegram-watch-validate", outcome, outcome]
         else:
             assert not state["deliveries"]
             if permission == "stale":
                 assert requests == ["telegram-watch-validate"] * 2
+            else:
+                assert requests == ["telegram-watch-validate", (False, "not_sent")] * 2
         close(pilot)
+
+
+def test_watch_rejection_needs_a_new_attempt_and_fresh_validation(tmp_path, monkeypatch):
+    from nanobot_agentbridge.telegram_errors import TelegramRejected
+
+    with channel_fixture(tmp_path, allow_pairing=True) as (_, _, create):
+        pilot = create()
+        binding, digest = pilot._binding(501)
+        calls, sent = [], []
+        original = pilot.gateway._request
+
+        def request(action, body, **kwargs):
+            if action == "telegram-watch-validate":
+                return {"allowed": True, "message": "本轮核验 " + str(body["attempt"])}
+            if action == "telegram-notification-receipt":
+                calls.append((body["attempt"], body["delivered"], body.get("watchOutcome")))
+                return {"recorded": True}
+            return original(action, body, **kwargs)
+
+        def send(method, **kwargs):
+            sent.append(kwargs["text"])
+            if len(sent) == 1:
+                raise TelegramRejected(403)
+            return {"chat": {"type": "private", "id": 501}, "from": {"id": pilot.bot_id}, "message_id": 81}
+
+        monkeypatch.setattr(pilot.gateway, "_request", request)
+        monkeypatch.setattr(pilot.api, "call", send)
+        event = {"deliveryId": str(uuid4()), "runId": "watch:" + str(uuid4())}
+        for attempt in (1, 1, 2, 3):
+            deliver_watch(pilot.terminal, 501, binding, digest, dict(event, attempt=attempt))
+            settle(pilot, reconcile=False)
+        assert sent == ["本轮核验 1", "本轮核验 2"]
+        assert calls == [(1, False, "not_sent")] * 2 + [(2, True, None), (3, True, None)]
+        close(pilot)
+
+
+@pytest.mark.parametrize("host", ["nanobot", "pi"])
+def test_watch_outcome_is_bound_to_the_claim_and_reaches_central(tmp_path, host):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from aiohttp import web
+    from nanobot_agentbridge.notifications import notifications
+
+    endpoint, delivery, watch = (str(uuid4()) for _ in range(3))
+    req = dict(hostType=host, subject="owner", endpoint=endpoint, endpointKey="telegram:8001:501",
+               instance="office", workspaceEndpointId="web", userDir=str(tmp_path), pairingRef="a" * 64)
+    peer = SimpleNamespace(coordinator=True, worker_payload=lambda *_: req)
+    acks = []
+
+    async def call(name, args, **kwargs):
+        if name == "agentbridge_host_notification_claim":
+            event = dict(eventType="business_watch.changed", payload=dict(watchId=watch))
+            notice = dict(deliveryMode="business_watch", deliveryId=delivery, attemptCount=1, watchId=watch,
+                          task=dict(userSubject="owner"), event=event)
+            result = dict(endpoint=dict(endpointId=endpoint), notifications=[notice])
+        else:
+            assert name == "agentbridge_host_notification_ack"
+            acks.append(args)
+            result = dict(delivery=dict(deliveryId=delivery, attemptCount=1))
+        return SimpleNamespace(isError=False, structuredContent=result)
+
+    @asynccontextmanager
+    async def paired(request):
+        assert request == req
+        yield SimpleNamespace(call_tool=call), {}, "L3"
+
+    def request(action, **body):
+        return asyncio.run(notifications(peer, {"workspaceEndpointId": "web"}, action, body, paired_session=paired))
+
+    event, = request("telegram-notifications")["deliveries"]
+    action = "telegram-notification-receipt"
+    with pytest.raises(web.HTTPBadRequest):
+        request(action, **event, delivered=True, watchOutcome="not_sent")
+    with pytest.raises(web.HTTPBadRequest):
+        request(action, **event, delivered=False, watchOutcome="retry")
+    with pytest.raises(web.HTTPForbidden):
+        request(action, **dict(event, attempt=2), delivered=False, watchOutcome="not_sent")
+    assert not acks
+    for outcome in ("not_sent", "delivery_unknown"):
+        assert request(action, **event, delivered=False, watchOutcome=outcome)["recorded"]
+        assert acks[-1] == dict(agent_host=host, endpoint_key=req["endpointKey"], delivery_id=delivery,
+                                attempt_count=1, succeeded=False, retry_after_seconds=5, watch_outcome=outcome)

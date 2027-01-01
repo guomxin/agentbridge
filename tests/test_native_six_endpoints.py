@@ -35,13 +35,13 @@ def _hash(text):
     return sha256(text.encode()).hexdigest()
 
 
-def _deploy_pi(service, tmp_path, monkeypatch):
+def _deploy_pi(service, tmp_path, monkeypatch, *, subjects=None):
     # Pi also verifies the operator-configured deployment ceiling and subject.
     token_file = tmp_path / "fixture-service"
     token_file.write_text(os.urandom(24).hex())
     token_file.chmod(0o600)
     spec = dict(instanceId="pi-fixture", adapterVersion=adapter_version("pi"), requiredLevel="L3",
-                tokenFile=str(token_file), url="http://127.0.0.1:1", subjects={OWNER: "fixture"})
+                tokenFile=str(token_file), url="http://127.0.0.1:1", subjects=subjects or {OWNER: "fixture"})
     routes = tmp_path / "fixture-routes.json"
     routes.write_text(json.dumps({"routes": {"pi-route": spec}}))
     routes.chmod(0o600)
@@ -50,15 +50,16 @@ def _deploy_pi(service, tmp_path, monkeypatch):
     provision = WorkspaceHostProvision(service, AdminAuditStore(service.db_path), FakeGateway())
     provision.save({"username": "fixture", "role": "admin"}, "", dict(
         instance_id=spec["instanceId"], route_ref="pi-route", display_name="Pi", state="enabled",
-        subjects=[OWNER], expected_revision=0, reason="fixture"))
+        subjects=list(spec["subjects"]), expected_revision=0, reason="fixture"))
 
 
-def _register(service, name):
+def _register(service, name, *, owner=None, label="fixture"):
+    owner = OWNER if owner is None else owner
     host = (base._openclaw_host() if name == "openclaw" else
             dict(agentHost=name, hostInstanceId=f"{name}-fixture", hostVersion=adapter_version(name)))
     store = McpIdentityTokenStore(service.db_path)
-    label = "workspace-pi:pi-fixture:fixture" if name == "pi" else None
-    token = store.issue(user_subject=OWNER, expected_principal_ref=OWNER, label=label, ttl_seconds=3600)["token_id"]
+    label = f"workspace-pi:pi-fixture:{label}" if name == "pi" else None
+    token = store.issue(user_subject=owner, expected_principal_ref=owner, label=label, ttl_seconds=3600)["token_id"]
     service.set_task_plan_authority_resolver(
         lambda credential, scopes: store.resolve_client(credential, required_scopes=scopes))
     profile = json.loads((ROOT / "schemas/agent-host/v1/test-vectors.json").read_text())["profiles"][0]["value"]
@@ -67,14 +68,15 @@ def _register(service, name):
     service.host_contract.approve_compatibility(
         implementation_name=name, implementation_version=host["hostVersion"], accepted_level="L3",
         evidence_digest="synthetic-contract", approved_by="isolated-test")
-    result = service.negotiate_host(user_subject=OWNER, token_id=token, profile=profile)
+    result = service.negotiate_host(user_subject=owner, token_id=token, profile=profile)
     assert result["acceptedLevel"] == "L3"
     return host, token
 
 
-def _enqueue_web(db, service, route, cid, account, key, message=MESSAGE, *, files=None, turn_limits=None):
+def _enqueue_web(db, service, route, cid, account, key, message=MESSAGE, *, files=None, turn_limits=None, owner=None):
+    owner = OWNER if owner is None else owner
     dispatch, duplicate = service.workspace._create_host_dispatch_in_connection(
-        db, account_id=account["account_id"], user_subject=OWNER, agent_host=route["hostType"],
+        db, account_id=account["account_id"], user_subject=owner, agent_host=route["hostType"],
         instance_id=route["instanceId"], host_binding_ref=route["key"], origin_endpoint_id=route["id"],
         conversation_ref=f"conv:{key}", message_key=f"conversation:{key}", payload_hash=_hash(message),
         idempotency_key=key, attachment_refs=[], deadline_seconds=60,
@@ -83,8 +85,8 @@ def _enqueue_web(db, service, route, cid, account, key, message=MESSAGE, *, file
     db.execute(
         """UPDATE agent_host_dispatches SET state='dispatching', accepted_run_id=?, request_sent_at=datetime('now')
            WHERE dispatch_id=?""", (key, dispatch["dispatch_id"]))
-    view = base._signed_web_view(db, service, OWNER, cid)
-    turns.enqueue_web(db, OWNER, cid, dispatch, message, context=view, files=files, turn_limits=turn_limits)
+    view = base._signed_web_view(db, service, owner, cid)
+    turns.enqueue_web(db, owner, cid, dispatch, message, context=view, files=files, turn_limits=turn_limits)
 
 
 @pytest.fixture(params=HOSTS)

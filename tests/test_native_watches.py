@@ -276,7 +276,7 @@ def test_preview_changes_and_owned_delivery_choices_is_read_only(lab):
     lab.follow("把频次改为每半小时，同时给我看看可以提醒到哪些端，先不改。")
     prior = lab.watches.list(OWNER)["items"]
     options = lab.call(LIST)["result"]["endpoints"]
-    assert all(set(e) == {"channel", "host", "current", "endpointRef"} for e in options)
+    assert all(set(e) == {"channel", "host", "current", "endpointRef", "recipientCode"} for e in options)
     proposal = dict(interval_seconds=1800, expires_in_days=14, event_types=["ended"],
                     endpointRefs=[e["endpointRef"] for e in options])
     ref = created["watchRef"]
@@ -288,3 +288,28 @@ def test_preview_changes_and_owned_delivery_choices_is_read_only(lab):
     with pytest.raises(ValueError):
         lab.call(GET, watchRef=ref, preview=dict(allow_mark_read=True))
     assert lab.watches.list(OWNER)["items"] == prior and lab.observe.call_count == 1
+
+
+def test_resume_never_clears_explicit_mark_read_restriction(lab):
+    lab.authorized(CREATE, rowRef=lab.ref)
+    current, = lab.watches.list(OWNER)["items"]
+    stopped = lab.watches.update(OWNER, current["watch_id"], {"expected_version": current["version"],
+        "action": "configure", "allow_mark_read": False})["watch"]
+    lab.follow("查看我的关注")
+    watch, = lab.call(LIST)["result"]["items"]
+    result = _change(lab, watch, "resume", "恢复关注")
+    assert result["status"] == "unavailable"
+    assert lab.watches.list(OWNER)["items"] == [stopped]
+    lab.observe.assert_called_once()
+
+
+def test_watch_preview_never_relabels_a_newer_version_as_the_selected_one(lab):
+    lab.route["autonomy"] = True
+    selected = lab.authorized(CREATE, rowRef=lab.ref)["result"]["watch"]
+    prior, = lab.watches.list(OWNER)["items"]
+    lab.watches.update(OWNER, prior["watch_id"], {"action": "configure", "expected_version": prior["version"],
+                                                  "interval_seconds": 1800})
+    lab.follow("试算改为每 45 分钟一次")
+    result = lab.call(GET, watchRef=selected["watchRef"], preview={"interval_seconds": 2700})
+    assert result["status"] == "stale"
+    lab.observe.assert_called_once()

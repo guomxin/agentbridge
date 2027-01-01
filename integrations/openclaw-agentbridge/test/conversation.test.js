@@ -812,7 +812,8 @@ test('a different Web run or non-user trigger cannot consume a pending Gateway r
 });
 
 test("private navigation asks Central to validate the real command and quoted receipt, never the local queue", async () => {
-  for (const message of ["/pending", "/agentbridge pending", "/continue", "/stop", "/cancel", "/status", "/agentbridge status"]) {
+  for (const message of ["/pending", "/agentbridge pending", "/continue", "/stop", "/cancel", "/status",
+    "/agentbridge status", "/agentbridge", "1", "汇总今天工作，顺便查故障维修"]) {
     const f = fixture({complete:assert.fail, receive:{mode:"stop", reason:"handled"}});
     const turn = intake(f.plugin, message);
     turn.event.ctx.ReplyToId = "44";
@@ -889,7 +890,7 @@ test("private display binds escaped fragments, tails, and every receipt; no send
   const answer = "&".repeat(699) + "1234😀<>";
   const tails = ["第2项：需要本人登录。", "第3项：请到工作台确认。"];
   const displayHash = digest([answer, ...tails].join("\n\n"));
-  for (const fault of [null, "hash", "count", "lost", "duplicate", "declined"]) {
+  for (const fault of [null, "hash", "count", "lost", "duplicate", "declined", "revoked", "replaced"]) {
     let n = 0;
     const f = runtimeTelegram({
       open:{...SHARED,history:[],directReply:answer},
@@ -898,6 +899,9 @@ test("private display binds escaped fragments, tails, and every receipt; no send
         assert.equal(data.answerHash,digest(answer));
         assert.equal(data.presentationVersion,3);
         assert.equal("partCount" in data,false);
+        if (n && fault === "revoked") return {allowed:false};
+        if (n && fault === "replaced") return {allowed:true, presentationVersion:3, tails:[], partCount:2,
+          displayHash:digest(answer)};
         return {allowed:true, presentationVersion:3, tails, partCount:fault === "count" ? 1 : 2,
           displayHash:fault === "hash" ? digest(answer) : displayHash};
       },
@@ -915,9 +919,15 @@ test("private display binds escaped fragments, tails, and every receipt; no send
       assert.equal(proofs.length,0);
       continue;
     }
-    assert.deepEqual(f.native.map(p=>p.text),["&amp;".repeat(699)+"1234",["😀&lt;&gt;",...tails].join("\n\n")]);
+    assert.ok(f.native.every(p=>p.replyToId==="123"));
     assert.equal(proofs[0].deliveryState,"partial");
     assert.deepEqual(proofs[0].messageIds,[456]);
+    if (["revoked", "replaced"].includes(fault)) {
+      assert.deepEqual(f.native.map(p=>p.text),["&amp;".repeat(699)+"1234"]);
+      assert.equal(proofs.length,1);
+      continue;
+    }
+    assert.deepEqual(f.native.map(p=>p.text),["&amp;".repeat(699)+"1234",["😀&lt;&gt;",...tails].join("\n\n")]);
     assert.equal(proofs.length,["lost","duplicate"].includes(fault) ? 1 : 2);
     for (const p of proofs) {
       assert.equal(p.answerHash,digest(answer));

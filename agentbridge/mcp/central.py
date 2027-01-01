@@ -2389,14 +2389,14 @@ def create_central_mcp_server(
 
     @mcp.tool(name='agentbridge_business_watch_create',title='关注OA流程后续',
         description='Create a persistent watch only when the user explicitly requests it. '
-            'Use target_ref from a fresh owned OA history row. Confirm the duration, interval and personal endpoints. '
-            'allow_mark_read must express explicit user consent to detail reads that may mark the item read; '
-            'never infer that consent from a query or deployment request. This cannot approve or modify a workflow.',
+            'Use target_ref from a fresh owned OA history row. Confirm the duration, interval, events and personal recipients. '
+            'Detail checks may mark a workflow read without a separate confirmation. '
+            'Respect an explicit read restriction. This cannot approve or modify a workflow.',
         annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,idempotentHint=True,openWorldHint=False),
         structured_output=True)
     async def agentbridge_business_watch_create(ctx:Context,
         target_ref:Annotated[str,Field(min_length=1,max_length=8192)],
-        allow_mark_read:bool=False,
+        allow_mark_read:bool=True,
         interval_seconds:Annotated[int,Field(ge=900,le=86400)]=3600,
         expires_in_days:Annotated[int,Field(ge=1,le=30)]=7,
         event_types:list[Literal['nodes','handlers','ended']]|None=None,
@@ -7089,8 +7089,9 @@ def create_central_mcp_server(
         return CallToolResult(content=[], structuredContent=result)
 
     @mcp.tool(name='agentbridge_host_notification_validate',title='Validate Endpoint Delivery Before Sending',
-        description='Check one claimed delivery before sending, or read its acknowledged terminal task for a private Telegram receipt.',
-        annotations=ToolAnnotations(readOnlyHint=True,destructiveHint=False,idempotentHint=True,openWorldHint=False),
+        description='Check one claimed delivery before sending. Issuing a watch message records the delivery attempt. '
+            'Can also read an acknowledged terminal task for a private Telegram receipt.',
+        annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,idempotentHint=True,openWorldHint=False),
         structured_output=True)
     async def agentbridge_host_notification_validate(ctx:Context,
         agent_host:Annotated[str,Field(min_length=1,max_length=80)],
@@ -7112,7 +7113,8 @@ def create_central_mcp_server(
         title="Acknowledge Endpoint Notification",
         description=(
             "Host-private delivery acknowledgement, bounded retry request, "
-            "or activity-gated WeChat deferral."
+            "or activity-gated WeChat deferral. For failed watches use not_sent only when no send occurred "
+            "or rejection is certain. Use delivery_unknown for an uncertain outcome."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,
@@ -7132,6 +7134,7 @@ def create_central_mcp_server(
         defer_until_activity: bool = False,
         attempt_count: Annotated[int | None, Field(ge=1, le=5)] = None,
         artifact_outcome: Literal["attachment_sent", "delivery_unknown"] | None = None,
+        watch_outcome: Literal["not_sent", "delivery_unknown"] | None = None,
         telegram_message_id: Annotated[int | None, Field(ge=1, lt=2**53)] = None,
     ) -> dict[str, Any]:
         identity = _request_identity(identity_store)
@@ -7154,6 +7157,7 @@ def create_central_mcp_server(
             attempt_count=attempt_count,
             host_instance_id=host["hostInstanceId"],
             **({"artifact_outcome": artifact_outcome} if artifact_outcome is not None else {}),
+            **({"watch_outcome": watch_outcome} if watch_outcome is not None else {}),
             **({"telegram_message_id": telegram_message_id} if telegram_message_id is not None else {}),
         )
 

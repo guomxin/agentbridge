@@ -125,6 +125,10 @@ def _endpoint_ids(value):
     return sorted({_text(item, 256, "提醒端点") for item in value})
 
 
+def _target_key(principal, instance, source):
+    return _hash([principal, instance, *(source[field] for field in ("summary_id", "process_id", "case_id"))])
+
+
 def _normal_snapshot(value, rules):
     if not isinstance(value, dict):
         _fail("BUSINESS_WATCH_SNAPSHOT_INVALID", "核验结果格式不合法。")
@@ -212,6 +216,7 @@ class BusinessWatchStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.on_change = on_change
+        self.authority = None  # Installed only by the central watch service.
         self.max_active_per_owner = max_active_per_owner
         self._initialize()
 
@@ -331,9 +336,19 @@ class BusinessWatchStore:
             values.append(exclude_check_id)
         connection.execute(query, values)
 
+    def check_creation(self, owner, principal, instance, source):
+        """A new request key cannot bypass a pause on this same workflow."""
+        with self._connect() as db:
+            row = db.execute("""SELECT state,allow_mark_read FROM business_watches
+                WHERE user_subject=? AND target_key=? AND state IN ('active','paused') AND expires_at>?""",
+                (owner, _target_key(principal, instance, source), self._now().isoformat())).fetchone()
+            if row and (row["state"] == "paused" or not row["allow_mark_read"]):
+                _fail("WATCH_NOT_ACTIVE", "此流程已有暂停的关注，请从原关注核对设置后恢复。", status=409)
+
     def create(self, *, user_subject, principal_ref, system_instance, source, title, rules=None,
                interval_seconds=3600, expires_at=None, endpoints=(), allow_mark_read=False,
-               idempotency_key=None, include_private=False, receipt_only=False):
+               idempotency_key=None, include_private=False, receipt_only=False, expected_authority=None,
+               initial_snapshot=None):
         """In receipt-only mode return an exact replay or None, without writes.
 
         Creation repeats the same check inside the writer transaction so a
@@ -348,7 +363,7 @@ class BusinessWatchStore:
         now = self._now()
         # The workflow is stable across the user's sent/done affairs. All four
         # source IDs remain private verification anchors, not a permanent URL.
-        target = _hash([principal, instance, *(source[field] for field in ("summary_id", "process_id", "case_id"))])
+        target = _target_key(principal, instance, source)
         requested_expiry = _time(expires_at, "关注期限").isoformat() if expires_at is not None else None
         request_hash = _hash([principal, instance, source, title, rules, interval, requested_expiry, endpoints, consent])
         with (self._connect() if receipt_only else store_transaction(self)) as connection:
@@ -383,6 +398,14 @@ class BusinessWatchStore:
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'active',1,?,?,?,'never_checked','[]',0,0)",
                     (watch_id, owner, principal, instance, _json(source), target, title, _json(rules), interval,
                      expiry, _json(endpoints), int(consent), now.isoformat(), now.isoformat(), now.isoformat()))
+                if self.authority:
+                    created = self._view(self._owned(connection, watch_id, owner), include_private=True, now=now)
+                    self.authority.approve(connection, created, new=True, expected=expected_authority)
+                if initial_snapshot is not None:
+                    result = self._apply_observation(connection, self._owned(connection, watch_id, owner),
+                                                     initial_snapshot, now)
+                    if result.get("ignored"):
+                        _fail("WATCH_STATE_INCOMPLETE", "流程状态未能核实，未建立关注。", status=409)
             if key:
                 connection.execute("INSERT INTO business_watch_create_requests VALUES (?,?,?,?,?)",
                     (owner, key, request_hash, watch_id, now.isoformat()))
@@ -422,7 +445,8 @@ class BusinessWatchStore:
             "next_cursor": {"before_created_at": rows[-1]["created_at"], "before_watch_id": rows[-1]["watch_id"]} if more else None}
 
     def update(self, watch_id, *, user_subject, expected_version, rules=None, interval_seconds=None,
-               expires_at=None, endpoints=None, allow_mark_read=None, state=None, pause_reason=None, include_private=False):
+               expires_at=None, endpoints=None, allow_mark_read=None, state=None, pause_reason=None, include_private=False,
+               expected_authority=None):
         if type(expected_version) is not int or expected_version < 1:
             _fail("BUSINESS_WATCH_INVALID", "关注版本不合法。")
         if state is not None and (not isinstance(state, str) or state not in {"active", "paused", "stopped"}):
@@ -458,7 +482,11 @@ class BusinessWatchStore:
                 (_json(next_rules), next_interval, next_expiry, _json(next_endpoints), int(consent), next_state, reason,
                  _json(snapshot_rules), next_check, now.isoformat(), watch_id))
             self._discard_checks(connection, watch_id, "watch_updated", now)
-            return self._view(self._owned(connection, watch_id, user_subject), include_private=include_private, now=now)
+            updated = self._owned(connection, watch_id, user_subject)
+            if self.authority and (state not in {"paused", "stopped"} or endpoints is not None):
+                self.authority.approve(connection, self._view(updated, include_private=True, now=now),
+                    resume=state == "active", selecting=endpoints is not None, expected=expected_authority)
+            return self._view(updated, include_private=include_private, now=now)
 
     def apply_observation(self, watch_id, *, user_subject, expected_version, snapshot, include_private=False):
         if type(expected_version) is not int or expected_version < 1:
@@ -475,6 +503,8 @@ class BusinessWatchStore:
     def _apply_observation(self, connection, row, snapshot, now, *, include_private=False, check_id=None):
         """Use the caller's writer transaction, including the optional outbox hook."""
         watch_id, user_subject = row["watch_id"], row["user_subject"]
+        if self.authority:
+            self.authority.check_authority(connection, user_subject, watch_id)
         rules = json.loads(row["rules_json"])
         normalized, status, observed = _normal_snapshot(snapshot, rules)
         if normalized and row["last_source_observed_at"] and observed < row["last_source_observed_at"]:
@@ -511,7 +541,10 @@ class BusinessWatchStore:
                 (event["event_id"], watch_id, user_subject, sequence, event["event_type"], _json(event["change_types"]),
                  _json(changes), observed, now.isoformat()))
             if self.on_change:
-                self.on_change(connection, event, self._view(self._owned(connection, watch_id, user_subject), include_private=True, now=now))
+                private = self._view(self._owned(connection, watch_id, user_subject), include_private=True, now=now)
+                if check_id:
+                    private["triggered_at"] = row["next_check_at"]
+                self.on_change(connection, event, private)
         return {"watch": self._view(self._owned(connection, watch_id, user_subject), include_private=include_private, now=now),
             "baseline_created": baseline_created, "changed": bool(changes), "event": event,
             "ignored": normalized is None, "reason": None if normalized else status}

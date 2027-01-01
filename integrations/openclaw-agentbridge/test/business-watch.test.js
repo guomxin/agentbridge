@@ -63,7 +63,7 @@ test('catalog uses closed source references and CAS without public identity or U
     for (const key of ['user_subject', 'url', 'source_url', 'affair_id', 'summary_id', 'process_id', 'case_id'])
       assert.equal(Object.hasOwn(properties, key), false, `${name}.${key}`);
   }
-  assert.equal(h.tool('agentbridge_business_watch_create').parameters.properties.allow_mark_read.default, false);
+  assert.equal(h.tool('agentbridge_business_watch_create').parameters.properties.allow_mark_read.default, true);
   assert.deepEqual(Object.keys(h.tool(stateName).parameters.properties), ['target_ref']);
   assert.ok(h.tool('agentbridge_business_watch_update').parameters.required.includes('expected_version'));
 });
@@ -74,13 +74,13 @@ test('host-private notification revalidation stays outside the generated model c
   assert.equal(harness().tool(name), undefined);
 });
 
-test('omitted read consent stays absent or false and opaque reference is forwarded unchanged', async () => {
+test('omitted read flag inherits the Central default and opaque reference is forwarded unchanged', async () => {
   const h = harness();
   const args = Object.freeze({ target_ref: 'opaque-owned-source-reference' });
   await h.run('agentbridge_business_watch_create', args);
   assert.equal(h.calls.length, 1);
   assert.equal(h.calls[0].params.target_ref, args.target_ref);
-  assert.notEqual(h.calls[0].params.allow_mark_read, true);
+  assert.equal(Object.hasOwn(h.calls[0].params, 'allow_mark_read'), false);
   assert.equal(h.calls[0].params.idempotency_key, 'openclaw:watch-call-1');
   assert.equal(Object.hasOwn(args, 'allow_mark_read'), false);
   assert.equal(h.calls[0].options.meta[HOST_CONTEXT_META_KEY].hostVersion, OPENCLAW_HOST_VERSION);
@@ -177,7 +177,10 @@ function notificationHarness(validation, { pauseAdapter = false, onSend } = {}) 
       async loadAdapter() {
         order.push('loadAdapter'); adapterEntered.resolve();
         if (pauseAdapter) await adapterGate.promise;
-        return { async sendPayload(value) { order.push('send'); sent.push(value); return onSend?.(value); } };
+        return { async sendPayload(value) {
+          order.push('send'); sent.push(value);
+          return onSend ? onSend(value) : {channel:'telegram', accountId:'default', chatId:'1001', messageId:'91'};
+        } };
       },
     } } } } });
   const router = { restoreSessionBinding: () => true };
@@ -213,7 +216,8 @@ test('real Coordinator validates the current attempt and sends only freshly auth
     assert.equal(h.sent.length, 1);
     assert.equal(h.sent[0].text, message);
     assert.equal(h.sent[0].payload.text, message);
-    assert.equal(h.sent[0].to, 'telegram:1001');
+    assert.equal(h.sent[0].to, '1001');
+    assert.equal(h.sent[0].cfg.channels.telegram.retry.attempts, 1);
     assert.equal(h.sent[0].accountId, 'default');
     assert.equal(h.order[0], 'agentbridge_host_notification_validate');
     assert.ok(h.order.indexOf('send') < h.order.indexOf('agentbridge_host_notification_ack'));
@@ -224,6 +228,8 @@ test('real Coordinator validates the current attempt and sends only freshly auth
     const ack = h.calls.find(call => call.name.endsWith('_ack'));
     assert.equal(ack.args.delivery_id, h.notification.deliveryId);
     assert.equal(ack.args.succeeded, true);
+    assert.equal(ack.args.watch_outcome, undefined);
+    assert.equal(ack.args.telegram_message_id, undefined);
     assert.equal(ack.args.attempt_count, 3);
     assert.ok(h.calls.filter(call => call.name.endsWith('_validate')).length >= 2);
     assert.equal(h.notification.deliveryMode, 'business_watch');
@@ -231,7 +237,7 @@ test('real Coordinator validates the current attempt and sends only freshly auth
   } finally { h.coordinator.stopAll(); }
 });
 
-test('permission withdrawn after claim suppresses delivery and acknowledges the obsolete watch notice', async () => {
+test('permission withdrawn after claim suppresses delivery and reports a definite non-send', async () => {
   const h = notificationHarness({ allowed: true, message: 'previous permission' });
   const claimed = structuredClone(h.notification);
   h.setValidation({ allowed: false });
@@ -239,7 +245,8 @@ test('permission withdrawn after claim suppresses delivery and acknowledges the 
     await h.run(claimed);
     assert.equal(h.sent.length, 0);
     assert.deepEqual(h.calls.map(call => call.name), ['agentbridge_host_notification_validate', 'agentbridge_host_notification_ack']);
-    assert.equal(h.calls[1].args.succeeded, true);
+    assert.equal(h.calls[1].args.succeeded, false);
+    assert.equal(h.calls[1].args.watch_outcome, 'not_sent');
     assert.equal(h.calls[1].args.defer_until_activity, false);
   } finally { h.coordinator.stopAll(); }
 });
@@ -292,7 +299,8 @@ test('permission revoked while the outbound adapter loads suppresses sending', {
     await running;
     assert.equal(h.sent.length, 0);
     const ack = h.calls.find(call => call.name.endsWith('_ack'));
-    assert.equal(ack.args.succeeded, true);
+    assert.equal(ack.args.succeeded, false);
+    assert.equal(ack.args.watch_outcome, 'not_sent');
     assert.equal(ack.args.attempt_count, 3);
     assert.ok(h.calls.filter(call => call.name.endsWith('_validate')).length >= 2);
   } finally { h.releaseAdapter(); await running.catch(() => {}); h.coordinator.stopAll(); }
@@ -337,6 +345,27 @@ test('invalid final authorization after adapter load neither sends nor acknowled
     assert.equal(h.sent.length, 0);
     assert.equal(h.calls.filter(call => call.name.endsWith('_ack')).length, 0);
   } finally { h.releaseAdapter(); await running.catch(() => {}); h.coordinator.stopAll(); }
+});
+
+test('watch sends distinguish a confirmed refusal from uncertain or conflicting receipts', async () => {
+  const receipt = {channel:'telegram', accountId:'default', chatId:'1001', messageId:'91'};
+  for (const [onSend, outcome] of [
+    [() => undefined, 'delivery_unknown'],
+    [() => ({...receipt, chatId:'2002'}), 'delivery_unknown'],
+    [() => { throw new Error('lost'); }, 'delivery_unknown'],
+    [() => { throw {error_code:403}; }, 'not_sent'],
+    [args => { args.onDeliveryResult(receipt); return {...receipt, messageId:'92'}; }, 'delivery_unknown'],
+  ]) {
+    const h = notificationHarness({allowed:true, message:'核实后通知'}, {onSend});
+    try {
+      await h.run();
+      const ack = h.calls.find(call => call.name.endsWith('_ack'));
+      assert.equal(h.sent.length, 1);
+      assert.equal(ack.args.succeeded, false);
+      assert.equal(ack.args.watch_outcome, outcome);
+      assert.equal(ack.args.defer_until_activity, false);
+    } finally { h.coordinator.stopAll(); }
+  }
 });
 
 test('a scheduled Telegram message has a quotable receipt only after one confirmed private send', async () => {

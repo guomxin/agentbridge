@@ -10,6 +10,7 @@ from agentbridge.core.business_content_identity import principal_binding
 from agentbridge.core.business_watch_notifications import on_watch_change, validate_watch_delivery, watch_task_id
 from tests.authorization_fixtures import authorized_service, grant_permissions
 from tests.test_workspace import _create_account
+from tests.watch_recipients import recipient
 
 
 @pytest.fixture
@@ -30,10 +31,7 @@ def context(tmp_path):
         session = service.sessions.get_or_create(user_subject=owner, system_id="oa", expected_principal_ref=principal)
         sessions[owner] = service.sessions.activate(session["session_id"], observed_principal_ref=principal)
         for suffix in ("selected", "companion"):
-            endpoints[owner + ":" + suffix] = service.tasks.ensure_endpoint(user_subject=owner,
-                token_id="synthetic-notify-" + owner, agent_host="openclaw", endpoint_key="telegram:" + owner + ":" + suffix,
-                client_type="telegram", external_subject="synthetic-" + owner + suffix,
-                conversation_ref="synthetic-conversation-" + owner + suffix, capabilities=["direct_status"])[0]
+            endpoints[owner + ":" + suffix] = recipient(service, owner, username + suffix)
     return SimpleNamespace(service=service, store=service.business_watch.store, clock=clock,
                            endpoints=endpoints, sessions=sessions, attempts=attempts)
 
@@ -108,7 +106,9 @@ def test_selected_owned_active_external_only_and_ephemeral_authorized_summary(co
     outbox = deliveries(ctx)
     assert len(outbox) == 1 and outbox[0]["endpoint_id"] == ctx.endpoints["user-a:selected"]["endpoint_id"]
     assert deliveries(ctx, owner="user-b") == []
-    assert outbox[0]["payload"]["payload"] == {"watchId": watch["watch_id"], "sequence": 1}
+    ref = outbox[0]["payload"]["payload"]
+    assert set(ref) == {"watchId", "sequence", "generation"} and len(ref["generation"]) == 64
+    assert ref["watchId"] == watch["watch_id"] and ref["sequence"] == 1
     assert "PRIVATE_" not in json.dumps(outbox)
     enriched = validate_watch_delivery(ctx.service, outbox[0])
     assert set(enriched) == {"message", "watchId", "sequence", "eventTypes", "observedAt"}
@@ -241,9 +241,7 @@ def test_revocation_during_summary_lookup_is_rechecked_before_return(context, mo
 
 def test_delivery_retry_and_wechat_deferral_do_not_reobserve_or_duplicate_changes(context):
     ctx = context
-    with sqlite3.connect(ctx.service.db_path) as db:
-        db.execute("UPDATE client_endpoints SET client_type='openclaw-weixin' WHERE endpoint_id=?",
-                   (ctx.endpoints["user-a:selected"]["endpoint_id"],))
+    ctx.endpoints["user-a:selected"] = recipient(ctx.service, "user-a", "synthetic-wechat", channel="openclaw-weixin")
     watch = create_watch(ctx)
     observe(ctx, watch, "PRIVATE_NODE_NEXT")
     endpoint_id = ctx.endpoints["user-a:selected"]["endpoint_id"]
@@ -294,3 +292,45 @@ def test_maintenance_observation_controls_suppress_pending_content(context, scop
     ctx.service.business_watch.controls.set(scope=scope, target=target, paused=True,
         expected_version=0, reason="synthetic maintenance", actor="synthetic-operator")
     assert validate_watch_delivery(ctx.service, delivery) is None and ctx.attempts == []
+
+
+@pytest.mark.parametrize("change", ["pause", "recipient", "grant", "session", "admin", "delivery_pause", "endpoint"])
+def test_reverting_access_does_not_restore_old_notifications(context, change):
+    from agentbridge.core import conversation_heads
+
+    ctx = context
+    owner = "user-a"
+    watch = observe(ctx, create_watch(ctx), "新节点")["watch"]
+    delivery, = deliveries(ctx)
+    endpoint = delivery["endpoint_id"]
+    assert validate_watch_delivery(ctx.service, delivery)
+    if change in {"pause", "recipient"}:
+        actions = ({"state": "paused"}, {"state": "active"}) if change == "pause" else (
+            {"endpoints": []}, {"endpoints": [endpoint]})
+        for kwargs in actions:
+            watch = ctx.store.update(watch["watch_id"], user_subject=owner, expected_version=watch["version"], **kwargs)
+    elif change == "grant":
+        prior = ctx.service.user_grants.get(owner)
+        revoke_permission(ctx, "oa.workflow.watch")
+        grant_permissions(ctx.service.user_grants, owner, prior["permissions"])
+    elif change == "session":
+        sid = ctx.sessions[owner]["session_id"]
+        for principal in ("Carol", "Alice"):
+            ctx.service.sessions.rebind_expected_principal(sid, expected_principal_ref=principal, reason="switch")
+            ctx.service.sessions.activate(sid, observed_principal_ref=principal)
+    elif change == "admin":
+        for version, value in enumerate((True, False)):
+            ctx.service.business_watch.controls.set(scope="user", target=owner, paused=value,
+                expected_version=version, reason="maintenance", actor="admin")
+    elif change == "delivery_pause":
+        with ctx.service.tasks._connect() as db:
+            for value in (True, False):
+                conversation_heads.pause(db, owner, endpoint, value)
+    else:
+        # Use the real endpoint upsert to exercise A -> B -> A, with a
+        # credential change and unchanged recipient id.
+        old = ctx.endpoints["user-a:selected"]
+        recipient(ctx.service, owner, old["external_subject"])
+        recipient(ctx.service, owner, old["external_subject"], token_id=old["token_id"])
+    assert validate_watch_delivery(ctx.service, delivery) is None
+    assert not ctx.attempts

@@ -166,7 +166,7 @@ export function createBusinessWatches({document, $, getScope, request, makeKey =
         : action === 'resume' ? detail?.state === 'paused' : ['active', 'paused'].includes(detail?.state);
       button.hidden = !allowed;
       button.disabled = !allowed || !verified || actionPending || detailPending
-        || detail?.background_paused === true && ['check','resume'].includes(action);
+        || (detail?.background_paused === true || detail?.allow_mark_read === false) && ['check','resume'].includes(action);
       button.textContent = actionPending && button.dataset.running === 'true' ? '正在处理…'
         : ({check:'核验最新状态',pause:'暂停关注',resume:'恢复关注',stop:'停止关注'})[action];
     }
@@ -287,20 +287,23 @@ export function createBusinessWatches({document, $, getScope, request, makeKey =
       expiryNote.textContent = mode === 'create' ? '关注 1 至 30 天，到期后停止检查。'
         : `当前到期：${timestamp(target.expires_at)}。期限留空则保留；填写后从保存时起重新计算。`;
       consent.checked = mode === 'configure' && target.allow_mark_read === true;
+      consentLabel.hidden = mode === 'create';
       readNotice.textContent = text(result.readNotice).trim() || '检查可能将事项标为已读。';
       const rules = mode === 'create' ? defaults.event_types ?? ['nodes','handlers','ended'] : target.event_types ?? [];
       for (const [value,input] of ruleInputs) input.checked = Array.isArray(rules) && rules.includes(value);
       const seen = new Set();
+      editing.choices = result.recipient_choices;
       for (const endpoint of result.endpoints) {
         if (!object(endpoint) || !text(endpoint.endpoint_id) || seen.has(endpoint.endpoint_id)) throw new Error('Invalid endpoint options');
         seen.add(endpoint.endpoint_id);
         const input = node('input'); input.type = 'checkbox'; input.name = 'endpoint_ids'; input.value = endpoint.endpoint_id;
-        input.checked = mode === 'configure' && Array.isArray(target.endpoint_ids) && target.endpoint_ids.includes(endpoint.endpoint_id);
+        input.checked = mode === 'configure' && Array.isArray(target.endpoint_ids) && target.endpoint_ids.includes(endpoint.endpoint_id)
+          && !names(target.unavailable_endpoint_ids).includes(endpoint.endpoint_id);
         const item = node('label','business-watch-check'); item.append(input,node('span','',text(endpoint.label) || text(endpoint.client_type) || '本人端点'));
         endpointsList.append(item); endpointInputs.set(endpoint.endpoint_id,input);
       }
       if (!endpointInputs.size) endpointsList.append(node('p','business-watch-explanation','暂无可用的本人通知端点。'));
-      if (mode === 'configure' && names(target.endpoint_ids).some(id => !seen.has(id)))
+      if (mode === 'configure' && (names(target.unavailable_endpoint_ids).length || names(target.endpoint_ids).some(id => !seen.has(id))))
         editing.notice = '部分原提醒端点已不可用；保存后仅保留下方选中的可用端点。';
       interval.focus(); updateControls();
     } catch (error) {
@@ -330,15 +333,17 @@ export function createBusinessWatches({document, $, getScope, request, makeKey =
     const dayText = String(days.value).trim(), dayValue = dayText ? Number(dayText) : null;
     if (!INTERVALS.some(([value]) => String(value) === interval.value) || !selectedRules.length ||
         (dayValue !== null && (!/^[0-9]+$/.test(dayText) || !Number.isSafeInteger(dayValue) || dayValue < 1 || dayValue > 30)) ||
-        (editing.mode === 'create' && (dayValue === null || !consent.checked))) {
-      editing.notice = !selectedRules.length ? '请至少选择一种关注变化。' : editing.mode === 'create' && !consent.checked
-        ? '请主动确认“允许检查时标为已读”后再开始关注。' : '请选择检查频率，并填写 1 至 30 天的期限。'; updateControls(); return;
+        (editing.mode === 'create' && dayValue === null)) {
+      editing.notice = !selectedRules.length ? '请至少选择一种关注变化。' : '请选择检查频率，并填写 1 至 30 天的期限。';
+      updateControls(); return;
     }
     const body = {interval_seconds:Number(interval.value),event_types:selectedRules,
-      endpoint_ids:[...endpointInputs].filter(([,input]) => input.checked).map(([id]) => id),allow_mark_read:consent.checked};
+      endpoint_ids:[...endpointInputs].filter(([,input]) => input.checked).map(([id]) => id)};
+    if (body.endpoint_ids.length && editing.choices)
+      body.recipient_choices = Object.fromEntries(body.endpoint_ids.map(id => [id,editing.choices[id]]));
     if (dayValue !== null) body.expires_in_days = dayValue;
     if (editing.mode === 'create') { body.target_ref = editing.targetRef; body.idempotency_key = editing.key; }
-    else { body.action = 'configure'; body.expected_version = editing.version; }
+    else { body.action = 'configure'; body.expected_version = editing.version; body.allow_mark_read = consent.checked; }
     const scope = panelScope.replace('editor-save'), epoch = generation;
     editorPending = true; editing.notice = editing.mode === 'create' ? '正在核验来源并开始关注…' : '正在保存关注设置…'; updateControls();
     try {
@@ -364,7 +369,7 @@ export function createBusinessWatches({document, $, getScope, request, makeKey =
         || error.status === 403 && ['WATCH_PRINCIPAL_CHANGED','HTTP403_PERMISSION_DENIED'].includes(error.code);
       if (denied) { editorPending = false; closeEditor(); detailNotice = errorMessage(error); clearAccess(); return; }
       editing.needsVerify = true;
-      editing.sourceInvalid = editing.mode === 'create' && ['WATCH_REFERENCE_INVALID','WATCH_SOURCE_UNAVAILABLE'].includes(error.code);
+      editing.sourceInvalid = editing.mode === 'create' && ['WATCH_REFERENCE_INVALID','WATCH_REFERENCE_EXPIRED','WATCH_SOURCE_UNAVAILABLE'].includes(error.code);
       editing.notice = editing.sourceInvalid ? '来源引用已失效或暂不可核实，请重新查询 OA 历史后再关注。设置已保留，系统不会自动重发。'
         : errorMessage(error,true) + ' 编辑内容已保留。';
     } finally {
@@ -470,7 +475,7 @@ export function createBusinessWatches({document, $, getScope, request, makeKey =
     const allowed = action === 'check' || action === 'pause' ? detail?.state === 'active'
       : action === 'resume' ? detail?.state === 'paused' : action === 'stop' && ['active','paused'].includes(detail?.state);
     if (!active || !verified || actionPending || detailPending || editor || !allowed
-        || detail?.background_paused === true && ['check','resume'].includes(action)) return;
+        || (detail?.background_paused === true || detail?.allow_mark_read === false) && ['check','resume'].includes(action)) return;
     const id = selectedId, version = detail.version, epoch = generation;
     const scope = panelScope.replace('action'); actionPending = true; verified = false;
     buttons[action].dataset.running = 'true'; detailNotice = action === 'check' ? '正在核验最新流程状态…' : '正在更新关注记录…';

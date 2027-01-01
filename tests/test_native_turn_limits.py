@@ -204,3 +204,51 @@ def test_origin_limits_checked_before_private_card_notification_and_reauthorizat
         notices.publish(db, "fixture", "id", notices.WAITING, {}, "now")
         assert delivered == (["fixture"] if send else [])
         assert notices.allowed(db, service, dict(consumer, task_id="fixture", kind="interaction", interaction_id="i")) is send
+
+
+@pytest.mark.parametrize("fault", ["rule_override", "scope_duplicate", "malformed", "mixed_models", "old_version"])
+def test_autonomous_route_cannot_reenter_business_dispatch(active, monkeypatch, fault):
+    from agentbridge.core import conversation_decisions as decisions
+    op, receipt, opening = private(active)
+    receipt = dict(kind="text", headProtocol=1, receivedAt=receipt["receivedAt"], inputHash=_hash(BODY))
+    opening["message"] = BODY
+    assert op("receive", **receipt)["mode"] == "shared"
+    rows = json.loads(os.environ[catalog.ROUTES])
+    rules = [{k: v for k, v in row.items() if k not in {"subject", "autonomy"}} for row in rows]
+    config = dict(version=2, subjects=[OWNER], routes=rules)
+    if fault == "rule_override":
+        config["routes"] = [dict(r, autonomy=False) for r in rules]
+    elif fault == "scope_duplicate":
+        config["subjects"] *= 2
+    elif fault == "mixed_models":
+        config = [dict(row, model="alternate") for row in rows] + [dict(row, autonomy=False) for row in rows]
+    elif fault == "old_version":
+        config["routes"] = [dict(r, version="next") for r in rules]
+    monkeypatch.setenv(catalog.ROUTES, "{" if fault == "malformed" else json.dumps(config))
+    monkeypatch.setattr(decisions, "claim", lambda *a, **kw: pytest.fail("legacy dispatch"))
+    assert op("open", **opening)["mode"] == "stop"
+    with active[0].workspace._connect() as db:
+        assert db.execute("SELECT state FROM conversation_turns").fetchone()[0] == "stopped"
+
+
+@pytest.mark.parametrize("endpoint", [f"{host}-{ch}" for host in HOSTS for ch in ("web", "telegram")])
+def test_native_turn_and_exact_controls_bypass_legacy_business_routing(active, monkeypatch, endpoint):
+    from agentbridge.core import conversation_decisions as decisions
+
+    _, start, _ = active
+    rules = [dict(row, navigation=True) for row in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
+
+    def reject(*args, **kwargs):
+        pytest.fail("old semantic dispatch")
+
+    for module, name in ((decisions.intents, "parse"), (decisions.skills, "catalog_for_selector"),
+                         (decisions.memory, "skip_requested"), (decisions.memory, "command"),
+                         (decisions.conversation_documents, "plan"), (catalog, "legacy_request")):
+        monkeypatch.setattr(module, name, reject)
+    for text in ("汇总今天工作，顺便查故障维修", "周报，先不保存", "停止任务", "待办第一项"):
+        op, view = start(endpoint, text)
+        assert op("finish", **_checked(op, view), answer="本轮仅展示文本。")["allowed"]
+    if endpoint.endswith("telegram"):
+        assert start(endpoint, "/pending", direct=True)
+    assert start(endpoint, "确认发送deadbeef", direct=True)

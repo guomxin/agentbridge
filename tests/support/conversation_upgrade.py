@@ -339,6 +339,11 @@ def probe(home, phase, previous):
                     "SELECT 1 FROM conversation_fact_index WHERE policy=?", (CANDIDATE,)
                 ).fetchone()
                 source.backup(db)
+            # Restoring the predecessor replaces even the catalog tables just
+            # initialized above. Bootstrap the restored copy as on restart.
+            for _ in range(2):
+                conv.initialize(db)
+                assert snapshot(db) == base
             assert select(db)["pending"] and snapshot(db) == base
             db.commit()
             result = {"recovered": True}

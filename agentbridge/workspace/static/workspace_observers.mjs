@@ -29,6 +29,7 @@ export function createObservers({
     const api = scopedApi(scope);
     if (
       !state.account ||
+      document.visibilityState === "hidden" ||
       !state.gatewayStatusPolling ||
       state.gatewayStatusCheckActive
     ) {
@@ -71,7 +72,7 @@ export function createObservers({
     } finally {
       if (!scope.current()) return;
       state.gatewayStatusCheckActive = false;
-      if (state.account && state.gatewayStatusPolling) {
+      if (state.account && state.gatewayStatusPolling && document.visibilityState !== "hidden") {
         state.gatewayStatusTimer = getScope().timeout(
           loadGatewayStatus,
           available
@@ -84,6 +85,7 @@ export function createObservers({
 
   function openConversationStream() {
     if (!state.account || state.conversationBlocked || !state.conversation?.capabilities?.unified) return;
+    if (document.visibilityState === "hidden") return;
     if (typeof globalThis.EventSource !== "function") return;
     const scope = getScope().replace("conversation-stream");
     lifecycle.clearTimer(state.conversationReconnectTimer);
@@ -142,7 +144,7 @@ export function createObservers({
     if (state.conversation?.capabilities?.unified) {
       openConversationStream();
       state.conversationPollTimer = getScope().interval(() => {
-        if (state.conversationStreamOpen) return;
+        if (document.visibilityState === "hidden" || state.conversationStreamOpen) return;
         void conversations.followSelection();
       }, 15000);
     }
@@ -152,8 +154,9 @@ export function createObservers({
     loadGatewayStatus();
   }
 
-  function stopWorkspaceObservers() {
-    disposeHistoryAutoload?.();
+  // Idle SSE subscriptions compete with active turns for the browser's
+  // per-origin connections. Keep turn streams, cursors and drafts untouched.
+  function pauseSubscriptions() {
     state.eventSource?.close();
     state.eventSource = null;
     state.conversationEventSource?.close();
@@ -162,15 +165,20 @@ export function createObservers({
     lifecycle.clearTimer(workspaceRefreshTimer);
     workspaceRefreshTimer = null;
     lifecycle.clearTimer(state.conversationReconnectTimer);
-    lifecycle.clearTimer(state.conversationPollTimer);
     lifecycle.clearTimer(state.timelineReconnectTimer);
     lifecycle.clearTimer(state.gatewayStatusTimer);
-    lifecycle.clearTimer(state.timelineReconcileTimer);
-    lifecycle.clearTimer(state.clientVersionTimer);
     state.conversationReconnectTimer = null;
-    state.conversationPollTimer = null;
     state.timelineReconnectTimer = null;
     state.gatewayStatusTimer = null;
+  }
+
+  function stopWorkspaceObservers() {
+    disposeHistoryAutoload?.();
+    pauseSubscriptions();
+    lifecycle.clearTimer(state.conversationPollTimer);
+    lifecycle.clearTimer(state.timelineReconcileTimer);
+    lifecycle.clearTimer(state.clientVersionTimer);
+    state.conversationPollTimer = null;
     state.timelineReconcileTimer = null;
     state.clientVersionTimer = null;
     state.gatewayStatusPolling = false;
@@ -179,7 +187,8 @@ export function createObservers({
   }
 
   function scheduleWorkspaceRefresh() {
-    if (!state.account || document.visibilityState === "hidden") return;
+    if (document.visibilityState === "hidden") return pauseSubscriptions();
+    if (!state.account) return;
     lifecycle.clearTimer(workspaceRefreshTimer);
     workspaceRefreshTimer = getScope().timeout(() => {
       workspaceRefreshTimer = null;
@@ -254,6 +263,7 @@ export function createObservers({
 
   function openTimelineStream() {
     if (!state.account || state.conversationBlocked || state.conversation?.activeId || state.conversation?.capabilities?.unified) return;
+    if (document.visibilityState === "hidden") return;
     const scope = getScope().replace("timeline-stream");
     lifecycle.clearTimer(state.timelineReconnectTimer);
     state.timelineReconnectTimer = null;

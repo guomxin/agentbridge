@@ -200,3 +200,160 @@ def test_original_task_reopens_at_the_same_unsubmitted_card(tmp_path, conversati
     with svc.tasks._connect() as db:
         assert not db.execute("SELECT 1 FROM write_authorizations WHERE consumed_at IS NOT NULL").fetchone()
         assert not db.execute("SELECT 1 FROM operations WHERE capability_name LIKE '%.commit'").fetchone()
+
+
+@pytest.mark.parametrize("end", ENDS)
+def test_autonomy_private_calls_cannot_be_discovered_submitted_or_planned(conversation, monkeypatch, end):
+    from agentbridge.core.central_service import _TRUSTED_WRITE_COMMITS
+    from agentbridge.core.task_plan_validation import PlanValidationError
+    from tests.test_native_cross_endpoint import _checked
+
+    text = ADMISSION.read_text(encoding="utf-8").split("## 内部调用隔离清单", 1)[1].split("## 防止漏接或越权", 1)[0]
+    private = set(re.findall(r"`([a-z_0-9]+)`", text))
+    commits = set(re.findall(r"`([a-z_0-9]+)`", text.split("### 直接提交接口")[1].split("### 私有恢复")[0]))
+    aliases = {"oa.attendance_confirmation.confirm": "oa_attendance_confirm",
+               "smartlight.alarm.dispose": "smartlight_rtu_alarm_dispose"}
+    registered = set(_TRUSTED_WRITE_COMMITS)
+    assert len(registered) == 34 and len(commits) == 33 and len(private) == 74
+    assert {aliases.get(k, k.replace(".", "_")) for k in registered - {"oa.meeting.reply"}} == commits
+    svc, start, _ = conversation
+    routes = [dict(route, autonomy=True, **dict.fromkeys(catalog.SWITCHES, True))
+              for route in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
+    with base.scenario(svc, OWNER, expanded=True) as lab:
+        lab.select({})
+        grant_permissions(svc.user_grants, OWNER, PERMISSIONS)
+        IndependentDatabase(svc.home).grants.set(OWNER, list(CAPABILITIES), source_id=base.SOURCE)
+        _bind_tasks(svc, monkeypatch)
+        op, opened = start(end, "列出我可以使用的业务工具")
+        proof = _checked(op, opened)
+        index = {tool["name"]: tool for tool in opened["toolSession"]["tools"]}
+        forbidden = private | registered | {name.replace(".", "_") for name in registered}
+        assert forbidden.isdisjoint(index)
+        for key in sorted(forbidden):
+            with pytest.raises(ValueError):
+                catalog.validate(index, key, {})
+            with pytest.raises(PlanValidationError) as error:
+                svc.task_plan_required_scopes(dict(schemaVersion="agentbridge.task-plan.proposal.v2",
+                    constraints=dict(temporal=dict(kind="all")),
+                    goal="合成隔离测试", steps=[dict(stepKey="sample", kind="capability", capabilityName=key,
+                                                 arguments={})]))
+            assert error.value.code == "PLAN_CAPABILITY_NOT_ALLOWED"
+            denied = op("toolStep", **proof, batchId=uuid4().hex,
+                        calls=[dict(key=key, args={}, callId=uuid4().hex, nativeId=uuid4().hex)])
+            assert denied.get("allowed") is False, key
+        with svc.workspace._connect() as db:
+            assert not db.execute("SELECT 1 FROM conversation_tool_calls WHERE turn=?", (opened["turnId"],)).fetchone()
+        assert op("finish", **proof, answer="本轮未调用业务工具。")["allowed"]
+
+
+def _register_synthetic_read(svc, monkeypatch):
+    """R17. Only register a read, its permission, schema and public projection."""
+    from dataclasses import replace
+    from agentbridge.core import conversation_tool_field as field
+    from agentbridge.core import conversation_tool_field_projection as projection, user_grants
+
+    tag = uuid4().hex[:8]
+    capability = f"smartlight.panel.t{tag}"
+    key, name, value = capability.replace(".", "_"), f"station_{tag}", f"height_{tag}"
+    schema = dict(type="object", properties={name: dict(type="string")}, required=[name], additionalProperties=False)
+    spec = replace(svc.registry.get("smartlight.runtime.overview"), name=capability,
+                   input_schema=schema, description="读取编号对应的合成灯架高度（厘米）。",
+                   output_schema=dict(type="object", properties={value: dict(type="integer")}))
+    svc.registry.register(spec)
+    monkeypatch.setitem(field._REGISTERED["smartlight"]._specs, capability, spec)
+    monkeypatch.setitem(field._DESCRIPTIONS, key, spec.description)
+    monkeypatch.setitem(field._READS, key, capability)
+    monkeypatch.setattr(field, "KEYS", field.KEYS | {key})
+    monkeypatch.setitem(projection._SHAPES, capability, projection._fields(value))
+    for mapping, item in ((user_grants.CAPABILITY_PERMISSIONS, capability), (user_grants.TOOL_PERMISSIONS, key)):
+        monkeypatch.setitem(mapping, item, "smartlight.alarm.read")
+    return capability, key, name, value
+
+
+@pytest.mark.parametrize("source,target", list(zip(ENDS, ENDS[3:] + ENDS[:3])))
+def test_new_registered_read_preserves_result_across_hosts(conversation, monkeypatch, source, target):
+    from tests.test_native_cross_endpoint import _checked, _step, _finish
+    svc, start, visible = conversation
+    cap, key, name, value = _register_synthetic_read(svc, monkeypatch)
+    calls = []
+
+    def invoke(**kwargs):
+        calls.append((kwargs["capability_name"], kwargs["arguments"]))
+        return dict(status="succeeded", result={value: 173, "private": "private-marker"})
+
+    monkeypatch.setattr(svc, "invoke", invoke)
+    routes = [dict(route, autonomy=True, smartlight=True) for route in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
+    query = "查编号 K7 的灯架高度。"
+    op, reply = start(source, query)
+    reply, result = _step(op, reply, key, {name: "K7"})
+    assert result == {value: 173}
+    _finish(op, reply, "K7 高 173 厘米。")
+    op, follow = start(target, "把刚才的高度换算成米，不用再查。")
+    assert follow["toolSession"]["history"][-1]["answer"] == "K7 高 173 厘米。"
+    _finish(op, follow, "1.73 米。")
+    assert visible()[-1] == "1.73 米。"
+    grant_permissions(svc.user_grants, OWNER, set(PERMISSIONS) - {"smartlight.alarm.read"})
+    op, blocked = start(source, query)
+    assert key not in {t["name"] for t in blocked["toolSession"]["tools"]}
+    denied = op("toolStep", **_checked(op, blocked), batchId=uuid4().hex,
+                calls=[dict(key=key, args={name: "K7"}, nativeId=uuid4().hex, callId=uuid4().hex)])
+    assert denied["allowed"] is False
+    assert calls == [(cap, {name: "K7"})]
+
+
+@pytest.mark.parametrize("end", ENDS)
+@pytest.mark.parametrize("case,prompt", QUESTIONS, ids=[x[0] for x in QUESTIONS])
+def test_autonomous_original_question_does_not_dispatch_before_model(conversation, monkeypatch, end, case, prompt):
+    from agentbridge.core import conversation_decisions as decisions
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("business dispatch before host decision")
+
+    svc, start, _ = conversation
+    routes = [dict(route, autonomy=True, **dict.fromkeys(catalog.SWITCHES, True))
+              for route in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
+    with base.scenario(svc, OWNER, expanded=True) as lab:
+        lab.select({})
+        grant_permissions(svc.user_grants, OWNER, PERMISSIONS)
+        IndependentDatabase(svc.home).grants.set(OWNER, list(CAPABILITIES), source_id=base.SOURCE)
+        _bind_tasks(svc, monkeypatch)
+        monkeypatch.setattr(svc, "invoke", unexpected)
+        monkeypatch.setattr(decisions, "claim", unexpected)
+        monkeypatch.setattr(decisions, "resolve_claim", unexpected)
+        from tests.test_native_cross_endpoint import _checked
+
+        op, reply = start(end, prompt)
+        assert not {"proposals", "skillSystem", "directReply"}.intersection(reply)
+
+        def navigate(key, args):
+            nonlocal reply
+            batch = dict(batchId=uuid4().hex, **_checked(op, reply),
+                         calls=[dict(key=key, args=args, callId=uuid4().hex, nativeId=uuid4().hex)])
+            reply = op("toolStep", **batch)
+            assert reply == op("toolStep", **batch)
+            return json.loads(reply["toolSession"]["groups"][-1]["results"][0]["content"])
+
+        names = {t["name"] for t in reply["toolSession"]["tools"]}
+        expected = REQUIRED | {"B15": (101,), "B17": (108, 109)}
+        required = {NAMES[f"T{n:03d}"] for n in expected[case]}
+        if required - names:
+            navigate("describe", {"keys": sorted(required)})
+            names = {t["name"] for t in reply["toolSession"]["tools"]}
+        assert required <= names
+        if case == "B01":
+            names = set()
+            while True:
+                page = navigate("discover", {"offset": len(names)})
+                for item in page["items"]:
+                    assert item["name"] not in names
+                    names.add(item["name"])
+                if "nextOffset" not in page:
+                    break
+                assert page["nextOffset"] == len(names)
+            # Leakage names are compatibility spellings, never separate choices.
+            # Authoring uses distinct action schemas rather than a raw MCP union.
+            assert set(NAMES.values()) - names == {NAMES[t] for t in ("T073", "T074", "T100")}
+            assert set(authoring.KEYS) | set(authoring.OPENCLAW_KEYS) <= names

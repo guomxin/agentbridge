@@ -342,19 +342,18 @@ test('the production request helper sends watch mutations with same-origin crede
   assert.deepEqual(JSON.parse(calls[0].body),{expected_version:1,action:'pause'});lifecycle.dispose();
 });
 
-test('creating requires explicit read consent and submits the chosen owned options with one idempotency key',async()=>{
+test('creating discloses the possible read effect without an extra confirmation and submits the chosen owned options with one idempotency key',async()=>{
   const pending=deferred(),h=harness(call=>call.path.endsWith('/options')?options():call.method?pending.promise:{items:[],hasMore:false});
   await h.controller.activate();await h.controller.createFrom({title:'<img>合成来源',target_ref:'opaque-current-source'});
   assert.equal(h.field('allow_mark_read').checked,false);assert.equal(h.field('interval_seconds').value,'3600');
   assert.equal(h.field('expires_in_days').value,'7');assert.equal(h.field('endpoint_ids','my-phone').checked,false);
-  await h.controller.submitEditor();assert.equal(h.calls.filter(c=>c.method).length,0);
-  assert.match(h.$('#business-watch-detail').textContent,/请主动确认/);
-  h.field('allow_mark_read').checked=true;h.field('interval_seconds').value='900';h.field('expires_in_days').value='30';
+  assert.match(h.$('#business-watch-detail').textContent,/可能将事项标为已读/);
+  h.field('interval_seconds').value='900';h.field('expires_in_days').value='30';
   h.field('event_types','handlers').checked=false;h.field('event_types','ended').checked=false;h.field('endpoint_ids','my-phone').checked=true;
   const submit=h.controller.submitEditor();await h.controller.submitEditor();
   const sent=h.calls.filter(c=>c.method);assert.equal(sent.length,1);assert.equal(sent[0].path,'/api/business-watches');
   assert.equal(sent[0].csrf,true);assert.deepEqual(sent[0].body,{target_ref:'opaque-current-source',idempotency_key:'synthetic-watch-key-1',
-    interval_seconds:900,expires_in_days:30,event_types:['nodes'],endpoint_ids:['my-phone'],allow_mark_read:true});
+    interval_seconds:900,expires_in_days:30,event_types:['nodes'],endpoint_ids:['my-phone']});
   pending.resolve({watch:watch('new',1)});await submit;
   assert.match(h.$('#business-watch-detail').textContent,/已开始关注/);assert.equal(h.keyCalls,1);
   assert.equal(descendants(h.$('#business-watch-detail')).some(n=>n.tag==='img'),false);h.lifecycle.dispose();
@@ -531,4 +530,26 @@ test('maintenance pause keeps the saved snapshot but prevents check, resume and 
   assert.equal(h.button('pause').disabled,false);await h.controller.act('pause');
   assert.equal(h.button('resume').disabled,true);await h.controller.act('resume');assert.equal(h.calls.filter(c=>c.method).length,1);
   await h.controller.act('stop');assert.equal(h.calls.filter(c=>c.method).length,2);h.lifecycle.dispose();
+});
+
+test('an existing explicit read restriction stays paused until the owner changes it',async()=>{
+  const value=watch('one',3,'paused',{interval_seconds:3600,event_types:['nodes'],endpoint_ids:[],allow_mark_read:false});
+  const h=harness(call=>call.path.endsWith('/options')?options():call.path.endsWith('/one')?{watch:value,events:[]}:{items:[value],hasMore:false});
+  await h.controller.activate();await h.controller.select('one');
+  assert.equal(h.button('resume').disabled,true);
+  await h.controller.act('resume');
+  assert.equal(h.calls.filter(c=>c.method).length,0);h.lifecycle.dispose();
+});
+
+test('a changed private destination needs a fresh explicit selection and carries its open-form proof',async()=>{
+  const value=watch('one',3,'active',{interval_seconds:3600,event_types:['nodes'],endpoint_ids:['my-phone'],
+    unavailable_endpoint_ids:['my-phone'],allow_mark_read:true});
+  const h=harness(call=>call.path.endsWith('/options')?options({recipient_choices:{'my-phone':'fresh-choice'}})
+    :isList(call)?{items:[value],hasMore:false}:detail(value));
+  await h.controller.activate();await h.controller.select('one');await h.controller.openSettings();
+  const checkbox=h.field('endpoint_ids','my-phone');
+  assert.equal(checkbox.checked,false);
+  checkbox.checked=true;await h.controller.submitEditor();
+  assert.deepEqual(h.calls.filter(c=>c.method).at(-1).body.recipient_choices,{'my-phone':'fresh-choice'});
+  h.lifecycle.dispose();
 });
