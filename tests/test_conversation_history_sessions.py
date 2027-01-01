@@ -50,8 +50,11 @@ def test_login_response_lost_preserves_only_original_session_notice(lab, open_pr
     op, view = open_proposals("核对办公系统访问情况")
     key = {"query": OA, "status": "oa_session_status"}.get(entry, "oa_session_login")
     view, (notice,) = _group(op, view, (key, {}))
-    assert len(started) == 1
-    if entry == "verified":
+    assert len(started) == (0 if entry == "status" else 1)
+    if entry == "status":
+        assert notice["status"] == "login_required" and not notice.get("loginCardPrepared")
+        assert "登录" in notice["nextStep"]
+    elif entry == "verified":
         assert notice["status"] == "active"
     else:
         assert notice.get("loginCardPrepared") or notice.get("cardPrepared")
@@ -77,4 +80,4 @@ def test_login_response_lost_preserves_only_original_session_notice(lab, open_pr
     assert "核对登录情况完毕。" not in visible()
     with service.tasks._connect() as db:
         assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
-    assert len(started) == 1
+    assert len(started) == (0 if entry == "status" else 1)

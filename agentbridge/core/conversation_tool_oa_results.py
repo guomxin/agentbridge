@@ -1,6 +1,7 @@
 """Positive projections of OA result contracts and private, single-turn locators."""
 
 import json
+import time
 from uuid import UUID, uuid4, uuid5
 
 from .conversation_tool_yuque import _project
@@ -18,7 +19,15 @@ def _issue(state, kind, **source):
 
 
 def resolve(state, ref, kind):
-    source = state.get("private", {}).get("oa", {}).get(ref)
+    private = state.get("private", {})
+    source = private.get("oa", {}).get(ref)
+    if not source and kind == "rowRef" and state.get("route", {}).get("autonomy"):
+        # Only use the prior turn's authorized, delivered history selection for reads.
+        # Never promote it to a fresh list or a preparation target.
+        prior = private.get("resume", {}).get("oa", {}).get("rows", {}).get(ref)
+        if (prior and prior.get("displayPosition") and prior.get("target_ref")
+                and prior.get("collection") in {"sent", "done"} and private.get("resumeExpiry", 0) > time.time()):
+            source = prior
     if not source or source["kind"] != kind:
         raise PermissionError
     return source

@@ -1,0 +1,238 @@
+"""L11, F02, X15. Synthetic OA transport and fixed host choices, real watch/receipt stores."""
+from datetime import datetime, timedelta, timezone
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from agentbridge.core import conversation_tool_catalog as catalog
+from agentbridge.core.business_content_identity import principal_binding
+from agentbridge.core.conversation_tool_watches import CREATE
+from agentbridge.workspace.stores import WorkspaceConflictError
+from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+from tests.support.native_display import direct
+from tests.support.native_tool_scenarios import mark_rendered
+from tests.support.web_items import post, present
+from tests.test_business_watch_service import snapshot, source
+from tests.test_native_watches import OWNER, ROUTE, lab  # noqa: F401
+
+
+HISTORY = "oa_workflow_history_query"
+NEXT = "oa_workflow_history_next"
+DETAIL = "oa_workflow_detail_get"
+OPINIONS = "oa_workflow_opinions_list"
+STATE = "oa_workflow_state_get"
+TITLE = "同名业务申请"
+PROPOSAL = dict(interval_seconds=1800, expires_in_days=7, event_types=["nodes"], endpointRefs=[])
+QUESTION = "按刚才清单第二条设置关注，另外比较三份金额异常的申请，列出批办建议。"
+
+
+@pytest.fixture
+def history(lab, monkeypatch):
+    client = lab.client
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, **ROUTE, autonomy=True, links=True)]))
+    session = lab.service.sessions.find(user_subject=OWNER, system_id="oa")
+    now = datetime.now(timezone.utc)
+    record = dict(user_subject=OWNER, session_id=session["session_id"], principal_ref=principal_binding(session),
+                  created_at=now.isoformat(), expires_at=(now + timedelta(minutes=20)).isoformat())
+    case = SimpleNamespace(lab=lab, client=client, rows=[], calls=[], order=[1, 2, 3], collection="sent",
+                           scan=False, offset=0, failed=0, missing=None)
+
+    def invoke(**kw):
+        assert kw["user_subject"] == OWNER
+        key, args = kw["capability_name"], kw["arguments"]
+        case.calls.append((key, args))
+        if key in ("oa.workflow.history.query", "oa.workflow.history.next"):
+            if key.endswith(".query"):
+                assert args["collection"] == case.collection
+                record.update(query_id="fixture-history", state="complete",
+                              query=dict(collection=case.collection, temporal=args["temporal"], limit=50))
+            else:
+                assert args["cursor"] == "fixture-cursor"
+            if case.scan and key.endswith(".query"):
+                result = dict(collection=case.collection, query_id=record["query_id"], has_more=True, state="scanning",
+                              items=[], next_cursor="fixture-cursor", coverage=dict(status="partial", scan_complete=False))
+            else:
+                rows = []
+                for i in case.order:
+                    item = dict(source(i), title=TITLE if i < 3 else "另一份申请")
+                    rows.append(dict(title=item["title"], affair_id=item["affair_id"],
+                                     initiated_at=f"2026-11-0{i}T09:00:00+08:00",
+                                     _source=item if case.missing != i else {}))
+                data = dict(rows=rows, metadata=dict(total=len(rows)), scanned_count=len(rows), details_checked=len(rows),
+                            scan_complete=True, details_index=len(rows), details_failed=case.failed, completion_reason="done")
+                result, _ = lab.service.oa_history_query_service._results(record, data, case.offset)
+                case.rows = result["items"]
+        elif key in ("oa.workflow.detail.get", "oa.workflow.opinions.list"):
+            i = int(args["affair_id"]) - 1000
+            assert args["collection"] == case.collection
+            result = dict(collection=case.collection, source_item=case.rows[i - 1])
+            if key == "oa.workflow.detail.get":
+                result.update(detail=dict(text=f"申报金额 {100 * i} 元，发票金额 {100 * i - 10} 元。"))
+            else:
+                result.update(count=1, items=[dict(handler="合成审核人", opinion=f"第{i}份原意见")])
+        else:
+            assert key == "oa.workflow.state.get"
+            result = dict(snapshot(), title=TITLE)
+        return dict(status="succeeded", result=result)
+
+    monkeypatch.setattr(lab.service, "invoke", invoke)
+    return case
+
+
+def _display(case, *, positions=(2, 1, 3), shown=True):
+    client = case.client
+    client.open("按要求展示上月的流程清单。")
+    key = HISTORY
+    args = dict(collection=case.collection, temporal=dict(kind="previous_calendar_month"))
+    if case.scan:
+        page, = client.call((key, args))
+        assert page["status"] == "succeeded" and page["result"]["items"] == []
+        key, args = NEXT, dict(cursorRef=page["result"]["cursorRef"])
+    text = direct(case.lab, client.op, client.reply, key, dict(args, positions=list(positions)), shown)
+    assert text.index("2026-11-02") < text.index("2026-11-01")
+    assert text.count(TITLE) == 2
+    assert "fixture-" not in text and not any(r["target_ref"] in text for r in case.rows if "target_ref" in r)
+    assert not client.rows("SELECT 1 FROM conversation_actions")
+    # The upstream order changes. Live position two would now point to a different same-title item.
+    case.order[:] = [3, 2, 1]
+
+
+def _shown(case, **limits):
+    view = case.client.open(QUESTION, turn_limits=limits)["toolSession"]
+    prefix = '{"oa":{"rows":'
+    assert prefix in view["system"]
+    hints, _ = json.JSONDecoder().raw_decode(view["system"], view["system"].index(prefix))
+    rows = hints["oa"]["rows"]
+    return {item["displayPosition"]: ref for ref, item in rows.items()}
+
+
+def _propose(case, ref):
+    lab, client = case.lab, case.client
+    result, = client.call((CREATE, dict(rowRef=ref, proposal=PROPOSAL)))
+    assert result["status"] == "confirmation_required" and not result["executed"]
+    client.finish("已拟好持续检查方案，请核对。")
+    (item, body), = present(lab.service, OWNER)
+    assert item["kind"] == "confirm" and item["state"] == "waiting"
+    assert TITLE in item["summary"] and "2026-11-01" in item["summary"] and "2026-11-02" not in item["summary"]
+    assert not lab.watches.list(OWNER)["items"] and not lab.observe.called
+    return body
+
+
+@pytest.mark.parametrize("collection", ["sent", "done"])
+@pytest.mark.parametrize("scan", [False, True])
+def test_watch_creation_after_reordered_history_only_uses_second_displayed_item(history, collection, scan):
+    history.collection, history.scan = collection, scan
+    _display(history, positions=(2, 1))
+    lab = history.lab
+    refs = _shown(history)
+    assert set(refs) == {1, 2}
+    body = _propose(history, refs[2])
+    result = post(lab.service, OWNER, body, decision="confirm")
+    assert result["state"] == "completed"
+    watch, = lab.watches.list(OWNER)["items"]
+    assert watch["interval_seconds"] == 1800 and watch["event_types"] == ["nodes"]
+    assert watch["allow_mark_read"] and not watch["endpoint_ids"]
+    owner, selected, selected_collection = lab.observe.call_args.args
+    assert owner == OWNER and selected_collection == collection
+    assert selected["affair_id"] == history.rows[0]["affair_id"]
+    with pytest.raises(WorkspaceConflictError):
+        post(lab.service, OWNER, body, decision="confirm")
+    lab.observe.assert_called_once()
+    assert len(history.calls) == 1 + int(scan)
+
+
+@pytest.mark.parametrize("decision", ["reject", "revoke", "expire"])
+def test_history_watch_changes_before_confirmation_never_start_observation(history, decision):
+    _display(history)
+    lab = history.lab
+    body = _propose(history, _shown(history)[2])
+    if decision == "reject":
+        assert post(lab.service, OWNER, body, decision="reject")["state"] == "rejected"
+    else:
+        if decision == "revoke":
+            grant_permissions(lab.service.user_grants, OWNER, set(PERMISSIONS) - {"oa.workflow.watch"})
+        else:
+            session = lab.service.sessions.find(user_subject=OWNER, system_id="oa")
+            lab.service.sessions.mark_expired(session["session_id"])
+        with pytest.raises(WorkspaceConflictError):
+            post(lab.service, OWNER, body, decision="confirm")
+    lab.observe.assert_not_called()
+    assert not history.client.rows("SELECT 1 FROM business_watches")
+
+
+@pytest.mark.parametrize("restriction", ["noHistory", "noFetch", "undelivered"])
+def test_history_watch_missing_display_or_permission_cannot_restore_positions(history, restriction):
+    _display(history, shown=restriction != "undelivered")
+    limits = {} if restriction == "undelivered" else {restriction: True}
+    view = history.client.open(QUESTION, turn_limits=limits)["toolSession"]
+    assert '{"oa":{"rows":' not in view["system"]
+    history.client.finish("请重新选择可核对的流程。")
+    assert len(history.calls) == 1 and not history.lab.observe.called
+    assert not history.client.rows("SELECT 1 FROM conversation_actions")
+
+
+def test_watch_history_reads_three_originals_without_mark_read_prompt_then_requests_watch_confirmation(history):
+    _display(history)
+    refs = _shown(history)
+    assert set(refs) == {1, 2, 3}
+    client = history.client
+    for position, original in enumerate((2, 1, 3), 1):
+        ref = refs[position]
+        detail, opinions = client.call((DETAIL, dict(rowRef=ref)), (OPINIONS, dict(rowRef=ref)))
+        assert detail["status"] == opinions["status"] == "succeeded"
+        assert detail["result"]["mayMarkRead"] and opinions["result"]["mayMarkRead"]
+        assert detail["result"]["detail"]["text"] == f"申报金额 {100 * original} 元，发票金额 {100 * original - 10} 元。"
+        assert opinions["result"]["items"][0]["opinion"] == f"第{original}份原意见"
+        assert {args["affair_id"] for _, args in history.calls[-2:]} == {history.rows[original - 1]["affair_id"]}
+    status, = client.call((STATE, dict(rowRef=refs[2])))
+    assert status["status"] == "succeeded" and status["result"]["mayMarkRead"]
+    assert history.calls[-1][1]["target_ref"] == history.rows[0]["target_ref"]
+    assert len(history.calls) == 8 and not client.rows("SELECT 1 FROM conversation_actions")
+    _propose(history, refs[2])
+    assert len(history.calls) == 8 and not history.lab.observe.called
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_history_watch_local_preview_is_read_only(history, restricted):
+    _display(history)
+    client = history.client
+    ref = _shown(history, **({"previewOnly": True} if restricted else {}))[2]
+    if restricted:
+        menu = {t["name"]: t["parameters"]["properties"] for t in client.reply["toolSession"]["tools"]}
+        assert not {DETAIL, OPINIONS, STATE, HISTORY, NEXT}.intersection(menu)
+        assert "proposal" not in menu[CREATE]
+    proposed, = client.call((CREATE, dict(rowRef=ref, preview=PROPOSAL)))
+    preview = proposed["result"]["preview"]
+    assert preview["proposed"] == PROPOSAL and preview["requiresConfirmation"]
+    assert not preview["changed"] and not preview["sent"]
+    client.finish("这是拟议范围，尚未创建。")
+    assert len(history.calls) == 1 and not history.lab.observe.called
+    assert not client.rows("SELECT 1 FROM conversation_actions")
+    assert not client.rows("SELECT 1 FROM business_watches")
+
+
+@pytest.mark.parametrize("fault", ["incomplete", "last_page", "out_of_range"])
+def test_only_a_complete_history_delivery_can_publish_order(history, fault):
+    case = history
+    client = case.client
+    case.failed = int(fault == "incomplete")
+    case.offset = int(fault == "last_page")
+    client.open("只显示历史结果的第一条。")
+    args = dict(collection=case.collection, temporal=dict(kind="previous_calendar_month"),
+                display="list", positions=[4 if fault == "out_of_range" else 1])
+    read, = client.call((HISTORY, args))
+    assert read["status"] == "succeeded" and len(case.calls) == 1
+    client.finish("这份历史清单仍需核对。")
+    mark_rendered(client)
+    assert '{"oa":{"rows":' not in client.open(QUESTION)["toolSession"]["system"]
+    assert not case.lab.observe.called
+
+
+def test_unavailable_watch_target_keeps_a_hole_in_the_displayed_order(history):
+    history.missing = 2
+    _display(history)
+    refs = _shown(history)
+    assert set(refs) == {2, 3}
+    _propose(history, refs[2])
+    history.lab.observe.assert_not_called()

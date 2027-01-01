@@ -33,6 +33,7 @@ WORKFLOWS = {
     "oa_workflow_pending_list": "OA 待办", "oa_workflow_done_list": "OA 已办",
     "oa_workflow_sent_list": "OA 已发", "oa_workflow_tracked_list": "OA 关注事项",
 }
+HISTORY = {"oa_workflow_history_query", "oa_workflow_history_next"}
 DATABASE = "database_capabilities"
 PLAN = "agentbridge_task_plan_get"
 DRAFTS = "agentbridge_skill_authoring_list"
@@ -44,6 +45,7 @@ ROW_REFS = {
     "oa_meeting_room_my_applications_list": "applicationRef",
 }
 LAYOUTS = {
+    **{key: ("OA 历史", "title sender date initiated_at processed_at workflow_state_text") for key in HISTORY},
     "agentbridge_business_watch_list": ("我的关注", "title watchCode state version"),
     "oa_certificate_search": ("OA 证照", "title filename document_type requested_version certificateCode"),
     "oa_meeting_room_my_applications_list": ("会议室申请", "room_name meeting_name start_time end_time audit_status_label"),
@@ -73,8 +75,8 @@ def fields(key):
         return {"display": dict(type="string", enum=["card"], description="出卡即结束本轮")}
     if key not in LAYOUTS and key != "read_result":
         return {}
-    spec = {"display": dict(type="string", enum=["list"], description="仅用固定表格终答")}
-    if key == "read_result":
+    spec = {"display": dict(type="string", enum=["list"], description="固定表格直接终答，定制格式或附言须省略")}
+    if key == "read_result" or key in HISTORY:
         spec["positions"] = dict(type="array", items=dict(type="integer", minimum=1),
                                  uniqueItems=True, minItems=1, maxItems=100,
                                  description="与 display=list 一起使用，按所给顺序展示源结果行号，从 1 开始")
@@ -84,14 +86,14 @@ def fields(key):
 def arguments(call):
     args = call["args"]
     key = call["key"]
-    if "display" not in args and not (key == "read_result" and "positions" in args):
+    if "display" not in args and not ((key == "read_result" or key in HISTORY) and "positions" in args):
         return args
     allowed = fields(key)
     if not allowed or args.get("display") not in allowed["display"]["enum"]:
         raise ValueError
     if args["display"] == "card" and args.get("mode", "prepare") != "prepare":
         raise ValueError
-    if key == "read_result":
+    if key == "read_result" or key in HISTORY:
         if {"offset", "fields"} & args.keys():
             raise ValueError
         positions = args.get("positions", [])
@@ -199,6 +201,22 @@ def _scope(key, result, rows, *, selected=False):
     n = len(rows)
     if result.get("offset") or result.get("page") not in (None, 0, 1):
         return
+    if key in HISTORY:
+        # A continuation can finish scanning without ever having delivered a page.
+        # Neither a scan in progress nor the last slice of a longer list proves order.
+        delivery = result.get("delivery", {})
+        coverage = result.get("coverage", {})
+        if (result.get("state") != "complete" or coverage.get("status") != "complete"
+                or coverage.get("scan_complete") is not True or coverage.get("details_complete") is not True
+                or delivery.get("offset") != 0 or delivery.get("complete") is not True
+                or result.get("has_more") is not False or result.get("cursorRef") or result.get("truncated")
+                or result.get("total") != n or result.get("selection", {}).get("selection_complete") is False
+                or any(not row.get("rowRef") or not row.get("title") for row in rows)):
+            return
+        name = {"sent": "已发", "done": "已办"}[result["collection"]]
+        dates = result.get("temporal", {}).get("absoluteRange", {})
+        period = " 至 ".join(filter(None, (_cell(dates, k) for k in ("start", "end"))))
+        return " · ".join(filter(None, (name, period)))
     if key in WORKFLOWS:
         scope = result.get("scope", {})
         coverage = result.get("coverage", {})
@@ -262,7 +280,7 @@ def prepare(state, calls, outputs):
         return
     call, output = calls[0], outputs[0]
     args, key = call["args"], call["key"]
-    if output.get("status", "succeeded") != "succeeded" or continuation_page(args):
+    if output.get("status", "succeeded") != "succeeded" or (key not in HISTORY and continuation_page(args)):
         return
     try:
         if key == "read_result":
@@ -275,6 +293,9 @@ def prepare(state, calls, outputs):
         if scope is None:
             return
         positions = args.get("positions", list(range(1, len(rows) + 1)))
+        if key in HISTORY and (any(i > len(rows) for i in positions) or any(
+                row["rowRef"] not in state["private"].get("oa", {}) for row in rows)):
+            return
         name, columns = LAYOUTS[key]
         heading = f"{name} · 清单 {len(rows)} 项"
         if scope:
@@ -317,6 +338,10 @@ def prepare(state, calls, outputs):
                   not all(ref in state["private"].get("oa", {}) for ref in refs)):
                 return
             proof["rowRefs"] = [refs[i-1] for i in positions]
+        elif key in HISTORY:
+            # Preserve display positions even where OA issued no checkable target.
+            refs = [rows[i-1]["rowRef"] for i in positions]
+            proof["rowRefs"] = [r if state["private"]["oa"][r].get("target_ref") else None for r in refs]
         elif key in ROW_REFS:
             proof["rowRefs"] = [rows[i-1].get(ROW_REFS[key]) for i in positions]
         valid_refs = [r for r in proof.get("rowRefs", ()) if r]

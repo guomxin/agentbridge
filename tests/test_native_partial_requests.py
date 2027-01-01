@@ -155,6 +155,8 @@ def test_full_route_exposes_authorized_short_reads_before_discovery(conversation
     _, opened = start(end, "把这句话翻译成英文。", capture_open=True)
     names = {tool["name"] for tool in opened["toolSession"]["tools"]}
     assert {"oa_workflow_pending_list", "smartlight_alarm_list", "taihua_work_log_my_list",
+            "oa_addressbook_person_search", "oa_workflow_sent_list", "oa_workflow_done_list",
+            "oa_workflow_history_query", "agentbridge_business_watch_list",
             "yuque_document_search", "database_capabilities", "agentbridge_task_plan_get",
             "agentbridge_skill_catalog", "smartlight_alarm_remark_get"} <= names
 

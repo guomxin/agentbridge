@@ -23,6 +23,8 @@ def _permitted(route, domain, name):
     if domain == "oa" and route.get("oa"):
         # Legacy pending handles were based on the complete query, not the
         # rows actually displayed. Only workflowLists has that evidence.
+        if name == "rows" and route.get("autonomy"):
+            return True
         return route.get("watches") if name in ("rows", "watches") else (
             name == "certificates" and route.get("files"))
     return False
@@ -55,7 +57,7 @@ def _candidates(private, route, receipt):
     for kind, name, fields in (
         ("watchRef", "watches", ()),
         ("candidateRef", "certificates", ("title", "filename", "document_type", "requested_version", "certificateCode")),
-        ("rowRef", "rows", ("title", "date", "collection")),
+        ("rowRef", "rows", ("title", "date", "sender", "collection")),
     ):
         old = previous.pop(name, {})
         labels = hints.pop(name, {})
@@ -82,7 +84,7 @@ def _candidates(private, route, receipt):
                 public[ref] = {k: item[k] for k in fields if item.get(k)}
             if ref in positions:
                 public[ref]["displayPosition"] = positions[ref]
-                if name == "certificates":
+                if name in ("certificates", "rows"):
                     saved[ref]["displayPosition"] = positions[ref]
         private.setdefault("resume", {}).setdefault("oa", {})[name] = saved
         private.setdefault("hints", {}).setdefault("oa", {})[name] = public

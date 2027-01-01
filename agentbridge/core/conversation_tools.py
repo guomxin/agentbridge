@@ -26,7 +26,7 @@ SYSTEM = (
 )
 DENIED = {"allowed": False, "mode": "stop"}
 WORK_RESERVE = 30_000
-TOOLS_CAP = 52_000
+TOOLS_CAP = 56_000
 MAX_AUTONOMOUS_STEPS = 40
 FOLD_THRESHOLD = 512
 
@@ -40,7 +40,8 @@ _CORE_TOOLS = frozenset({
     "oa_business_trip_prepare", "oa_business_trip_submit_prepare",
     "oa_leave_prepare", "oa_leave_submit_prepare", "oa_missed_punch_prepare",
     "oa_workflow_pending_batch_prepare", "oa_missed_punch_approval_batch_prepare",
-    "oa_addressbook_organization_tree", "oa_certificate_search", "oa_session_status", "oa_session_login",
+    "oa_addressbook_organization_tree", "oa_addressbook_person_search", "oa_certificate_search",
+    "oa_session_status", "oa_session_login", "agentbridge_business_watch_list",
     "smartlight_runtime_overview", "smartlight_system_overview", "smartlight_rtu_status_list",
     "smartlight_alarm_list", "smartlight_alarm_analysis", "smartlight_lamp_status_list",
     "smartlight_lamp_alarm_list", "smartlight_lamp_alarm_analysis", "smartlight_lamppost_list",
@@ -397,7 +398,13 @@ def _initial_catalog(view, budget, *, pin=()):
         if key in costs and key not in keep and len(keep) < 128 and costs[key] <= remaining:
             keep.add(key)
             remaining -= costs[key]
-    for key in sorted(costs, key=lambda k: (_tool_tier(k, pin_set), costs[k])):
+    # Keep source lookups together before independent preparation schemas.
+    # A pending handoff always takes precedence over this initial ordering.
+    def order(key):
+        followup = key.endswith(("_batch_prepare", "_submit_prepare"))
+        return _tool_tier(key, pin_set), followup, key.endswith("_prepare"), costs[key]
+
+    for key in sorted(costs, key=order):
         # Keep the larger authoring and management contracts discoverable on demand.
         if _tool_tier(key, pin_set) >= 4:
             continue
@@ -408,6 +415,12 @@ def _initial_catalog(view, budget, *, pin=()):
     note = "\n受请求容量限制，只加载了部分函数。可用 discover 检索完整授权目录，再用 describe 加载所选函数。"
     if note not in view["system"]:
         view["system"] += note
+        # Only list names from this turn's authorized catalog. Avoid a second
+        # discovery round when the host can request a schema directly.
+        unloaded = sorted(costs.keys() - keep)
+        index = "\n可直接用 describe 加载的其他函数名：" + " ".join(unloaded)
+        if unloaded and len(index.encode()) <= min(4096, max(0, raw_room - room - 4096)):
+            view["system"] += index
 
 
 def start(db, service, claim, history, notes, *, on_history_fit=None):

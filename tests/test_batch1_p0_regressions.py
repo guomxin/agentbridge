@@ -182,7 +182,12 @@ def test_yuque_session_status_maps_expired_to_login_required(route, monkeypatch)
     if "yuque_session_status" not in {t["name"] for t in opened["toolSession"]["tools"]}:
         opened, _ = _group(op, opened, ("describe", {"keys": ["yuque_session_status"]}))
     reply, (out,) = _group(op, opened, ("yuque_session_status", {}))
-    assert out["status"] == "login_required" and out.get("loginCardPrepared") is True and "语雀" in out["nextStep"]
+    assert out["status"] == "login_required" and "语雀" in out["nextStep"]
+    assert not out.get("loginCardPrepared")
+    with store_transaction(service.workspace) as db:
+        assert not db.execute("SELECT 1 FROM auth_challenges WHERE system_id='yuque'").fetchone()
+    reply, (login,) = _group(op, reply, ("yuque_session_login", {}))
+    assert login.get("cardPrepared") is True
 
 
 def test_describe_preserves_existing_tools_and_repeat_loop_stops(route, monkeypatch):
