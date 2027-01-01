@@ -877,7 +877,8 @@ def resolve(store, service, host, token, claim):
     def ensure_login_card(row, state, call, output):
         if output.get("status") != "login_required" or not state["route"].get("autonomy"):
             return output
-        if call["key"].endswith("_session_login"):
+        # A status probe reports the next step without starting a login task.
+        if call["key"].endswith(("_session_login", "_session_status")):
             return output
         from . import conversation_login
         from .conversation_controls import enabled

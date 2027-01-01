@@ -45,6 +45,36 @@ def reads(shared, monkeypatch):
     return SimpleNamespace(service=service, start=start, visible=visible, calls=calls, store=service.workspace)
 
 
+@pytest.mark.parametrize("system", ["smartlight", "oa", "taihua", "yuque"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_status_probe_reports_expiry_without_creating_login_task(reads, monkeypatch, system, expired):
+    service = reads.service
+    if expired:
+        session = service.sessions.find(user_subject=OWNER, system_id=system)
+        service.sessions.mark_expired(session["session_id"])
+
+    def status(*, user_subject, system_id):
+        assert user_subject == OWNER and system_id == system
+        return {"status": "expired" if expired else "active"}
+
+    monkeypatch.setattr(service, "session_status", status)
+    monkeypatch.setattr(service, "start_login", lambda **kw: pytest.fail("unexpected login"))
+    op, view = reads.start("pi-web", "查看登录状态")
+    key = system + "_session_status"
+    if key not in {t["name"] for t in view["toolSession"]["tools"]}:
+        view, _ = _group(op, view, ("describe", {"keys": [key]}))
+    view, (result,) = _group(op, view, (key, {}))
+    if expired:
+        assert result["status"] == "login_required" and result["nextStep"]
+    else:
+        assert result == {"status": "active"}
+    assert not result.get("loginCardPrepared") and not result.get("cardPrepared")
+    _finish(op, view, "已核对登录状态。")
+    with reads.store._connect() as db:
+        assert not db.execute("SELECT 1 FROM conversation_actions WHERE kind='login'").fetchone()
+    assert reads.calls == []
+
+
 def _change(lab, *missing):
     return grant_permissions(lab.service.user_grants, OWNER, set(PERMISSIONS) - set(missing))
 

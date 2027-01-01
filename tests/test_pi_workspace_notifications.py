@@ -112,14 +112,18 @@ def test_current_pi_recipient_and_ownership_across_digest_and_watch_forms(server
 
 
 def test_watch_options_identify_generic_pi_private_chat_among_other_telegram_destinations(server):
+    from tests.watch_recipients import recipient
+
     ctx = server
     path = "/api/business-watches/options"
     target = request(ctx, "GET", path)[2]["endpoints"][0]["endpoint_id"]
-    other, _ = ctx.service.tasks.ensure_endpoint(
+    stale, _ = ctx.service.tasks.ensure_endpoint(
         user_subject="user-a", token_id="old-host-test-token", agent_host="openclaw",
         endpoint_key="telegram:default:777", client_type="telegram", external_subject="777",
         conversation_ref="agent:main:telegram:direct:777", label="办公手机",
     )
+    assert stale["endpoint_id"] not in {e["endpoint_id"] for e in request(ctx, "GET", path)[2]["endpoints"]}
+    other = recipient(ctx.service, "user-a", "778", label="办公手机")
     other_id = other["endpoint_id"]
     for alias in (None, "Telegram", "Telegram 私聊", "办公手机"):
         with ctx.service.tasks._connect() as db:

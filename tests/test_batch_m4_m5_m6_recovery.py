@@ -339,6 +339,7 @@ def test_m5_web_confirm_oa_detail_sets_auto_continue(tmp_path, monkeypatch, relo
 
 def test_m5_telegram_pending_merges_legacy_and_native_actions_deduplicated(conversation, monkeypatch):
     from agentbridge.core import conversation_actions as actions, conversation_commands as commands, conversation_tasks as tasks
+    from agentbridge.core import conversation_task_choices as choices
     service, start, _ = conversation
     rules = [dict(r, autonomy=True, oa=True, files=True, links=True) for r in json.loads(os.environ[catalog.ROUTES])]
     monkeypatch.setenv(catalog.ROUTES, json.dumps(rules))
@@ -408,10 +409,15 @@ def test_m5_telegram_pending_merges_legacy_and_native_actions_deduplicated(conve
     monkeypatch.setattr(catalog, "select", lambda *a, **k: row_99["tool_route"])
     monkeypatch.setattr(conv, "approved_tool_route", lambda *a, **k: row_99["tool_route"])
     monkeypatch.setattr(catalog, "verify", lambda *a, **k: None)
-    monkeypatch.setattr(tasks, "route", lambda *a, **k: dict(
-        reply="请选择本次要定位的事项（只定位，未办理）\n1. 旧待办项　选 1234",
-        outcome="clarify", reason="task_menu", purpose="task",
-    ))
+    def legacy_menu(current_service, current_claim, family):
+        assert current_service is service and current_claim.row["id"] == menu_turn_id and family == "task"
+        return dict(
+            reply="请选择本次要定位的事项（只定位，未办理）\n1. 旧待办项　选 1234",
+            outcome="clarify", reason="task_menu", purpose="task",
+        )
+
+    monkeypatch.setattr(tasks, "route", lambda *a, **k: pytest.fail("unexpected prose routing"))
+    monkeypatch.setattr(choices, "offer", legacy_menu)
     claim = SimpleNamespace(row=row_99, message="/pending", choice=None, preference=None)
     host = dict(agentHost="nanobot", hostInstanceId=tg["instanceId"], hostVersion="0.3.20")
     merged = commands.resolve(service.workspace, service, host, tg["credential"], claim, lambda: True)

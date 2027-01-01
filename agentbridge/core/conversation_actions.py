@@ -592,6 +592,9 @@ def reserve(db, service, row, state, call, args, token):
 def settle(db, service, row, state, call, output):
     if aid := state.get("actionId"):
         db.execute("DELETE FROM conversation_actions WHERE action_id=? AND state='reserved' AND task_id IS NULL", (aid,))
+    if call["key"].endswith("_session_status"):
+        # A status probe already returns nextStep. It is not an outstanding login.
+        return
     if output.get("status") == "login_required" and state["route"].get("autonomy") and not output.get("loginCardPrepared"):
         cid = catalog.digest(call["callId"])
         if db.execute("SELECT 1 FROM conversation_actions WHERE turn=? AND call_id=? AND kind='login'",
