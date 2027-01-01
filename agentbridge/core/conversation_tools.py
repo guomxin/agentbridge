@@ -41,7 +41,7 @@ _CORE_TOOLS = frozenset({
     "oa_leave_prepare", "oa_leave_submit_prepare", "oa_missed_punch_prepare",
     "oa_workflow_pending_batch_prepare", "oa_missed_punch_approval_batch_prepare",
     "oa_addressbook_organization_tree", "oa_addressbook_person_search", "oa_certificate_search",
-    "oa_session_status", "oa_session_login", "agentbridge_business_watch_list",
+    "oa_session_status", "oa_session_login", "agentbridge_business_watch_list", "oa_observation_progress",
     "smartlight_runtime_overview", "smartlight_system_overview", "smartlight_rtu_status_list",
     "smartlight_alarm_list", "smartlight_alarm_analysis", "smartlight_lamp_status_list",
     "smartlight_lamp_alarm_list", "smartlight_lamp_alarm_analysis", "smartlight_lamppost_list",
@@ -157,10 +157,8 @@ def _drop_unused_tool(view, state, pin):
 
 
 _PROGRESS_EXACT = {
-    "oa_workflow_pending_list": "OA 待办",
-    "oa_workflow_done_list": "OA 已办",
-    "oa_workflow_sent_list": "OA 已发",
-    "oa_workflow_tracked_list": "OA 关注事项",
+    **display_tools.WORKFLOWS,
+    "agentbridge_business_watch_list": display_tools.LAYOUTS["agentbridge_business_watch_list"][0],
     "oa_workflow_detail_get": "OA 详情",
     "oa_workflow_opinions_list": "OA 审批意见",
     "oa_workflow_state_get": "OA 流程状态",

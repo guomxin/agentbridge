@@ -304,6 +304,24 @@ def test_new_registered_read_preserves_result_across_hosts(conversation, monkeyp
 
 
 @pytest.mark.parametrize("end", ENDS)
+def test_first_page_retains_status_and_watch_with_filtered_database_grants(conversation, monkeypatch, end):
+    svc, start, _ = conversation
+    routes = [dict(route, autonomy=True, **dict.fromkeys(catalog.SWITCHES, True))
+              for route in json.loads(os.environ[catalog.ROUTES])]
+    monkeypatch.setenv(catalog.ROUTES, json.dumps(routes))
+    with base.scenario(svc, OWNER, expanded=True) as lab:
+        lab.select({})
+        grant_permissions(svc.user_grants, OWNER, PERMISSIONS)
+        allowed = [cap for cap in CAPABILITIES if cap != "database.comments.analyze"]
+        IndependentDatabase(svc.home).grants.set(OWNER, allowed, source_id=base.SOURCE)
+        _bind_tasks(svc, monkeypatch)
+        _, reply = start(end, "列出我可以查询的业务", capture_open=True)
+        index = {t["name"]: t for t in reply["toolSession"]["tools"]}
+        assert {NAMES[t] for t in ("T053", "T094", "T108", "T109", "T112")} <= index.keys()
+        assert "database.comments.analyze" not in str(index)
+
+
+@pytest.mark.parametrize("end", ENDS)
 @pytest.mark.parametrize("case,prompt", QUESTIONS, ids=[x[0] for x in QUESTIONS])
 def test_autonomous_original_question_does_not_dispatch_before_model(conversation, monkeypatch, end, case, prompt):
     from agentbridge.core import conversation_decisions as decisions
@@ -337,6 +355,9 @@ def test_autonomous_original_question_does_not_dispatch_before_model(conversatio
             return json.loads(reply["toolSession"]["groups"][-1]["results"][0]["content"])
 
         names = {t["name"] for t in reply["toolSession"]["tools"]}
+        # The full-access first page must expose these distinct reads on every
+        # host and channel, independent of the wording or the requested domain.
+        assert {NAMES[t] for t in ("T053", "T094", "T108", "T109", "T112")} <= names
         expected = REQUIRED | {"B15": (101,), "B17": (108, 109)}
         required = {NAMES[f"T{n:03d}"] for n in expected[case]}
         if required - names:

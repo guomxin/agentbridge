@@ -437,8 +437,22 @@ def definitions(service, subject, token, route, *, limits=None):
         from .conversation_tool_scope import refresh_schema
         tools = [refresh_schema(t) for t in tools]
     tools = [t for t in tools if _available(t["name"], limits)]
-    if len({t["name"] for t in tools}) != len(tools):
+    index = {t["name"]: t for t in tools}
+    if len(index) != len(tools):
         raise PermissionError
+    # Document the two lists together only after both passed authorization
+    # and turn limits. The ordering is independent of the user's prompt.
+    tracked = "oa_workflow_tracked_list"
+    watches = "agentbridge_business_watch_list"
+    if route.get("autonomy") and tracked in index and watches in index:
+        tools.remove(index[watches])
+        pos = tools.index(index[tracked])
+        tools[pos:pos + 1] = [
+            dict(index[watches], description="查询我关注的 OA 流程与提醒设置。只列本人已订阅的持续关注，续页保留状态筛选。"
+                 f"OA 应用内手动标记跟踪的流程用 {tracked}。"),
+            dict(index[tracked], description="仅查询本人在 OA 应用内手动标记为跟踪的流程。"
+                 f"本人关注的 OA 流程与提醒设置用 {watches}。"),
+        ]
     return tools
 
 

@@ -70,6 +70,27 @@ def test_b14_identity_permissions_and_rollout(lab, missing):
     lab.observe.assert_not_called()
 
 
+def test_watch_and_tracked_are_separate_and_cross_referenced_only_when_both_authorized(lab):
+    from agentbridge.core import conversation_tool_display as display, conversation_tools as runtime
+    tracked = "oa_workflow_tracked_list"
+    assert runtime._progress_name(tracked) == display.WORKFLOWS[tracked] == "OA 跟踪事项"
+    assert runtime._progress_name(LIST) == display.LAYOUTS[LIST][0] == "我的关注"
+
+    def directory(**changes):
+        route = dict(lab.route, autonomy=True, **changes)
+        entries = catalog.definitions(lab.service, OWNER, lab.credential, route)
+        return {t["name"]: t["description"] for t in entries}
+
+    both = directory()
+    assert list(both).index(LIST) + 1 == list(both).index(tracked)
+    assert tracked in both[LIST] and LIST in both[tracked]
+    assert LIST not in str(directory(watches=False))
+    grant_permissions(lab.service.user_grants, OWNER, set(PERMISSIONS) - {"oa.workflow.watch"})
+    filtered = directory()
+    assert tracked in filtered and LIST not in str(filtered)
+    lab.observe.assert_not_called()
+
+
 @pytest.mark.parametrize("prompt", [
     "请显示我关注的 OA 流程", "不要" + PROMPT, "假设用户说“" + PROMPT + "”", PROMPT + "，暂不执行",
     PROMPT.removesuffix(CONSENT), PROMPT.replace("关注期间", "本次查询"), PROMPT.replace("7天", ""),

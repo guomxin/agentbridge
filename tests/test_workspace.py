@@ -5,6 +5,7 @@ import base64
 from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 import http.client
+from io import BytesIO
 import json
 from pathlib import Path
 import socket
@@ -14,7 +15,7 @@ import threading
 import time
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agentbridge.core.central_service import CentralCapabilityService
 from agentbridge.core.tasks import TaskNotFound
@@ -2912,6 +2913,55 @@ class WorkspaceHttpServerTests(unittest.TestCase):
 
     def test_tls_eof_is_classified_as_a_normal_client_disconnect(self) -> None:
         self.assertIn(ssl.SSLEOFError, _CLIENT_DISCONNECT_ERRORS)
+
+    def _conversation_post(self):
+        origin = "http://127.0.0.1"
+        server = create_workspace_http_server(
+            config=validate_workspace_server_config(
+                host="127.0.0.1", port=0, public_base_url=origin, tls_cert=None, tls_key=None),
+            application=Mock(service=Mock(trusted_card_base_url=origin)),
+        )
+        self.addCleanup(server.server_close)
+        handler = object.__new__(server.RequestHandlerClass)
+        handler.request_version = "HTTP/1.1"
+        handler.path = "/api/conversations"
+        handler.requestline = f"POST {handler.path} HTTP/1.1"
+        handler.headers = {"Host": "127.0.0.1", "Origin": origin, "Content-Length": "2"}
+        handler.rfile = BytesIO(b"{}")
+        handler.wfile = Mock()
+        handler._authenticate = Mock(return_value={"user_subject": "user-a"})
+        handler.close_connection = False
+        return handler
+
+    def test_json_disconnect_closes_connection_without_second_response(self) -> None:
+        for failure in _CLIENT_DISCONNECT_ERRORS:
+            for phase in ("headers", "body"):
+                with self.subTest(failure=failure, phase=phase):
+                    handler = self._conversation_post()
+                    write = handler.wfile.write
+                    writes = [] if phase == "headers" else [None]
+                    write.side_effect = [*writes, failure(), AssertionError("second response after disconnect")]
+                    with patch("agentbridge.core.conversations.workspace", return_value={"ok": True}) as action:
+                        handler.do_POST()
+                    action.assert_called_once()
+                    self.assertTrue(handler.close_connection)
+                    self.assertEqual(write.call_count, 1 if phase == "headers" else 2)
+                    self.assertIn(b" 200 ", write.call_args_list[0].args[0])
+
+    def test_json_disconnect_handling_preserves_application_and_other_write_errors(self) -> None:
+        handler = self._conversation_post()
+        with patch("agentbridge.core.conversations.workspace", side_effect=TimeoutError) as action:
+            handler.do_POST()
+        action.assert_called_once()
+        headers, body = handler.wfile.write.call_args_list
+        self.assertIn(b" 500 ", headers.args[0])
+        self.assertEqual(json.loads(body.args[0])["error"]["code"], "WORKSPACE_INTERNAL_ERROR")
+        with patch("agentbridge.workspace.server.json.dumps", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                handler._json(200, {})
+        handler.wfile.write.side_effect = OSError("other I/O error")
+        with self.assertRaisesRegex(OSError, "other I/O error"):
+            handler._json(200, {})
 
     def test_stream_error_exposes_only_safe_retry_diagnostics(self) -> None:
         payload = _public_gateway_stream_error(

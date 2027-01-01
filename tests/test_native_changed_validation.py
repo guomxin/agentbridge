@@ -203,3 +203,10 @@ def test_all_conversation_core_modules_and_native_mappings_resolve_cleanly():
     assert set(validation.SHARED_TOOL_TESTS) <= set(removed)
     assert unknown == ['agentbridge/core/retired.py']
 
+    _, consumers, unknown = validation._development_checks(
+        ROOT, ['tests/support/fake_gateway_websocket.mjs'], 'output/tmp')
+    assert not unknown
+    assert set(consumers) == {
+        'tests/test_workspace_gateway_client.mjs', 'tests/test_workspace_gateway_observation.py',
+    }
+

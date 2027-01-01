@@ -510,6 +510,9 @@ def _development_checks(root, paths, output):
             python_tests.add(name)
         elif name in WORKSPACE_NODE:
             node_tests.add(name)
+        elif name == 'tests/support/fake_gateway_websocket.mjs':
+            node_tests.add('tests/test_workspace_gateway_client.mjs')
+            python_tests.add('tests/test_workspace_gateway_observation.py')
         elif name.startswith('agentbridge/workspace/static/') and path.suffix in {'.js', '.mjs', '.html', '.css'}:
             node_tests.update(p for p in WORKSPACE_NODE if p.startswith('tests/test_workspace_'))
         elif name.startswith('agentbridge/admin/static/') and path.suffix in {'.js', '.mjs', '.html', '.css'}:

@@ -1437,8 +1437,12 @@ def create_workspace_http_server(
                     max_age=0,
                 )
             self._security_headers()
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except _CLIENT_DISCONNECT_ERRORS:
+                # The request is complete. Never attempt a second response on this socket.
+                self.close_connection = True
 
         def _set_cookie(
             self,

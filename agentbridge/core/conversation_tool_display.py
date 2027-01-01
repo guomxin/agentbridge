@@ -31,7 +31,7 @@ def with_order(db, service, parent, pair, output):
 # may appear in a direct reply. Never serialize a tool response or a handle.
 WORKFLOWS = {
     "oa_workflow_pending_list": "OA 待办", "oa_workflow_done_list": "OA 已办",
-    "oa_workflow_sent_list": "OA 已发", "oa_workflow_tracked_list": "OA 关注事项",
+    "oa_workflow_sent_list": "OA 已发", "oa_workflow_tracked_list": "OA 跟踪事项",
 }
 HISTORY = {"oa_workflow_history_query", "oa_workflow_history_next"}
 DATABASE = "database_capabilities"
