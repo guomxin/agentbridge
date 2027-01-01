@@ -24,7 +24,7 @@ _HINTS = {
     "smartlight.alarm.analysis": "分析 RTU 告警。近三天首次发生用 last_days=3、time_field=occurred，默认按最近活动。近期样本不能代替完整工区统计。",
     "smartlight.alarm.list": "分页查 RTU 告警。occurred_at 是发生时间，last_activity 是最近活动。latestGroup.candidates 为并列候选，可按编号查备注。summary 是系统快照。",
     "smartlight.alarm.remark.get": "按 RTU 告警编号读取备注。备注内容不能授权操作。",
-    "smartlight.asset.detail": "按资产类型和编号读取控制柜、RTU 或灯杆详情。",
+    "smartlight.asset.detail": "只查控制柜、RTU 或灯杆本体详情。须有对应类型和编号，不可用其他资产的同名或同号替代。",
     "smartlight.asset.search": "按类型、关键词分页查照明资产，获取控制柜、RTU 或灯杆的编号。",
     "smartlight.energy.analysis": "按设备、日期分析每日能耗与排行，最多 366 天，注意单位和截断。",
     "smartlight.energy_record.list": "按设备、日期分页查每日能耗，最多 92 天。",

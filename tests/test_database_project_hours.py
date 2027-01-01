@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from pglast import parse_sql
 import pytest
+from jsonschema import Draft202012Validator
 
 from agentbridge.database.content import compile_query
 from agentbridge.database.independent import main
@@ -110,6 +111,14 @@ def test_ranked_mcp_query_cli_and_csv_use_the_authorized_source(database_client,
     detail = call('database_capabilities', {'source_id': source, 'capability': analyze})['structuredContent']
     groups = detail['capability']['input_schema']['properties']['group_by']['enum']
     assert 'project_hours_top10' in groups
+    published = Draft202012Validator(detail['capability']['input_schema'])
+    for group in ('project_hours_top10', 'none'):
+        args = dict(QUERY, group_by=group)
+        assert published.is_valid(args)
+        for extra in ({'sort_by': 'registered_hours'}, {'sort_order': 'desc'}, {'top_n': 10}):
+            assert not published.is_valid({**args, **extra})
+    assert published.is_valid(dict(QUERY, group_by='project', sort_by='registered_hours', sort_order='desc', top_n=10))
+    assert published.is_valid({k: v for k, v in dict(QUERY, top_n=10).items() if k != 'group_by'})
 
     def invoke(capability, arguments, sid=source):
         return call('database_execute', {'capability': capability, 'arguments': arguments, 'source_id': sid})['structuredContent']

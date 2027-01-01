@@ -100,7 +100,9 @@ INPUT_SCHEMAS = {
         'baseline_end_date_exclusive': {'type': 'string', 'format': 'date',
                                         'description': '泛化双窗口比较基期结束（不含），须与 baseline_start_date 同传且不晚于 start_date；支持 group_by=none/person/department/project。'},
         'group_by': {'enum': ['none', 'day', 'week', 'month', 'person', 'department', 'project', 'project_hours_top10', 'person_coverage'],
-                     'description': '省略时按日分组。project_hours_top10 取登记工时前十（未关联单列）；person_coverage 列出指定部门/人员全部成员（含未填报及工时异常提示，需指定范围）。'},
+                     'description': '省略时按日分组。project_hours_top10 按登记工时降序取前十，未关联单列。'
+                                    'project_hours_top10 和 none 均须省略 sort_by、sort_order、top_n。'
+                                    'person_coverage 列出指定部门/人员全部成员（含未填报及工时异常提示，需指定范围）。'},
         'sort_by': {'enum': ['group', 'registered_hours', 'log_count', 'logged_person_days', 'people', 'hours_delta']},
         'sort_order': {'enum': ['asc', 'desc']},
         'top_n': {'type': 'integer', 'minimum': 1, 'maximum': 200}}, DATES),
@@ -127,6 +129,13 @@ INPUT_SCHEMAS = {
 for _cap in ('database.logs.query', 'database.logs.content_analyze'):
     INPUT_SCHEMAS[_cap]['required'] = []
     INPUT_SCHEMAS[_cap]['anyOf'] = [{'required': list(DATES)}, {'required': ['log_id']}]
+
+# Mirror compile_query's fixed grouping contract in the published schema.
+INPUT_SCHEMAS['database.logs.analyze']['not'] = {
+    'required': ['group_by'],
+    'properties': {'group_by': {'enum': ['none', 'project_hours_top10']}},
+    'anyOf': [{'required': [name]} for name in ('sort_by', 'sort_order', 'top_n')],
+}
 
 
 @dataclass

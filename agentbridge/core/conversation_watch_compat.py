@@ -11,6 +11,14 @@ from . import conversation_tool_watches as watches
 
 # Current and previous descriptions. A later edit does not match this transition.
 _HINTS = {
+    "agentbridge_server_profile": (
+        "只回答有哪些业务域。不列具体能力，不校验单项权限，查询数据无需先调用。",
+        "仅列授权业务域名称，无需在查询业务数据前调用。",
+    ),
+    "smartlight_asset_detail": (
+        "只查控制柜、RTU 或灯杆本体详情。须有对应类型和编号，不可用其他资产的同名或同号替代。",
+        "按资产类型和编号读取控制柜、RTU 或灯杆详情。",
+    ),
     "agentbridge_business_watch_create": (
         "对 OA 历史行提议关注。默认每小时、7 天、所有变化、仅工作台，检查可能标为已读。要求设置时用 proposal，"
         "另有分析可在出卡后继续。仅比较设置才用 preview。提醒端点仅选 list 提供的 endpointRefs。",
