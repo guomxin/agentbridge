@@ -120,7 +120,10 @@ def test_real_progress_uses_existing_local_binding_and_never_starts_a_session(la
     for user, observing in (("alice", True), ("bob", False)):
         content = mcp(lab, user)["structuredContent"]
         assert cli(lab, monkeypatch, capsys, user) == (0, content)
-        assert content["total"] == len(content["items"]) == 25 and content["ready"] == 0
+        assert content["total"] == len(content["items"]) == 27 and content["ready"] == 0
+        assert {"oa.research_project.approve", "oa.config_library.approve"} <= {
+            row["capability"] for row in content["items"]
+        }
         assert all(row["state"] == "waiting" and row["observing"] is observing for row in content["items"])
         assert not any(value in str(content) for value in ("Alice", "alice", "bob", session["session_id"]))
     assert sessions.find(user_subject="bob", system_id="oa") is None

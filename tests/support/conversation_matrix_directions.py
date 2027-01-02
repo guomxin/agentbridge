@@ -350,7 +350,7 @@ def test_task(cards, source, target):
 @pytest.mark.parametrize("source,target", [(end, ENDS[(i+3) % len(ENDS)]) for i, end in enumerate(ENDS)])
 @pytest.mark.parametrize("profile", ALL_OA_PROFILES)
 def test_pending(cards, source, target, profile, record_property):
-    assert set(ALL_OA_PROFILES) == WORKFLOW_NAMES.keys() and len(ALL_OA_PROFILES) == 20
+    assert set(ALL_OA_PROFILES) == WORKFLOW_NAMES.keys() and len(ALL_OA_PROFILES) == 22
     record_property("business", WORKFLOW_NAMES[profile])
     _list(cards, source, profile, distractor=True)
     _pending(cards, target, profile, preview=True)

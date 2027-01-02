@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SUITES = {
     "authority": ("authority", {"authority": 144}),
     "handoff": ("directions", {key: 36 for key in ("source", "task", "progress", "revoke",
-                                                   "switch", "card", "log")} | {"pending": 120}),
+                                                   "switch", "card", "log")} | {"pending": 22 * len(ROUTES)}),
 }
 
 
