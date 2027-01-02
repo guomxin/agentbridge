@@ -222,6 +222,11 @@ def _workflow_list(state, key, args, data, raw, task):
                 temporal=public["temporal"] if public["temporal"]["absoluteRange"] else dates,
                 selection=public.get("selection", scope.get("selection", {})), delivery=delivery,
                 nextOffset=delivery.get("offset", 0) + len(raw["items"]))
+    # A new list cannot reinterpret the ordinal of a previously delivered row.
+    # Only this turn's history capability can issue a new watch target.
+    selectable = state.get("route", {}).get("autonomy") and collection in {"sent", "done"}
+    if selectable and state["private"].get("watchPositions"):
+        state["private"]["watchRequery"] = True
     items = []
     for row in raw["items"]:
         entry = _workflow_row(row)
@@ -230,6 +235,8 @@ def _workflow_list(state, key, args, data, raw, task):
                 title=row["title"], date=row.get("date") or row.get("initiated_at"), sender=row.get("sender"),
                 target_ref=row.get("target_ref") if key.startswith("oa_workflow_history_") else None)
             entry["canCheckState"] = bool(row.get("target_ref")) and key.startswith("oa_workflow_history_")
+            if selectable and entry["canCheckState"]:
+                state["private"].setdefault("watchHistoryRows", {})[entry["rowRef"]] = collection
         items.append(entry)
     return {**public, "items": items}
 

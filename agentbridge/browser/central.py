@@ -84,10 +84,10 @@ class CentralBrowserWorker:
                 return self
             self._launch_browser()
         except Exception:
-            if self._controller is not None:
-                self._controller.stop()
-            self._controller = None
-            self._lease.release()
+            # close() clears partial state and releases the lease even if stop fails.
+            # Keep the original launch/deadline failure for the caller.
+            with suppress(Exception):
+                self.close()
             raise
         return self
 

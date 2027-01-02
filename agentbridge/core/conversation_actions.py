@@ -183,7 +183,8 @@ def _confirmation_hash(payload):
     from . import conversation_tool_authoring as authoring, conversation_tool_plans as plans
     from . import conversation_tool_watches as watches
     key = payload["key"]
-    if key == watches.CREATE and "displayPosition" in payload["args"]:
+    if key == watches.CREATE and ("displayPosition" in payload["args"]
+                                  or payload["state"]["private"].get("watchHistoryRows")):
         return catalog.digest(payload)
     if key in (plans.PREPARE, authoring.SUBMIT, authoring.evaluations.GENERATE,
                authoring.evaluations.RETRY, "database_execute", "inspect_material"):

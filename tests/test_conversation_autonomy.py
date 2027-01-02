@@ -149,6 +149,8 @@ def test_actions_only_chain_the_exact_authorized_revision(tmp_path, monkeypatch)
         client.rule.update(autonomy=True, authoring=True, authoringManage=True)
         monkeypatch.setenv(catalog.ROUTES, json.dumps([client.rule]))
         draft = seed(client)
+        monkeypatch.setattr(client.service.skill_authoring.workbench, "_bound_completion",
+                            lambda *_: pytest.fail("stale action must never execute"))
         client.open("请试用助手草稿“汇总演练”，再进行评测")
         sample = dict(profile="use", prompt="合成输入")
         trial, = client.call((author.SAMPLE, dict(draft, **sample)))

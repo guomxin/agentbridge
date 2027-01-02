@@ -334,3 +334,46 @@ def test_watch_preview_never_relabels_a_newer_version_as_the_selected_one(lab):
     result = lab.call(GET, watchRef=selected["watchRef"], preview={"interval_seconds": 2700})
     assert result["status"] == "stale"
     lab.observe.assert_called_once()
+
+
+def _listed_watch(lab, monkeypatch):
+    lab.authorized(CREATE, rowRef=lab.ref)
+    c = lab.client
+    monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(c.rule, **ROUTE, autonomy=True, links=True)]))
+    c.open("查关注并修改频率")
+    page, = c.call((LIST, {}))
+    watch, = page["result"]["items"]
+    return c, page["result"], watch
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_resume_after_watch_update_uses_confirmed_version(lab, monkeypatch, named):
+    c, _, w = _listed_watch(lab, monkeypatch)
+    args = dict(watchRef=w["watchRef"], expected_version=w["version"], action="configure",
+                proposal=dict(interval_seconds=1800))
+    result = confirm(c, (UPDATE, args), answer=f"请核对《{w['title']}》。" if named else "请核对。")
+    new = result["result"]["watch"]
+    present(c.service, OWNER)
+    system = c.open("查看修改后的这条关注")["toolSession"]["system"]
+    assert new["watchRef"] in system and w["watchRef"] not in system
+    got, = c.call((GET, dict(watchRef=new["watchRef"])))
+    assert got["result"]["watch"]["version"] == w["version"] + 1
+
+
+def test_lost_watch_recipient_is_not_an_unknown_write(lab, monkeypatch):
+    from tests.support.web_items import post
+    choices = [dict(client_type="telegram", agent_host="openclaw", endpoint_id="fixture", _proof="synthetic")]
+    monkeypatch.setattr(lab.watches, "_recipient_endpoints", lambda *_: choices)
+    c, page, w = _listed_watch(lab, monkeypatch)
+    args = dict(watchRef=w["watchRef"], expected_version=w["version"], action="configure",
+                proposal=dict(endpointRefs=[page["endpoints"][0]["endpointRef"]]))
+    result, = c.call((UPDATE, args))
+    assert result["status"] == "confirmation_required"
+    c.finish("核对更改提醒端。")
+    (_, body), = present(c.service, OWNER)
+    choices.clear()
+    with patch.object(lab.watches, "update", wraps=lab.watches.update) as update:
+        claim = post(c.service, OWNER, body, decision="confirm")
+        assert claim["state"] == "failed"
+        update.assert_not_called()
+    assert lab.watches.list(OWNER)["items"][0]["version"] == w["version"]

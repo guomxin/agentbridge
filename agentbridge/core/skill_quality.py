@@ -53,7 +53,8 @@ def bundle_diff(before, after):
     for key in sorted(set(old['resources']) | set(after['resources'])):
         a, b = old['resources'].get(key, ''), after['resources'].get(key, '')
         if a != b:
-            changes.append({'field': key, 'diff': '\n'.join(difflib.unified_diff(a.splitlines(), b.splitlines(), fromfile='线上', tofile='候选', lineterm=''))})
+            diff = '\n'.join(difflib.unified_diff(a.splitlines(), b.splitlines(), fromfile='线上', tofile='候选', lineterm=''))
+            changes.append({'field': key, 'diff': diff or '仅换行格式或末尾换行发生变化'})
     return changes
 
 

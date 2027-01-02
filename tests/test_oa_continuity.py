@@ -464,3 +464,41 @@ def test_current_batch_card_can_adopt_and_continue_after_prior_success(
     assert len(lab.oa.writes) == 2 and batch["succeeded_count"] == 2
     assert [(r["affair_id"], r["opinion"]) for r in lab.oa.writes] == [
         ("synthetic-first", "本人第一项意见"), ("synthetic-current", "核实补签时间。")]
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_blocked_renewed_decision_only_retries_before_dispatch(lab, shared_oa, ephemeral_key, monkeypatch, again):
+    from unittest.mock import patch
+    from agentbridge.core import conversation_execution as execution
+    from agentbridge.workspace.stores import WorkspaceConflictError
+    from tests.support.latency_action_matrix import MatrixHttpWorkload
+    from tests.test_action_matrix_acceptance import effects
+    from tests.test_native_form_proposals import _autonomy, make_start
+
+    begin = _autonomy(lab, make_start(lab, monkeypatch), monkeypatch)
+    s = lab.service
+    tid, sid, _ = _create(lab, begin, monkeypatch)
+    app = BusinessDraftService(s)
+    st, args = _editor(s, sid)
+    st = app.save(**args, expected_revision=st["revision"], values=MatrixHttpWorkload.values(st))
+    app.preview(**args, expected_revision=st["revision"])
+    _relogin(s)
+    st, args = _editor(s, sid)
+    app.confirm(**args, expected_revision=st["revision"], review_id=st["confirmation"]["reviewId"],
+                request_key="synthetic-renewed-approval")
+    with patch.object(execution, "execute", side_effect=TimeoutError):
+        execution.cycle(s)
+    execution.cycle(s)
+    assert effects(lab) == 0
+    if again:
+        _relogin(s)
+    (item, command), = present(s, OWNER)
+    task = item["task"]
+    assert task["taskId"] == tid and (task["card"]["action"] == "submit") is not again
+    if not again:
+        assert post(s, OWNER, command, action="resumeItem")["state"] == "queued"
+    with pytest.raises(WorkspaceConflictError):
+        post(s, OWNER, command, action="resumeItem")
+    execution.cycle(s)
+    execution.cycle(s)
+    assert effects(lab) == (0 if again else 1)

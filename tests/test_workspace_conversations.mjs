@@ -1900,7 +1900,8 @@ test("native action items render submit/continue/restore/detail buttons, link it
   f.approvals.push(true, true);
   await taskButton(f, "提交已授权事项").events.click();
   await taskButton(f, "恢复原任务").events.click();
-  assert.deepEqual(f.sends.map(s => s[0]), ["继续原任务 AB000001", "恢复原任务 CD000002"]);
+  assert.deepEqual(f.posts.filter(p => p.action === "resumeItem").map(p => p.actionId), ["a-submit"]);
+  assert.deepEqual(f.sends.map(s => s[0]), ["恢复原任务 CD000002"]);
   assert.equal(f.sends[0][8].focus, 1);
   assert.equal(linkedTask(f.state.conversation, "task-submit")?.taskId, "task-submit");
   assert.equal(linkedTask(f.state.conversation, "task-restore")?.taskId, "task-restore");
@@ -2040,9 +2041,9 @@ test("autoContinue requires the presented completion revision, " + phase, async 
   assert.equal(f.sends[0][8].viewId, phase === "repaint" ? "repainted-v3" : "signed-v3");
 });
 
-async function cancelFixture() {
+async function cancelFixture(overrides = {}) {
   const item = {actionId:"cancel-task", kind:"cancellation", position:0, proof:"p1", revision:1,
-    expires:Date.now()/1000 + 120, state:"waiting", task:{title:"待核对", canCancel:true}};
+    expires:Date.now()/1000 + 120, state:"waiting", task:{title:"待核对", canCancel:true}, ...overrides};
   const data = {...active, messages:[{...active.messages[1], items:[item]}],
     context:{viewProtocol:2, window:0, viewId:"view-1", seen:[[1,"v1"]], items:[[1,item.actionId,0,1,item.proof]]}};
   const f = await fixture(data);
@@ -2055,6 +2056,22 @@ async function cancelFixture() {
   f.ui.render();
   return f;
 }
+
+test("blocked submission uses the rendered item after a second explicit click", async () => {
+  const f = await cancelFixture({kind:"card", state:"completed", task:{title:"已核对", taskId:"original",
+    code:"A1B2C3D4", status:"active", card:{action:"submit", label:"已授权，尚未提交"}}});
+  f.approvals.push(false, true);
+  f.decide = () => ({state:"queued"});
+  const submit = taskButton(f, "提交已授权事项");
+  await submit.events.click();
+  assert.equal(f.posts.filter(p => p.action === "resumeItem").length, 0);
+  await submit.events.click();
+  const calls = f.posts.filter(p => p.action === "resumeItem");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].proof, "p1");
+  assert.ok(calls[0].context.page);
+  assert.deepEqual([...f.writes(), ...f.sends], []);
+});
 
 for (const read of ["same", "failed-then-renewed"])
 test("cancelItem conflict replaces disabled controls only after refresh, never replays the decision: " + read, async () => {

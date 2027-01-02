@@ -36,6 +36,10 @@ class BusinessWatchError(RuntimeError):
         self.code, self.message, self.status = code, message, status
 
 
+class WatchRecipientUnavailable(BusinessWatchError):
+    """The initial recipient check failed before observing OA or editing a watch."""
+
+
 class BusinessWatchConflict(BusinessWatchError):
     def __init__(self):
         super().__init__("BUSINESS_WATCH_VERSION_CONFLICT", "关注已更新，请刷新后重试。", status=409)

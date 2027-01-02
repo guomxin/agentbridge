@@ -265,8 +265,7 @@ def test_recipient_rebind_invalidates_turn_choice(watcher, tmp_path, monkeypatch
     with lab.service.tasks._connect() as db:
         db.execute("UPDATE client_endpoints SET token_id=? WHERE endpoint_id=?",
                    (replacement["token_id"], selected["openclaw"]))
-    with pytest.raises(ValueError):
-        lab.authorized(watches.CREATE, rowRef=lab.ref, proposal=prefs)
+    assert lab.authorized(watches.CREATE, rowRef=lab.ref, proposal=prefs)["status"] == "stale"
     assert not lab.watches.list(OWNER)["items"]
     lab.observe.assert_not_called()
 
@@ -322,6 +321,8 @@ def test_even_ordered_trial_requires_independent_authorization(editor, prompt, m
     from tests.test_native_authoring import seed
     monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(editor.rule, autonomy=True)]))
     target = seed(editor)
+    monkeypatch.setattr(editor.service.skill_authoring.workbench, "_bound_completion",
+                        lambda *_: pytest.fail("rejected evaluation must never execute"))
     editor.open(prompt)
     args = dict(**target, cases=[dict(profile="use", prompt="合成数据", contains=["合成汇总"])])
     pending, = editor.call((author.EVALUATE, args))

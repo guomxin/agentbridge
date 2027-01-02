@@ -295,7 +295,13 @@ class BusinessWatchService:
         if type(interval) is not int or not 900 <= interval <= 86400:
             raise BusinessWatchError('WATCH_ARGUMENTS_INVALID','检查间隔需要为15分钟至24小时。')
         endpoints = body.get('endpoint_ids',[])
-        recipients = self._endpoints(subject,endpoints,body.get('recipient_choices'))
+        try:
+            recipients = self._endpoints(subject,endpoints,body.get('recipient_choices'))
+        except BusinessWatchError as exc:
+            from .business_watches import WatchRecipientUnavailable
+            if exc.code != "WATCH_ENDPOINT_DENIED":
+                raise
+            raise WatchRecipientUnavailable(exc.code, exc.message, status=exc.status) from exc
         rules = body.get('event_types',['nodes','handlers','ended'])
         if (not isinstance(rules,list) or not rules or any(not isinstance(x,str) for x in rules)
             or len(rules)!=len(set(rules)) or set(rules)-{'nodes','handlers','ended'}):

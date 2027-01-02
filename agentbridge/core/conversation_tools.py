@@ -1180,7 +1180,8 @@ def _advance(db, service, state, claim, outputs):
                                   for c, o in zip(claim.calls, outputs, strict=True)):
                 state["cycleCount"] = 0
     visible = catalog.visible(state)
-    view["tools"] = [t for t in view["tools"] if t["name"] in visible]
+    view["tools"] = [visible[t["name"]] if t["name"] == "agentbridge_business_watch_create" else t
+                     for t in view["tools"] if t["name"] in visible]
     previous = {t["name"] for t in view["tools"]}
     keys = [key for i, c in enumerate(claim.calls) if c["key"] == "describe"
             and i not in (claim.errors or {}) for key in c["args"]["keys"] if key in visible]

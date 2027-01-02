@@ -108,6 +108,28 @@ def authority(db, task):
     return routes[endpoint]["credential"]
 
 
+def retry_item(db, service, subject, body):
+    """Only an authenticated click on the current, unclaimed authorization can requeue it."""
+    from . import conversation_web_items
+    from .conversation_tasks import _JOIN, _check
+
+    item = conversation_web_items.verify(db, service, subject, body)
+    task = db.execute(_JOIN + """ WHERE b.task_id=? AND b.subject=? AND b.conversation=?
+        AND t.status IN ('waiting_user','active','running')""", (item["task_id"], subject, body["conversationId"])).fetchone()
+    if not task:
+        conv.changed()
+    try:
+        authority(db, task)
+        _check(db, service, task)
+    except PermissionError:
+        conv.changed()
+    if not db.execute("""UPDATE conversation_resumptions SET state='queued'
+            WHERE task_id=? AND interaction=? AND state='blocked'""",
+            (item["task_id"], task["current_interaction_id"])).rowcount:
+        conv.changed()
+    return {"state": "queued"}
+
+
 def execute(service, tid, iid):
     from .conversation_resume import _original, _perform, _validate
     from .conversation_tasks import _JOIN, _require

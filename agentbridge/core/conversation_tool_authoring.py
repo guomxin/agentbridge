@@ -262,6 +262,12 @@ def preflight(service, subject, credential, row, state, key, args):
         if key == EVALUATE and any("feedback_id" in c for c in args["cases"]):
             with closing(service.skill_authoring.store.connect()) as db:
                 evaluations.check_links(db, subject, state, args["draft_id"], args["cases"])
+        if key in (SAMPLE, EVALUATE):
+            if not callable(service.skill_authoring.workbench._bound_completion):
+                raise PermissionError
+            profiles = draft["bundle"]["manifest"]["profiles"]
+            if any(case["profile"] not in profiles for case in (args["cases"] if key == EVALUATE else [args])):
+                raise ValueError
         if key == SUBMIT:
             choices.audience(service, subject, state, args)
             modes = list(draft["bundle"]["manifest"]["profiles"])

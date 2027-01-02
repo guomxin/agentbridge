@@ -103,6 +103,19 @@ def check_logs(service, host, verify, rows, source_day, log_date):
         raise PermissionError
 
 
+def _release_unplanned(service, subject, task_id, key):
+    """Free only this attempt's empty reservation. Never retry an existing plan."""
+    from agentbridge.core.task_expiry import only_created_sql
+    with store_transaction(service.tasks, None) as db:
+        if db.execute(f"""UPDATE agent_tasks SET host_task_key=host_task_key || ':failed:' || task_id
+                WHERE task_id=? AND user_subject=? AND host_task_key=? AND status='active'
+                AND {only_created_sql('agent_tasks')}
+                AND NOT EXISTS (SELECT 1 FROM task_plans WHERE parent_task_id=agent_tasks.task_id)""",
+                (task_id, subject, key)).rowcount:
+            service.tasks.fail_task(task_id=task_id, user_subject=subject, connection=db,
+                error_code="DAILY_PLAN_NOT_CREATED", message="日志计划未建立，请重新核对后准备。")
+
+
 def prepare_card(service, verify, host, report, refs, draft, snapshot, expires, *, telegram, log_date=None):
     subject, day = host["user_subject"], log_date or report["date"]
     rows = selected_rows(report, refs)
@@ -128,12 +141,19 @@ def prepare_card(service, verify, host, report, refs, draft, snapshot, expires, 
             lease = service.host_contract.acquire_coordinator_lease(user_subject=subject, task_id=task_id,
                 host_instance_id=registration["hostInstanceId"], agent_host=host["host_type"], connection=db)
         if not reused:
-            service.prepare_task_plan(user_subject=subject, task_id=task_id,
-                proposal=_proposal(report["date"], rows, draft, day),
-                granted_scopes=identity["scopes"], authority_identity=identity, proposal_source="central_planner",
-                idempotency_key=key, coordinator_lease_version=lease["version"])
+            try:
+                service.prepare_task_plan(user_subject=subject, task_id=task_id,
+                    proposal=_proposal(report["date"], rows, draft, day),
+                    granted_scopes=identity["scopes"], authority_identity=identity, proposal_source="central_planner",
+                    idempotency_key=key, coordinator_lease_version=lease["version"])
+            except Exception:
+                _release_unplanned(service, subject, task_id, key)
+                raise
     else:
         task_id = prior[0]
+        with service.tasks._connect() as db:
+            if not db.execute("SELECT 1 FROM task_plans WHERE parent_task_id=?", (task_id,)).fetchone():
+                raise WorkspaceConflictError("尚未核实日志计划，请刷新汇总后核对。")
     verify()
     service.require_task_result_access(user_subject=subject, task_id=task_id)
     if not telegram:

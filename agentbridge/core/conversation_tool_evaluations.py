@@ -161,14 +161,18 @@ def _check_job(db, owner, job, state, binding, key, args):
             or payload.get("model_route") != binding or payload.get("automatic")
             or job["kind"] not in ("evaluation", "generation")):
         raise PermissionError
+    clearing = key == REGRESSION and args["job_id"] is None
     if payload["draft_id"] is not None:
-        draft = db.execute("SELECT state FROM skill_drafts WHERE draft_id=? AND owner_subject=? AND revision=?",
-                           (payload["draft_id"], owner, payload["revision"])).fetchone()
-        if not draft or draft[0] == "archived":
+        draft = db.execute("SELECT state,revision FROM skill_drafts WHERE draft_id=? AND owner_subject=?",
+                           (payload["draft_id"], owner)).fetchone()
+        # Cancel and clear operate on the pinned job, never on a new draft.
+        if (not draft or draft[0] == "archived" or payload["revision"] > draft[1]
+                or (key != CANCEL and not clearing and payload["revision"] != draft[1])):
             raise PermissionError
     if key == REGRESSION:
         if (job["kind"] != "evaluation" or job["state"] != "succeeded"
-                or payload["draft_id"] != args["draft_id"] or payload["revision"] != args["expected_revision"]):
+                or payload["draft_id"] != args["draft_id"]
+                or (not clearing and payload["revision"] != args["expected_revision"])):
             raise PermissionError
     elif key == CANCEL:
         if job["state"] not in ("queued", "running"):

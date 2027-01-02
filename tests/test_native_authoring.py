@@ -101,6 +101,8 @@ def test_numbered_trial_still_requires_management(client, monkeypatch):
 @pytest.mark.parametrize("suffix", ["第 2 修订", "第 2 版", "第二版", "修订号 2", "第 1 修订和第 2 修订",
                                     "并修订", "并修订1处说明"])
 def test_sample_never_substitutes_a_different_revision_or_edits(client, monkeypatch, suffix):
+    monkeypatch.setattr(client.service.skill_authoring.workbench, "_bound_completion",
+                        lambda *_: pytest.fail("rejected sample must not run"))
     monkeypatch.setenv(catalog.ROUTES, json.dumps([dict(client.rule, autonomy=True)]))
     mine = seed(client)
     client.open("请试用助手草稿“汇总演练”" + suffix)
@@ -392,3 +394,34 @@ def test_host_chooses_method_version_and_log_followup_without_old_dispatch(clien
         assert method["content"] and method["version"] == entry["version"]
         client.finish("已参考助手说明，未查询日志。")
     assert not client.rows("SELECT * FROM operations")
+
+
+@pytest.mark.parametrize("key", [drafts.EVALUATE, drafts.SAMPLE])
+@pytest.mark.parametrize("fault", ["executor", "profile"])
+def test_invalid_trial_never_requests_confirmation(client, monkeypatch, key, fault):
+    mine = seed(client)
+    bench = client.service.skill_authoring.workbench
+    monkeypatch.setattr(bench, "_bound_completion", None if fault == "executor" else pytest.fail)
+    profile = "other" if fault == "profile" else "use"
+    client.open("请试用助手草稿“汇总演练”" if key == drafts.SAMPLE else "请评测助手草稿“汇总演练”")
+    case = dict(profile=profile, prompt="合成演练")
+    args = case if key == drafts.SAMPLE else dict(cases=[dict(case, contains=["合计"])])
+    client.check()
+    step = client.op("toolStep", **client.batch((key, dict(**mine, **args))))
+    assert not client.rows("SELECT 1 FROM conversation_actions")
+    assert not client.rows("SELECT 1 FROM skill_jobs")
+    assert not client.service.skill_authoring.get(OWNER, mine["draft_id"])["tests"]
+    if step["mode"] != "stop":
+        result = json.loads(step["toolSession"]["groups"][-1]["results"][0]["content"])
+        assert not result["executed"] and result["status"] in ("invalid_arguments", "unavailable", "rejected")
+
+
+def test_line_ending_only_diff_is_safe_but_empty_general_text_is_not():
+    from agentbridge.core.skill_quality import bundle_diff
+    def version(text):
+        return dict(manifest={}, resources={"references/a.md": text})
+    diff, = bundle_diff(version("甲\r\n乙"), version("甲\n乙"))
+    assert "换行" in diff["diff"]
+    drafts._safe(diff)
+    with pytest.raises(ValueError):
+        drafts._safe("")

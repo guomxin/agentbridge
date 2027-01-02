@@ -190,7 +190,16 @@ def _check(db, service, task, *, dispatch=False):
     subject, tid = task["subject"], task["task_id"]
     _require(service)
     from .conversation_task_scope import renewed_decision
-    renewed = dispatch and renewed_decision(db, subject, tid, task["current_interaction_id"])
+    iid = task["current_interaction_id"]
+    # A blocked handoff has no execution claim. Projection and explicit resume
+    # may use only the same renewed owner decision as the dispatcher.
+    blocked = (not dispatch and iid and task["kind"] in ("controlled", "single", "batch")
+               and db.execute("""SELECT 1 FROM conversation_resumptions
+                   WHERE task_id=? AND interaction=? AND state='blocked'""", (tid, iid)).fetchone())
+    renewed = (dispatch or blocked) and renewed_decision(db, subject, tid, iid)
+    if renewed and blocked:
+        from .conversation_execution import authority
+        authority(db, task)
     if task["kind"] == "controlled":
         from .conversation_task_import import check, _check_grants
         if renewed:

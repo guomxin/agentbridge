@@ -144,7 +144,9 @@ def _shown(case, **limits):
 
 def _propose(case, ref):
     lab, client = case.lab, case.client
-    result, = client.call((CREATE, dict(displayPosition=2, proposal=PROPOSAL)))
+    fields = next(t["parameters"]["properties"] for t in client.reply["toolSession"]["tools"] if t["name"] == CREATE)
+    selection = dict(rowRef=ref) if "rowRef" in fields else {}
+    result, = client.call((CREATE, dict(displayPosition=2, proposal=PROPOSAL, **selection)))
     assert result["status"] == "confirmation_required" and not result["executed"]
     client.finish("已拟好持续检查方案，请核对。")
     (item, body), = present(lab.service, OWNER)
@@ -591,3 +593,33 @@ def test_watch_defaults_preserve_the_displayed_target_and_confirmation(history, 
 def test_creation_defaults_do_not_allow_invalid_settings_or_empty_updates(key, args):
     with pytest.raises(ValueError):
         watches.validate(key, args)
+
+
+@pytest.mark.parametrize("choice", ["ambiguous", "mixed", "fresh", "prior"])
+def test_requery_requires_matching_source_before_proposal(history, choice):
+    _display(history)
+    c = history.client
+    old = _shown(history)
+    history.collection = "done"
+    fresh, = c.call((HISTORY, dict(collection="done", temporal=dict(kind="previous_calendar_month"))))
+    new = fresh["result"]["items"][0]["rowRef"]
+    arg = dict(ambiguous=dict(displayPosition=1), mixed=dict(displayPosition=1, rowRef=new),
+               fresh=dict(rowRef=new), prior=dict(rowRef=old[1], displayPosition=1))[choice]
+    result, = c.call((CREATE, dict(**arg, proposal={})))
+    if choice in ("ambiguous", "mixed"):
+        assert result["status"] == "invalid_arguments" and not result["executed"]
+        assert not c.rows("SELECT 1 FROM conversation_actions")
+        return
+    assert result["status"] == "confirmation_required"
+    c.finish("核对来源和对象。")
+    (item, body), = present(history.lab.service, OWNER)
+    summary = item["summary"]
+    if choice == "fresh":
+        assert "本轮" in summary and "另一份申请" in summary and "范围：done" in summary
+    else:
+        assert "原清单序号：1" in summary and "2026-11-02" in summary and "范围：sent" in summary
+    assert new not in summary and old[1] not in summary
+    history.lab.observe.assert_not_called()
+    assert post(history.lab.service, OWNER, body, decision="confirm")["state"] == "completed"
+    assert history.lab.observe.call_args.args[1]["affair_id"] == ("1003" if choice == "fresh" else "1002")
+    history.lab.observe.assert_called_once()

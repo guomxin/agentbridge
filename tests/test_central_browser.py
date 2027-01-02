@@ -20,6 +20,22 @@ from agentbridge.browser.read_budget import ReadBudgetExceeded, read_deadline_sc
 
 
 class CentralBrowserTests(unittest.TestCase):
+    def test_start_deadline_closes_context_even_when_controller_stop_fails(self):
+        with TemporaryDirectory() as directory:
+            ctrl = FakePlaywrightController()
+            def worker():
+                return CentralBrowserWorker(profile_path=Path(directory), allowed_origins={"https://test.example"},
+                                            headless=True, playwright_starter=lambda: ctrl)
+            first = worker()
+            with patch("agentbridge.browser.central.check_read_deadline",
+                       side_effect=[None, None, ReadBudgetExceeded()]), patch.object(
+                       ctrl, "stop", side_effect=RuntimeError("stop failed")):
+                with self.assertRaises(ReadBudgetExceeded):
+                    first.start()
+            self.assertTrue(ctrl.context.closed)
+            self.assertFalse(first._lease.acquired)
+            worker().start().close()
+
     def test_attached_worker_accepts_only_loopback_cdp_and_captures_cookies(self):
         controller = FakePlaywrightController()
         controller.context.cookie_jar = [

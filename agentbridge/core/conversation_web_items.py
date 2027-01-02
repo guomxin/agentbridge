@@ -170,6 +170,9 @@ def verify(db, service, subject, body):
             conv.changed()
         if body.get("notifyOrigin") and turn["channel"] != "telegram":
             conv.changed()
+    elif op == "resumeItem":
+        if a["kind"] != "card" or not a["task_id"]:
+            conv.changed()
     elif op in ("openCard", "cancelItem"):
         task = context._task_version(db, a["task_id"])
         if not task or not task[0] or task[0] != a["interaction_id"] or a["state"] != "waiting":

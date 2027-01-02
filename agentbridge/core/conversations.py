@@ -872,6 +872,9 @@ def _workspace(store,account,body,*,service=None):
         if isinstance(body, dict) and body.get("action") == "taskFocus":
             from . import conversation_task_focus
             return conversation_task_focus.workspace(db,subject,routes,body,service)
+        if isinstance(body, dict) and body.get("action") == "resumeItem" and unified and service:
+            from . import conversation_execution
+            return conversation_execution.retry_item(db, service, subject, body)
         if isinstance(body, dict) and body.get("action") in ("taskCancel", "cancelItem"):
             from . import conversation_task_cancellation
             return conversation_task_cancellation.decide(db,subject,routes,body,service)

@@ -283,3 +283,42 @@ def test_multiple_drafts_pending_cases_keep_separate_proofs(client, monkeypatch)
     assert result["result"]["draft_id"] == first["draft_id"]
     client.open("复核另一份")
     assert pending(client, second)["expected_version"] == 0
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_manage_prior_revision_job_after_draft_edit(client, monkeypatch, cancel):
+    from tests.test_native_authoring import PROPOSAL
+    mine = seed(client)
+    author = client.service.skill_authoring
+    bench = author.workbench
+    def complete(*args):
+        return {"execution": "tool_free_completion", "text": "合计三。"}
+
+    monkeypatch.setattr(bench, "_bound_completion", complete)
+    client.open("请评测助手草稿“汇总演练”")
+    result = confirm(client, (drafts.EVALUATE, dict(**mine, cases=[dict(profile="use", prompt="合成输入", contains=["合计"])])))
+    jid = result["result"]["job_id"]
+    if not cancel:
+        for _ in range(8):
+            if not bench.run_once(None, bound_completion=complete):
+                break
+        client.open("请设置助手草稿“汇总演练”的回归基线 " + jid)
+        pending(client, mine)
+        job(client, jid)
+        confirm(client, (tools.REGRESSION, dict(**mine, job_id=jid)))
+    author.save(OWNER, **mine, proposal=dict(PROPOSAL, instructions="修订后步骤"), request_key="fixture:revision2")
+    client.open("请取消助手后台任务 " + jid if cancel else "请清除助手草稿“汇总演练”的回归基线")
+    current = dict(mine, expected_revision=2)
+    if not cancel:
+        assert pending(client, current)["regression_job_id"] == jid
+    job(client, jid)
+    call = (tools.CANCEL, dict(job_id=jid)) if cancel else (tools.REGRESSION, dict(**current, job_id=None))
+    confirm(client, call)
+    if cancel:
+        assert bench.jobs(OWNER, jid)["state"] == "canceled"
+    else:
+        assert not bench.regression(OWNER, mine["draft_id"])
+        client.open("请设置助手草稿“汇总演练”的回归基线 " + jid)
+        pending(client, current)
+        job(client, jid)
+        denied(client, tools.REGRESSION, dict(**current, job_id=jid))

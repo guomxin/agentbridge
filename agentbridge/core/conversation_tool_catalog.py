@@ -702,7 +702,7 @@ def visible(state):
         result = {k: t for k, t in result.items() if _available(k, limits)}
     if watches.CREATE in result and (positions := state.get("private", {}).get("watchPositions")):
         result = result.copy()
-        result[watches.CREATE] = watches.positioned(result[watches.CREATE], positions)
+        result[watches.CREATE] = watches.positioned(result[watches.CREATE], positions, requery=watches.requery(state))
     if state.get("route", {}).get("autonomy") and not enabled(state):
         # Media and legacy continuation calls have exact argument contracts.
         # Leave the sealed, revision-bound catalog untouched.

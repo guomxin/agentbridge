@@ -95,3 +95,29 @@ def test_source_changed_inside_plan_does_not_prepare_a_card(workspace, monkeypat
     with service.tasks._connect() as db:
         assert not db.execute("SELECT 1 FROM field_submissions").fetchone()
         assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_prepare_interruption_only_releases_unplanned_task(workspace, monkeypatch, planned):
+    svc, account, *_ = workspace
+    app, selected = _ready(workspace)
+    assert workspace_daily_work(app, account, selected)["canPrepare"]
+    prepare = svc.prepare_task_plan
+
+    def interrupt(**kwargs):
+        if planned:
+            prepare(**kwargs)
+        raise TimeoutError
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "prepare_task_plan", interrupt)
+        with pytest.raises(TimeoutError):
+            workspace_daily_work(app, account, selected, prepare=True)
+    assert workspace_daily_work(app, account, selected)["canPrepare"] is not planned
+    receipt = workspace_daily_work(app, account, selected, prepare=True)
+    assert workspace_daily_work(app, account, selected, prepare=True) == receipt
+    with svc.tasks._connect() as db:
+        assert db.execute("SELECT count(*) FROM task_plans").fetchone()[0] == 1
+        assert db.execute("SELECT parent_task_id FROM task_plans").fetchone()[0] == receipt["taskId"]
+        assert db.execute("SELECT count(*) FROM field_submissions").fetchone()[0] == 1
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()

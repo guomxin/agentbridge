@@ -28,7 +28,7 @@ def independent(call):
 
 
 def _invalid(state, call):
-    spec = state["index"][call["key"]]["parameters"]
+    spec = catalog.visible(state).get(call["key"], state["index"][call["key"]])["parameters"]
     args = call["args"]
     fields = spec.get("properties", {})
     missing = set(spec.get("required", ())) - args.keys()

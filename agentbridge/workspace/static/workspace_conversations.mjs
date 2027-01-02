@@ -640,7 +640,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
       }
       async function decide(decision) {
         if (!current() || state.activeStreams.size || decisionLocks.has(lock) || choices.some(b => b.disabled)) return;
-        if (kind === "card" && !confirm("确认取消「" + task.title + " · " + task.code + "」？本卡将失效，无法恢复。不会提交业务。")) return;
+        const retry = decision === "retry";
+        if (retry && !confirm("确认提交「" + task.title + " · " + task.code + "」中已授权的当前事项？")) return;
+        if (!retry && kind === "card" && !confirm("确认取消「" + task.title + " · " + task.code + "」？本卡将失效，无法恢复。不会提交业务。")) return;
         choices.forEach(b => { b.disabled = true; });
         const scope = getScope();
         const epoch = selected()?.epoch;
@@ -675,7 +677,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
         let submitted = false;
         if (!manual && !recovered) try {
           decisionLocks.add(lock);
-          const action = kind === "confirm" ? "decideAction" : "cancelItem";
+          const action = retry ? "resumeItem" : kind === "confirm" ? "decideAction" : "cancelItem";
           const read = item.oaRead && decision === "confirm";
           const viewId = state.conversation.context?.viewId;
           const fields = await control.fields();
@@ -687,7 +689,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
                 ref[2] === position && ref[3] === revision && ref[4] === proof)) throw new Error("Stale decision");
           submitted = true;
           const response = await api(path, {method:"POST", scope, csrf:true, timeoutMs:read ? 90000 : 60000,
-            body:{action, decision, ...fields, ...(read ? {resumeAnswer:true} : {}),
+            body:{action, ...(retry ? {} : {decision}), ...fields, ...(read ? {resumeAnswer:true} : {}),
               ...(read && notifyOrigin ? {notifyOrigin:true} : {})}});
           if (scope.current() && response?.state === "unknown")
             toast("结果未知，请先核验原业务状态，勿重复操作。",true);
@@ -771,8 +773,11 @@ export function createConversations({document, $, state, api, getScope, reload, 
         }
       }
       if (validTaskRef(task)) {
-        if (resumable(task.status) && card?.action === "submit")
-          button("提交已授权事项", b => taskAction(task.taskId, b, "继续原任务", task), true);
+        if (!expired && kind === "card" && resumable(task.status) && card?.action === "submit") {
+          const submit = button("提交已授权事项", () => decide("retry"), true);
+          choices.push(submit);
+          if (decisionLocks.has(lock)) submit.disabled = true;
+        }
         else if (resumable(task.status) && card?.action === "continue")
           button("继续原任务", b => taskAction(task.taskId, b, "继续原任务", task));
         if (task.status === "expired" && task.canRestore === true)

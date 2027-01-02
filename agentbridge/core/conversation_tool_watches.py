@@ -2,7 +2,7 @@
 import time
 
 from . import conversation_tool_oa as oa
-from .business_watches import BusinessWatchError, WATCH_STATES
+from .business_watches import BusinessWatchError, WatchRecipientUnavailable, WATCH_STATES
 from .conversation_tasks import _authorize
 from .conversation_tool_catalog import _tool, digest
 from .conversation_tool_oa_results import _issue, _project, _strings, _workflow_row, resolve
@@ -86,14 +86,20 @@ def limited(tool, limits):
                 parameters=dict(spec, properties=fields))
 
 
-def positioned(tool, positions=None):
+def positioned(tool, positions=None, *, requery=False):
     """Use only the original delivered list for a positional watch proposal."""
     spec = tool["parameters"]
     fields = dict(spec["properties"])
-    del fields["rowRef"]
+    if not requery:
+        del fields["rowRef"]
     fields["displayPosition"] = dict(type="integer", minimum=1)
     if positions is not None:
         fields["displayPosition"]["enum"] = sorted(map(int, positions))
+    if requery:
+        return dict(tool, description=tool["description"] +
+                    " 新查历史用本轮对应行 rowRef，不传序号。选原实收清单时同时传原 rowRef 和原 displayPosition。"
+                    "来源不清时请先展示并请本人选择。",
+                    parameters=dict(spec, properties=fields))
     required = ["displayPosition" if k == "rowRef" else k for k in spec["required"]]
     note = " 默认设置用 preview={}。" if "preview" in required else ""
     return dict(tool, description=tool["description"] + " 用 displayPosition 直接引用原实收清单，无需重查。详情读取顺序不改变序号。" + note,
@@ -105,7 +111,7 @@ def validate(key, args):
         raise PermissionError
     tool = next(t for t in _tools(True, True) if t["name"] == key)
     if key == CREATE and "displayPosition" in args:
-        tool = positioned(tool)
+        tool = positioned(tool, requery="rowRef" in args)
     oa._validate(args, tool["parameters"])
     if (("preview" in args and "proposal" in args)
             or args.get("action") in ("stop", "pause") and "proposal" in args
@@ -123,6 +129,12 @@ def _resume(state):
     return state["private"].get("resume", {}).get("oa", {})
 
 
+def requery(state):
+    private = state["private"]
+    return bool(private.get("watchRequery") and not private.get("watchSummaries")
+                and "watchPreviewRows" not in private)
+
+
 def target(state, args):
     rows = _resume(state).get("rows", {})
     positions = state["private"].get("watchPositions")
@@ -134,9 +146,17 @@ def target(state, args):
                 or state["private"].get("resumeExpiry", 0) <= time.time()):
             raise PermissionError
         rows = state["private"]["watchPreviewRows"]
-    if positions is not None:
+    ref = args.get("rowRef")
+    fresh = state["private"].get("watchHistoryRows", {})
+    if ref in fresh and (not positions or requery(state)):
+        if "displayPosition" in args or state.get("limits", {}).get("noFetch"):
+            raise ValueError
+        item = state["private"]["oa"].get(ref)
+        if not item or item.get("collection") != fresh[ref]:
+            raise PermissionError
+    elif positions is not None:
         rank = args.get("displayPosition")
-        if type(rank) is not int or "rowRef" in args:
+        if type(rank) is not int or (ref != positions.get(str(rank)) if requery(state) else ref is not None):
             raise ValueError
         item = rows.get(positions.get(str(rank)))
         if not item or item.get("displayPosition") != rank:
@@ -167,7 +187,7 @@ def preflight(service, subject, credential, row, state, key, args):
         if not selected:
             raise PermissionError
         if key == CREATE and (positions := state["private"].get("watchPositions")):
-            selected = positioned(selected, positions)
+            selected = positioned(selected, positions, requery=requery(state))
         oa._validate(args, selected["parameters"])
     _require(service, subject, credential, route)
     if ("preview" in args or "proposal" in args) and not (route.get("autonomy") and route.get("watchCreate")):
@@ -283,6 +303,8 @@ def summary(state, args):
         return dict(args, 关注核对码=_watch_code(_resume(state)["watches"][args["watchRef"]]), proposal=options)
     if "displayPosition" in args:
         return dict(原清单序号=args["displayPosition"], proposal=options)
+    if args.get("rowRef") in state["private"].get("watchHistoryRows", {}):
+        return dict(来源="本轮新查的流程历史", proposal=options)
     return dict(args, proposal=options)
 
 
@@ -327,7 +349,10 @@ def _manage(service, row, state, key, args, source):
         return dict(status="confirmation_required", executed=False)
     options = dict(args.get("proposal", {}))
     if "endpointRefs" in options:
-        options["endpoint_ids"] = _candidate(service, row, state, options)
+        try:
+            options["endpoint_ids"] = _candidate(service, row, state, options)
+        except ValueError:
+            return {"status": "stale", "nextStep": "尚未更改关注，请重新选择本人已绑定的提醒端。"}
         if options["endpoint_ids"]:
             options["recipient_choices"] = {eid: state["private"]["watchEndpointProofs"][eid]
                                             for eid in options["endpoint_ids"]}
@@ -425,6 +450,9 @@ def execute(service, host, credential, row, state, key, args, call_id):
     except BusinessWatchError as exc:
         if exc.code == "WATCH_SESSION_UNAVAILABLE":
             return {"status": "login_required", "nextStep": "登录 OA"}
+        if isinstance(exc, WatchRecipientUnavailable) or (
+                exc.code in ("WATCH_ENDPOINT_DENIED", "BUSINESS_WATCH_ENDPOINT_DENIED") and key == UPDATE):
+            return {"status": "stale", "nextStep": "提醒端已失效，请重新选择本人已绑定的私聊。"}
         if exc.code in ("WATCH_REFERENCE_EXPIRED", "WATCH_REFERENCE_INVALID", "BUSINESS_WATCH_VERSION_CONFLICT",
                         "WATCH_ENDPOINT_CHANGED", "WATCH_AUTHORITY_CHANGED"):
             return {"status": "stale", "nextStep": "请重新查看流程或关注列表后再确认。"}
