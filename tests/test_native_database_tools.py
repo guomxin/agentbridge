@@ -146,6 +146,17 @@ def test_catalog_explains_only_available_method_lookup_without_loading_it(lab):
     assert "methodLookup" not in lab.call(CATALOG, dict(source_id=SID, capability=STATS))["result"]
 
 
+def test_catalog_counts_databases_not_their_individual_capabilities(lab):
+    lab.grant(SCHEMA, DIRECTORY, FREE, STATS, CONTENT, COMMENT, QUERY)
+    lab.state["limits"] = {"previewOnly": True}
+    data = lab.call(CATALOG, {})["result"]
+    assert len(data["sources"][0]["capabilities"]) == 7
+    assert data["database_page"] == {"count": 1, "names": ["合成日志库"]}
+    detail = lab.call(CATALOG, dict(source_id=SID, capability=SCHEMA))["result"]
+    assert "database_page" not in detail
+    assert not lab.sql.queries and not lab.sql.previews
+
+
 def test_catalog_pages_skip_unavailable_sources_and_allow_explicit_selection(lab):
     lab.grant(SCHEMA)
     for index in range(12):
@@ -156,6 +167,12 @@ def test_catalog_pages_skip_unavailable_sources_and_allow_explicit_selection(lab
     assert first["selection_required"] and first["has_more"] and first["next_after_source_id"] == "alpha_10"
     second = lab.call(CATALOG, {"after_source_id": first["next_after_source_id"]})["result"]
     assert not second["has_more"] and [s["source_id"] for s in second["sources"]] == ["alpha_11", SID]
+    assert first["database_page"] == {"count": 10, "names": ["同名"] * 10}
+    assert second["database_page"] == {"count": 2, "names": ["同名", "合成日志库"]}
+    selected = lab.call(CATALOG, {"source_id": SID})["result"]
+    assert selected["database_page"] == {"count": 1, "names": ["合成日志库"]}
+    empty = lab.call(CATALOG, {"after_source_id": SID})["result"]
+    assert empty["database_page"] == {"count": 0, "names": []}
     assert "alpha_02" not in json.dumps(first)
     assert lab.run(SCHEMA, {})["code"] == "DATABASE_SOURCE_SELECTION_REQUIRED"
     lab.state["view"]["prompt"] = "查看数据库结构"

@@ -463,7 +463,8 @@ def start(db, service, claim, history, notes, *, on_history_fit=None, initial_to
                {receipts.scope_domain(receipts.scope_of(pin)) for _, pin in receipts.protected(db, tid)})
     display = claim.message
     if route.get("database"):
-        view["system"] += "\n引用数据库结果时注意来源、筛选和分页范围，不能把样本当全量。禁止在回复中复述原始 SQL。"
+        view["system"] += ("\n数据库目录按 database_page 列本页库名和库数，capabilities 是各库功能。"
+                           "注意来源、筛选和分页范围，不能把样本当全量。禁止在回复中复述原始 SQL。")
         if catalog.statement(claim.message):
             domains.add("database")
             display = "[本轮用户提供的 SQL 已隐藏]"

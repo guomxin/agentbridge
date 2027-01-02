@@ -161,8 +161,13 @@ def _discover(sources, multiple, args):
             properties["include_diagnostics"]["description"] = "可返回字段、组织范围等诊断信息，省略 SQL。"
         return dict(source_id=sid, name=source["name"], capability=item, requires_business_session=False)
     # Bound pages after filtering; never emit a cursor identifying a hidden source.
-    result = dict(sources=[], selection_required=multiple, has_more=False, next_after_source_id=None,
-                  requires_business_session=False)
+    def page(rows):
+        # Count authorized sources, including distinct sources with the same label.
+        directory = dict(count=len(rows), names=[row["name"] for row in rows])
+        return dict(database_page=directory, sources=rows, selection_required=multiple,
+                    has_more=False, next_after_source_id=None, requires_business_session=False)
+
+    result = page([])
     for key in sorted(sources):
         if (sid and key != sid) or key <= args.get("after_source_id", ""):
             continue
@@ -170,11 +175,11 @@ def _discover(sources, multiple, args):
         summary = dict(source_id=key, name=source["name"],
                        capabilities=[dict(name=k, description=v["description"])
                                      for k, v in source["capabilities"].items()])
-        result["sources"].append(summary)
-        if len(result["sources"]) > 10 or response_chars(result) > 11000:
-            result["sources"].pop()
+        candidate = page([*result["sources"], summary])
+        if len(candidate["sources"]) > 10 or response_chars(candidate) > 11000:
             result.update(has_more=True, next_after_source_id=result["sources"][-1]["source_id"])
             break
+        result = candidate
     return result
 
 

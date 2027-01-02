@@ -44,6 +44,7 @@ def test_grouped_list_requests_return_both_results_and_cannot_finish_with_one(
     view, results = _group(op, view, *calls)
     methods, databases = results[::-1] if reverse else results
     source = databases["result"]["sources"][0]["name"]
+    assert databases["result"]["database_page"] == dict(count=1, names=[source])
     assert methods["items"][0]["name"] == names[0] and source == "合成日志库"
     assert "未直接展示" in view["toolSession"]["system"]
     view, _ = _group(op, view, calls[0])
@@ -78,6 +79,7 @@ def test_serial_direct_list_cannot_silently_drop_the_first_directory(
     view, (b,) = _group(op, view, (second, dict(display="list", onlyResult=True)))
     methods, sources = (b, a) if reverse else (a, b)
     assert methods["items"][0]["name"] == names[0]
+    assert sources["result"]["database_page"] == dict(count=1, names=["合成日志库"])
     assert sources["result"]["sources"][0]["name"] == "合成日志库"
     assert "未直接展示" in view["toolSession"]["system"]
     _end(service, endpoint, op, view, names[0] + " / 合成日志库", True)
