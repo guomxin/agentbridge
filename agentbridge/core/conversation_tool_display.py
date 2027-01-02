@@ -74,11 +74,21 @@ OA_COLUMNS = {"title": "标题", "sender": "发起人", "date": "日期", "read"
 FORMAT = {"columns", "groupBy", "fullTitle"}
 
 
+def unformatted_read(key):
+    """Business data without a direct table, including single-call OA reads."""
+    from . import conversation_tool_database as database, conversation_tool_field as field
+    from . import conversation_tool_oa as oa, conversation_tool_yuque as yuque
+    return key not in LAYOUTS and (key in oa._READS or key in field._READS or key in yuque._READS
+                                   or key in (database.EXECUTE, "analyze_results"))
+
+
 def fields(key):
     from . import conversation_tool_proposal as forms, conversation_tool_plans as plans
     from . import conversation_tool_authoring as authoring
     if key in forms.KEYS or key in (plans.PREPARE, plans.SELECTED_PREPARE, authoring.SUBMIT, authoring.evaluations.GENERATE):
         return {"display": dict(type="string", enum=["card"], description="出卡即结束本轮")}
+    if unformatted_read(key):
+        return {"display": dict(type="string", enum=["context"])}
     if key not in LAYOUTS and key != "read_result":
         return {}
     spec = {"display": dict(type="string", enum=["list"], description="固定表格，定制勿传")}
@@ -112,6 +122,10 @@ def arguments(call):
     allowed = fields(key)
     if not allowed or args.get("display") not in allowed["display"]["enum"]:
         raise ValueError
+    if key == "database_execute":
+        from .conversation_tool_database import READS
+        if args.get("capability") not in READS:
+            raise ValueError
     if args["display"] == "card" and args.get("mode", "prepare") != "prepare":
         raise ValueError
     if key == "read_result" or key in HISTORY:
@@ -360,16 +374,22 @@ def remember_table(state, call, output, ref):
     state["private"].setdefault("deliveryTables", {})[_scope_id(call)] = ref
 
 
-def remember_grouped_lists(state, calls):
-    """A single display receipt cannot represent a group of requested tables."""
+def remember_grouped_lists(state, calls, outputs):
+    """A table receipt cannot also deliver a different table or a non-table answer."""
     private = state["private"]
     if private.get("groupedLists"):
         return
+    # Some reads (e.g. a short OA detail) don't need a resultRef. Record
+    # their delivery obligation independently of paging and cache storage.
+    for call, output in zip(calls, outputs, strict=True):
+        if (unformatted_read(call["key"]) and call["args"].get("display") != "context"
+                and output.get("status") == "succeeded"):
+            private["unformattedResult"] = True
     tables = [c for c in calls if (c["key"] in LAYOUTS or c["key"] == "read_result")
               and c["args"].get("display") != "context"]
     if not any(c["args"].get("display") == "list" for c in tables):
         return
-    if len(tables) == 1:
+    if len(tables) == 1 and not private.get("unformattedResult"):
         call, = tables
         pending = private.get("deliveryTables", {})
         if call["key"] == "read_result":
@@ -379,7 +399,7 @@ def remember_grouped_lists(state, calls):
             return
     private["groupedLists"] = True
     state["view"]["system"] += (
-        "\n多份清单未直接展示。请依据前后各项结果自行合答，说明未取得的部分。"
+        "\n多份结果未直接展示。请依据前后各项结果自行合答，说明未取得的部分。"
         "本轮后续 display=list 也只返回数据，勿重复调用来展示单表。")
 
 

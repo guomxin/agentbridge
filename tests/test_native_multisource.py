@@ -303,3 +303,71 @@ def test_analysis_aliases_prevent_prefix_collisions_across_chunks():
     for bad in ("原始", "a.b", "", False):
         with pytest.raises(ValueError):
             analysis.execute(state, dict(args, rightAlias=bad))
+
+
+@pytest.mark.parametrize("endpoint", ["openclaw-web", "openclaw-telegram", "nanobot-web",
+                                      "nanobot-telegram", "pi-web", "pi-telegram"])
+@pytest.mark.parametrize("context", [False, True])
+@pytest.mark.parametrize("reread", [False, True])
+def test_mixed_delivery_keeps_the_schema_unless_explicitly_for_context(
+        shared, monkeypatch, endpoint, context, reread):
+    import sqlite3
+    from contextlib import closing
+    from tests.support.native_display import direct
+    from tests.test_native_database_tools import _Logs
+    from tests.test_native_direct_delivery import _fixtures
+    from tests.test_native_cross_files import _end
+
+    service, start, _ = shared
+    key, _, args, record, markers = _fixtures(service, monkeypatch, "T056")
+    calls = []
+
+    def invoke(**kw):
+        calls.append(kw["capability_name"])
+        return dict(status="succeeded", result=record[1])
+
+    monkeypatch.setattr(service, "invoke", invoke)
+    with closing(sqlite3.connect(":memory:")) as db:
+        monkeypatch.setattr("agentbridge.database.sources.connect", _Logs(db).connect)
+        prompt = "先查合成日志库表结构，再查照明 RTU 告警。" + (
+            "结构只作参考，只列告警。" if context else "表名和告警都要。")
+        op, view = start(endpoint, prompt)
+        query = dict(source_id=SID, capability=SCHEMA, arguments={})
+        if context:
+            query["display"] = "context"
+        view, (first,) = _group(op, view, ("database_execute", query))
+        assert first["status"] == "succeeded" and "work_logs" in str(first["result"])
+        if reread:
+            view, (result,) = _group(op, view, (key, dict(args, display="data")))
+            key, args = "read_result", dict(resultRef=result["resultRef"])
+        if context:
+            answer = direct(SimpleNamespace(service=service), op, view, key, args, shown=endpoint.endswith("-web"))
+            assert "work_logs" not in answer and all(m in answer for m in markers)
+            if endpoint.endswith("-telegram"):
+                assert op("present", answerHash=_hash(answer), messageIds=[125], complete=True,
+                          presentationVersion=2, partCount=1)["allowed"]
+        else:
+            view, (last,) = _group(op, view, (key, dict(args, display="list")))
+            assert all(m in str(last) for m in markers) and "合答" in view["toolSession"]["system"]
+            _end(service, endpoint, op, view, "work_logs / " + "、".join(markers), True)
+        assert calls == [record[0]]
+
+
+@pytest.mark.parametrize("key,args", [
+    ("smartlight_runtime_overview", {}), ("oa_workflow_detail_get", {"rowRef": "a" * 32}),
+    ("yuque_document_read", {"document": "123"}), ("analyze_results", {"aggregate": "count"}),
+])
+def test_non_table_context_is_local_and_success_does_not_depend_on_paging(key, args):
+    from agentbridge.core import conversation_tool_display as display, conversation_tool_scope as scope
+
+    last = dict(key=ALARM, args=dict(display="list"))
+    for context, status in [(True, "succeeded"), (False, "succeeded"), (False, "unavailable")]:
+        state = dict(private={}, view=dict(system=""))
+        first = dict(key=key, args=dict(args, display="context") if context else args)
+        assert scope.adapter_args(first) == args
+        display.remember_grouped_lists(state, [first], [dict(status=status)])
+        display.remember_grouped_lists(state, [last], [dict(status="succeeded")])
+        assert bool(state["private"].get("groupedLists")) == (not context and status == "succeeded")
+    for mode in ("list", "card"):
+        with pytest.raises(ValueError):
+            scope.adapter_args(dict(key=key, args=dict(args, display=mode)))

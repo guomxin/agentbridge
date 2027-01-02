@@ -157,26 +157,18 @@ def _propose(case, ref):
     return body
 
 
-@pytest.mark.parametrize("drift", [None, "grant", "schema", "unknown_description"])
-@pytest.mark.parametrize("revision", ["_previous", "_single_list", "_before_only_result"])
-def test_previously_sealed_watch_rechecks_the_entire_authorized_catalog(history, monkeypatch, drift, revision):
-    from agentbridge.core import conversation_watch_compat as compat
+@pytest.mark.parametrize("drift", [None, "grant", "schema", "unknown_description", "display"])
+def test_previously_sealed_watch_rechecks_the_entire_authorized_catalog(history, monkeypatch, drift):
     definitions = catalog.definitions
 
     def predecessor(*args, **kwargs):
-        tools = getattr(compat, revision)(definitions(*args, **kwargs))
-        if revision == "_before_only_result":
-            assert all("onlyResult" not in t["parameters"]["properties"] for t in tools)
-            return tools
-        if revision == "_single_list":
-            old = next(t for t in tools if t["name"] == HISTORY)
-            assert old["parameters"]["properties"]["display"]["enum"] == ["list"]
-            return tools
-        discovery = next(t for t in tools if t["name"] == "discover")
-        # Match the actual paginated receipt, independently of the projection.
-        assert discovery["description"] == (
-            "遍历本轮授权函数，可按域或关键词筛选。先发现，再用 describe 加载所需函数。保持筛选条件，使用 nextOffset 翻页。"
-        )
+        tools = definitions(*args, **kwargs)
+        assert next(t for t in tools if t["name"] == DETAIL)["parameters"]["properties"]["display"] == {
+            "type": "string", "enum": ["context"]}
+        for t in tools:
+            fields = t["parameters"]["properties"]
+            if fields.get("display", {}).get("enum") == ["context"]:
+                del fields["display"]
         return tools
 
     with monkeypatch.context() as old:
@@ -189,7 +181,10 @@ def test_previously_sealed_watch_rechecks_the_entire_authorized_catalog(history,
         def changed(*a, **kw):
             items = definitions(*a, **kw)
             tool = next(t for t in items if t["name"] == HISTORY)
-            if drift == "schema":
+            if drift == "display":
+                detail = next(t for t in items if t["name"] == DETAIL)
+                detail["parameters"]["properties"]["display"]["enum"].append("other")
+            elif drift == "schema":
                 tool["parameters"]["properties"]["list_only"]["type"] = "string"
             else:
                 tool["description"] += " v2"

@@ -504,7 +504,8 @@ def start(db, service, claim, history, notes, *, on_history_fit=None, initial_to
                                "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。"
                                "复用已有结果。直接用已提供的函数，无需预查业务域或助手。查全量不加筛选。"
                                "缺少所需能力且用户禁止替代时直接说明，不试探其他来源。")
-            view["system"] += "\n先核对本轮全部要求。多份清单每份都用 display=data，取齐后合答。仅作参考用 context。"
+            view["system"] += ("\n先核对本轮全部要求。多份清单每份都用 display=data，另需其他查询结果也要取齐后合答。"
+                               "仅作参考的查询用 display=context，无此选项时省略。")
             if display_tools.CATALOGS <= state["index"].keys():
                 view["system"] += "助手和数据库目录分别查 agentbridge_skill_catalog 和 database_capabilities。"
             if display_tools.CATALOGS & state["index"].keys():
@@ -1120,7 +1121,7 @@ def _advance(db, service, state, claim, outputs):
     if autonomous and not text and not claim.errors:
         text = display_tools.ready_card(db, tid, claim.calls, outputs)
     if autonomous and (len(claim.calls) > 1 or not claim.errors):
-        display_tools.remember_grouped_lists(state, claim.calls)
+        display_tools.remember_grouped_lists(state, claim.calls, outputs)
     if autonomous and not text and not claim.errors:
         delivery_result = display_tools.prepare(state, claim.calls, outputs)
         if delivery_result:
