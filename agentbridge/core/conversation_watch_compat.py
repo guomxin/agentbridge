@@ -71,8 +71,24 @@ _HINTS = {
 }
 
 
-def _previous(tools):
+def _single_list(tools):
+    """Reconstruct only the exact pre-serial display options on existing read tools."""
+    from .conversation_tool_display import DATABASE, LAYOUTS
     projected = deepcopy(tools)
+    for tool in projected:
+        fields = tool["parameters"]["properties"]
+        expected = dict(type="string", enum=["data", "context", "list"])
+        if tool["name"] == "oa_workflow_pending_list":
+            expected["description"] = "固定表格，定制勿传"
+        if tool["name"] in LAYOUTS and fields.get("display") == expected:
+            fields["display"] = (dict(type="string", enum=["data", "list"], description="默认 data 可继续。仅用目录终答选 list。")
+                                 if tool["name"] in {DATABASE, catalog.CATALOG, catalog.DETAIL} else
+                                 dict(type="string", enum=["list"], description="固定表格，定制勿传"))
+    return projected
+
+
+def _previous(tools):
+    projected = _single_list(tools)
     for tool in projected:
         name = tool["name"]
         if name in _HINTS:
@@ -101,4 +117,5 @@ def _previous(tools):
 def matches(service, subject, token, route, tools, revision, key):
     if key not in {watches.CREATE, watches.UPDATE} or not route.get("autonomy"):
         return False
-    return revision == catalog.revision(service, subject, token, route, _previous(tools))
+    return any(revision == catalog.revision(service, subject, token, route, project(tools))
+               for project in (_single_list, _previous))

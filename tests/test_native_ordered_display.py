@@ -57,6 +57,38 @@ def test_grouped_list_requests_return_both_results_and_cannot_finish_with_one(
     assert "原端已展示的目录或计划" not in followup["toolSession"]["system"]
 
 
+@pytest.mark.parametrize("endpoint", ["openclaw-web", "openclaw-telegram", "nanobot-web",
+                                      "nanobot-telegram", "pi-web", "pi-telegram"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_serial_direct_list_cannot_silently_drop_the_first_directory(conversation, monkeypatch, endpoint, reverse):
+    from tests.test_native_direct_delivery import CASES, _fixtures
+    from tests.test_native_cross_files import _end
+    service, start, _ = conversation
+    skill, _, _, _, names = _fixtures(service, monkeypatch, "T101")
+    db = CASES["T108"][0]
+    first, second = (db, skill) if reverse else (skill, db)
+    op, view = start(endpoint, "请分别列出业务助手和数据库")
+    view, (a,) = _group(op, view, (first, {} if reverse else dict(display="data")))
+    view, (b,) = _group(op, view, (second, dict(display="list")))
+    methods, sources = (b, a) if reverse else (a, b)
+    assert methods["items"][0]["name"] == names[0]
+    assert sources["result"]["sources"][0]["name"] == "合成日志库"
+    assert "未直接展示" in view["toolSession"]["system"]
+    _end(service, endpoint, op, view, names[0] + " / 合成日志库", True)
+
+
+def test_intermediate_directory_does_not_prevent_a_single_terminal_list(conversation, monkeypatch):
+    from types import SimpleNamespace
+    from tests.test_native_direct_delivery import CASES, _fixtures
+    service, start, _ = conversation
+    skill, _, _, _, _ = _fixtures(service, monkeypatch, "T101")
+    op, view = start("openclaw-web", "助手目录仅作参考，最终只列出数据库")
+    view, (ref,) = _group(op, view, (skill, {"display": "context"}))
+    assert ref["items"]
+    answer = _direct(SimpleNamespace(service=service), op, view, CASES["T108"][0], {})
+    assert "合成日志库" in answer and "可用业务助手" not in answer
+
+
 def test_grouped_lists_keep_valid_peer_and_refuse_ambiguous_positions(conversation, monkeypatch):
     from tests.test_native_direct_delivery import CASES, _fixtures
     service, start, _ = conversation

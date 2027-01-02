@@ -505,7 +505,7 @@ def start(db, service, claim, history, notes, *, on_history_fit=None, initial_to
                                "缺少所需能力且用户禁止替代时直接说明，不试探其他来源。")
             view["system"] += ("\n用户指定格式、列、措辞、分隔符、附言，或还要比较、筛选、解释、办理时必须省略 display，自行答复。"
                                "限制读取范围不覆盖上述要求。普通清单查询默认传 display=list，直接以固定表格结束本轮并保留可选序号。"
-                               "查库内数据或使用助手方法时，目录只作中间结果，省略 display。"
+                               "多份清单都要交付时用 data，合并答复。仅作中间参考的清单用 context。"
                                "可用 read_result 按原行号 positions 排序后直接展示。"
                                "已展示清单按 displayPosition 定位，复用原引用。仅标已读的授权阅读无需另行确认。")
             if route.get("trustedPrepare") or route.get("planManage") or route.get("authoringManage"):
@@ -1113,6 +1113,8 @@ def _advance(db, service, state, claim, outputs):
         text = progress.pause(db, state, claim, outputs) if state.get("analysis") else None
     if autonomous and not text and not claim.errors:
         text = display_tools.ready_card(db, tid, claim.calls, outputs)
+    if autonomous and (len(claim.calls) > 1 or not claim.errors):
+        display_tools.remember_grouped_lists(state, claim.calls)
     if autonomous and not text and not claim.errors:
         delivery_result = display_tools.prepare(state, claim.calls, outputs)
         if delivery_result:
@@ -1130,7 +1132,6 @@ def _advance(db, service, state, claim, outputs):
                 proof["version"] = list(pair)
             state["private"]["displayReceipt"] = proof
     if autonomous:
-        display_tools.remember_grouped_lists(state, claim.calls)
         from .conversation_quality import record_tool_outcomes
         record_tool_outcomes(db, tid, step, claim.calls, outputs, claim.errors or {},
                              state["private"].get("reused", {}), direct=bool(text))
@@ -1236,6 +1237,7 @@ def _advance(db, service, state, claim, outputs):
         if ref and autonomous:
             if call["key"] != "read_result":
                 resources.register(state, ref, call["key"], step=step, ordinal=i)
+                display_tools.remember_table(state, call, outputs[i], ref)
                 if display_tools.continuation_page(call["args"]):
                     state["resultIndex"][ref]["continuationPage"] = True
                 version = db.execute("""SELECT result_id,version FROM conversation_result_versions

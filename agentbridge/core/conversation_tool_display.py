@@ -76,9 +76,10 @@ def fields(key):
     if key not in LAYOUTS and key != "read_result":
         return {}
     spec = {"display": dict(type="string", enum=["list"], description="固定表格，定制勿传")}
-    if key in {DATABASE, catalog.CATALOG, catalog.DETAIL}:
-        spec["display"] = dict(type="string", enum=["data", "list"], description=(
-            "默认 data 可继续。仅用目录终答选 list。"))
+    if key in LAYOUTS:
+        spec["display"] = dict(type="string", enum=["data", "context", "list"])
+        if key == "oa_workflow_pending_list":
+            spec["display"]["description"] = "固定表格，定制勿传"
     if key == "read_result" or key in HISTORY:
         spec["positions"] = dict(type="array", items=dict(type="integer", minimum=1),
                                  uniqueItems=True, minItems=1, maxItems=100,
@@ -97,7 +98,7 @@ def arguments(call):
     if args["display"] == "card" and args.get("mode", "prepare") != "prepare":
         raise ValueError
     if key == "read_result" or key in HISTORY:
-        if {"offset", "fields"} & args.keys():
+        if {"offset", "fields"} & args.keys() or "positions" in args and args["display"] != "list":
             raise ValueError
         positions = args.get("positions", [])
         if "positions" in args and (not isinstance(positions, list) or not 1 <= len(positions) <= 100
@@ -279,16 +280,43 @@ def _scope(key, result, rows, *, selected=False):
     return " 至 ".join(filter(None, (_cell(dates, k) for k in ("startDate", "endDate"))))
 
 
+def _scope_id(call):
+    from .conversation_tool_scope import adapter_args
+    return catalog.digest([call["key"], adapter_args(call)])
+
+
+def remember_table(state, call, output, ref):
+    """Track successful primary results. Refreshes replace only the same query."""
+    key = call["key"]
+    if key not in LAYOUTS or call["args"].get("display") == "context":
+        return
+    result = output.get("result", output)
+    rows = _rows(key, result)
+    if not isinstance(rows, list) or (key in HISTORY and not rows and result.get("cursorRef")):
+        return
+    state["private"].setdefault("deliveryTables", {})[_scope_id(call)] = ref
+
+
 def remember_grouped_lists(state, calls):
     """A single display receipt cannot represent a group of requested tables."""
-    if len(calls) < 2 or state["private"].get("groupedLists"):
+    private = state["private"]
+    if private.get("groupedLists"):
         return
-    tables = [c for c in calls if c["key"] in LAYOUTS or c["key"] == "read_result"]
-    if len(tables) < 2 or not any(c["args"].get("display") == "list" for c in tables):
+    tables = [c for c in calls if (c["key"] in LAYOUTS or c["key"] == "read_result")
+              and c["args"].get("display") != "context"]
+    if not any(c["args"].get("display") == "list" for c in tables):
         return
-    state["private"]["groupedLists"] = True
+    if len(tables) == 1:
+        call, = tables
+        pending = private.get("deliveryTables", {})
+        if call["key"] == "read_result":
+            if all(ref == call["args"].get("resultRef") for ref in pending.values()):
+                return
+        elif not pending or set(pending) == {_scope_id(call)}:
+            return
+    private["groupedLists"] = True
     state["view"]["system"] += (
-        "\n组合调用的清单未直接展示。请依据各项结果自行合答，说明未取得的部分。"
+        "\n多份清单未直接展示。请依据前后各项结果自行合答，说明未取得的部分。"
         "本轮后续 display=list 也只返回数据，勿重复调用来展示单表。")
 
 
