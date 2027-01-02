@@ -503,9 +503,13 @@ def start(db, service, claim, history, notes, *, on_history_fit=None, initial_to
                                "支持 refresh 的读取默认复用本轮同条件结果，更新时传 true。不要展示内部引用。"
                                "复用已有结果。直接用已提供的函数，无需预查业务域或助手。查全量不加筛选。"
                                "缺少所需能力且用户禁止替代时直接说明，不试探其他来源。")
-            view["system"] += ("\n无法按指定格式展示、自定措辞、分隔符、附言或另需比较、筛选、解释、办理时必须省略 display，自行答复。"
-                               "限制读取范围不覆盖上述要求。普通清单查询默认传 display=list，直接以固定表格结束本轮并保留可选序号。"
-                               "多份清单都要交付时用 data，合并答复。仅作中间参考的清单用 context。"
+            view["system"] += "\n先核对本轮全部要求。多份清单每份都用 display=data，取齐后合答。仅作参考用 context。"
+            if display_tools.CATALOGS <= state["index"].keys():
+                view["system"] += "助手和数据库目录分别查 agentbridge_skill_catalog 和 database_capabilities。"
+            if display_tools.CATALOGS & state["index"].keys():
+                view["system"] += "仅需单份助手或数据库目录且无需其他内容时才传 display=list 和 onlyResult=true 立即终答。"
+            view["system"] += ("无法按指定格式展示、自定措辞、分隔符、附言或另需比较、筛选、解释、办理时省略 display，自行答复。"
+                               "其他单份普通清单查询默认传 display=list，以固定表格终答并保留可选序号。"
                                "排序或 OA 定制表格先取 data，再用 read_result(display=list)，positions 按原行号排序，"
                                "OA 流程用 columns 选列（另加序号）、fullTitle 保留全标题、groupBy 分组。"
                                "已展示清单按 displayPosition 定位，复用原引用。仅标已读的授权阅读无需另行确认。")

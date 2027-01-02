@@ -35,6 +35,7 @@ WORKFLOWS = {
 }
 HISTORY = {"oa_workflow_history_query", "oa_workflow_history_next"}
 DATABASE = "database_capabilities"
+CATALOGS = {catalog.CATALOG, DATABASE}
 PLAN = "agentbridge_task_plan_get"
 DRAFTS = "agentbridge_skill_authoring_list"
 SAMPLES = "agentbridge_skill_authoring_get"
@@ -83,6 +84,8 @@ def fields(key):
     spec = {"display": dict(type="string", enum=["list"], description="固定表格，定制勿传")}
     if key in LAYOUTS:
         spec["display"] = dict(type="string", enum=["data", "context", "list"])
+        if key in CATALOGS:
+            spec["onlyResult"] = dict(type="boolean", description="仅当本轮只要这一份目录，配合 list 立即终答。多份勿传。")
         if key == "oa_workflow_pending_list":
             spec["display"]["description"] = "固定表格，定制勿传"
     if key == "read_result" or key in HISTORY:
@@ -99,6 +102,9 @@ def fields(key):
 def arguments(call):
     args = call["args"]
     key = call["key"]
+    if "onlyResult" in args and (key not in CATALOGS or args.get("display") != "list"
+                                 or type(args["onlyResult"]) is not bool):
+        raise ValueError
     if key == "read_result" and FORMAT & args.keys() and args.get("display") != "list":
         raise ValueError
     if "display" not in args and not ((key == "read_result" or key in HISTORY) and "positions" in args):
@@ -386,6 +392,10 @@ def prepare(state, calls, outputs):
         return
     call, output = calls[0], outputs[0]
     args, key = call["args"], call["key"]
+    # A first lookup cannot tell us whether another directory will follow.
+    # Keep the result available for a combined answer or a local read_result.
+    if key in CATALOGS and args.get("onlyResult") is not True:
+        return
     if output.get("status", "succeeded") != "succeeded" or (key not in HISTORY and continuation_page(args)):
         return
     try:

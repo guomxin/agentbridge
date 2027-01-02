@@ -71,8 +71,20 @@ _HINTS = {
 }
 
 
-def _before_columns(tools):
+def _before_only_result(tools):
+    """Only the optional single-directory declaration changed in this revision."""
+    from .conversation_tool_display import DATABASE
     projected = deepcopy(tools)
+    for tool in projected:
+        if tool["name"] in (catalog.CATALOG, DATABASE):
+            fields = tool["parameters"]["properties"]
+            if fields.get("onlyResult") == dict(type="boolean", description="仅当本轮只要这一份目录，配合 list 立即终答。多份勿传。"):
+                del fields["onlyResult"]
+    return projected
+
+
+def _before_columns(tools):
+    projected = _before_only_result(tools)
     for tool in projected:
         if tool["name"] != "read_result":
             continue
@@ -135,4 +147,4 @@ def matches(service, subject, token, route, tools, revision, key):
     if key not in {watches.CREATE, watches.UPDATE} or not route.get("autonomy"):
         return False
     return any(revision == catalog.revision(service, subject, token, route, project(tools))
-               for project in (_before_columns, _single_list, _previous))
+               for project in (_before_only_result, _before_columns, _single_list, _previous))

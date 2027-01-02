@@ -90,6 +90,8 @@ def _probe(directory, mp, endpoint, case, *, baseline=False, provider_ms=0, tail
     key, prompt, args, record, markers = _fixtures(service, mp, case)
     if not baseline:
         args["display"] = "list"
+        if case in ("T101", "T108"):
+            args["onlyResult"] = True
     timing = {}
     model_calls, business_calls = [], []
 

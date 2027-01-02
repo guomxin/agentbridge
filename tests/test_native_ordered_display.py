@@ -60,7 +60,9 @@ def test_grouped_list_requests_return_both_results_and_cannot_finish_with_one(
 @pytest.mark.parametrize("endpoint", ["openclaw-web", "openclaw-telegram", "nanobot-web",
                                       "nanobot-telegram", "pi-web", "pi-telegram"])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_serial_direct_list_cannot_silently_drop_the_first_directory(conversation, monkeypatch, endpoint, reverse):
+@pytest.mark.parametrize("first_list", [False, True])
+def test_serial_direct_list_cannot_silently_drop_the_first_directory(
+        conversation, monkeypatch, endpoint, reverse, first_list):
     from tests.test_native_direct_delivery import CASES, _fixtures
     from tests.test_native_cross_files import _end
     service, start, _ = conversation
@@ -68,8 +70,12 @@ def test_serial_direct_list_cannot_silently_drop_the_first_directory(conversatio
     db = CASES["T108"][0]
     first, second = (db, skill) if reverse else (skill, db)
     op, view = start(endpoint, "请分别列出业务助手和数据库")
-    view, (a,) = _group(op, view, (first, {} if reverse else dict(display="data")))
-    view, (b,) = _group(op, view, (second, dict(display="list")))
+    # Production OpenClaw selected list on its very first call. A format
+    # preference alone must leave room for the second query on all hosts.
+    first_args = dict(display="list") if first_list else ({} if reverse else dict(display="data"))
+    view, (a,) = _group(op, view, (first, first_args))
+    assert view["mode"] == "continue"
+    view, (b,) = _group(op, view, (second, dict(display="list", onlyResult=True)))
     methods, sources = (b, a) if reverse else (a, b)
     assert methods["items"][0]["name"] == names[0]
     assert sources["result"]["sources"][0]["name"] == "合成日志库"
@@ -85,8 +91,35 @@ def test_intermediate_directory_does_not_prevent_a_single_terminal_list(conversa
     op, view = start("openclaw-web", "助手目录仅作参考，最终只列出数据库")
     view, (ref,) = _group(op, view, (skill, {"display": "context"}))
     assert ref["items"]
-    answer = _direct(SimpleNamespace(service=service), op, view, CASES["T108"][0], {})
+    answer = _direct(SimpleNamespace(service=service), op, view, CASES["T108"][0], {"onlyResult": True})
     assert "合成日志库" in answer and "可用业务助手" not in answer
+
+
+def test_directory_delivery_scope_is_explicit_and_local_only():
+    from agentbridge.core.conversation_tool_scope import adapter_args
+    for key in (display.DATABASE, display.catalog.CATALOG):
+        assert adapter_args(dict(key=key, args=dict(display="list", onlyResult=True))) == {}
+        for args in (dict(onlyResult=True), dict(display="data", onlyResult=True),
+                     dict(display="context", onlyResult=True), dict(display="list", onlyResult=1)):
+            with pytest.raises(ValueError):
+                adapter_args(dict(key=key, args=args))
+    for key in (lists.PENDING, "read_result", display.catalog.DETAIL):
+        with pytest.raises(ValueError):
+            adapter_args(dict(key=key, args=dict(display="list", onlyResult=True)))
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_uncommitted_directory_can_be_presented_after_checking_scope(conversation, monkeypatch, reverse):
+    from types import SimpleNamespace
+    from tests.test_native_direct_delivery import CASES, _fixtures
+    service, start, _ = conversation
+    skill, _, _, _, names = _fixtures(service, monkeypatch, "T101")
+    key = CASES["T108"][0] if reverse else skill
+    op, view = start("openclaw-web", "列一份目录", turn_limits={"previewOnly": True})
+    view, (result,) = _group(op, view, (key, dict(display="list")))
+    assert view["mode"] == "continue"
+    answer = _direct(SimpleNamespace(service=service), op, view, "read_result", dict(resultRef=result["resultRef"]))
+    assert ("合成日志库" if reverse else names[0]) in answer
 
 
 def test_grouped_lists_keep_valid_peer_and_refuse_ambiguous_positions(conversation, monkeypatch):
@@ -226,6 +259,8 @@ def test_local_directory_order_uses_exact_delivery_and_current_permissions(conve
     service, start, _ = conversation
     key, prompt, args, _, _ = _fixtures(service, monkeypatch, case)
     op, opened = start("nanobot-web", prompt)
+    if case in ("T101", "T108"):
+        args["onlyResult"] = True
     _direct(SimpleNamespace(service=service), op, opened, key, args)
     _, next_view = start("pi-web", "查刚才第一个的名字", turn_limits=limits)
     body = next_view["toolSession"]["system"]
@@ -297,7 +332,8 @@ def test_direct_output_never_displays_hidden_or_incomplete_data(case):
 
 def test_terminal_cursor_page_never_claims_full_scope():
     for key, args, result in [
-        ("database_capabilities", dict(after_source_id="one"), dict(sources=[dict(name="合成库")], has_more=False)),
+        ("database_capabilities", dict(after_source_id="one", onlyResult=True),
+         dict(sources=[dict(name="合成库")], has_more=False)),
         ("agentbridge_business_watch_list", dict(cursorRef="previous"), dict(items=[dict(title="合成关注")], hasMore=False)),
     ]:
         assert display.prepare(dict(private={}), [dict(key=key, args=dict(args, display="list"))],

@@ -158,13 +158,16 @@ def _propose(case, ref):
 
 
 @pytest.mark.parametrize("drift", [None, "grant", "schema", "unknown_description"])
-@pytest.mark.parametrize("revision", ["_previous", "_single_list"])
+@pytest.mark.parametrize("revision", ["_previous", "_single_list", "_before_only_result"])
 def test_previously_sealed_watch_rechecks_the_entire_authorized_catalog(history, monkeypatch, drift, revision):
     from agentbridge.core import conversation_watch_compat as compat
     definitions = catalog.definitions
 
     def predecessor(*args, **kwargs):
         tools = getattr(compat, revision)(definitions(*args, **kwargs))
+        if revision == "_before_only_result":
+            assert all("onlyResult" not in t["parameters"]["properties"] for t in tools)
+            return tools
         if revision == "_single_list":
             old = next(t for t in tools if t["name"] == HISTORY)
             assert old["parameters"]["properties"]["display"]["enum"] == ["list"]
