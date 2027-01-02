@@ -123,8 +123,11 @@ def test_m1_folding_keeps_result_ref_and_cycle_guard_stops_oscillation(conversat
     monkeypatch.setattr(service, "invoke", invoke)
     op, view = start_turn("nanobot-web", "查看照明设备状态并分析", capture_open=True)
 
+    initial = {t["name"] for t in view["toolSession"]["tools"]}
+    assert "oa_business_trip_prepare" in initial and "analyze_results" not in initial
     view, (res1,) = _group(op, view, ("smartlight_rtu_status_list", {}))
     assert "resultRef" in res1
+    assert "analyze_results" in {t["name"] for t in view["toolSession"]["tools"]}
     ref1 = res1["resultRef"]
 
     synthetic_view = {

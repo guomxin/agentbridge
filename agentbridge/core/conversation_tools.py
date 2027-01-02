@@ -367,7 +367,7 @@ def _fit(view, budget, *, reference=False, state=None, pin=()):
             raise _InputBudgetExceeded("native turn exceeds model input budget")
 
 
-def _initial_catalog(view, budget, *, pin=()):
+def _initial_catalog(view, budget, *, pin=(), defer_analysis=False):
     """Page schemas without routing the user's question by its wording.
 
     Keep the complete, authorized index available to discover/describe.
@@ -410,6 +410,9 @@ def _initial_catalog(view, budget, *, pin=()):
         return _tool_tier(key, pin_set), followup, key.endswith("_prepare"), costs[key]
 
     for key in sorted(costs, key=order):
+        if defer_analysis and key == "analyze_results":
+            # No resultRef exists yet. Keep the first page for source tools.
+            continue
         # Keep the larger authoring and management contracts discoverable on demand.
         if _tool_tier(key, pin_set) >= 4:
             continue
@@ -570,7 +573,7 @@ def start(db, service, claim, history, notes, *, on_history_fit=None, initial_to
         if docs:
             view["system"] += "\n此前核验过的语雀来源（仅供定位，需要最新内容时重新读取）" + catalog.encode(docs).decode()
     if autonomy:
-        _initial_catalog(view, budget, pin=pinned)
+        _initial_catalog(view, budget, pin=pinned, defer_analysis=not state["refs"])
     if len(catalog.encode({**view, "history": []})) + 1024 > budget:
         view["tools"] = [t for t in view["tools"] if t["name"] in catalog.NAVIGATION | {resources.LIST} | pinned]
     _fit(view, budget, reference=state.get("reference", False), state=state, pin=pinned)
@@ -1261,6 +1264,13 @@ def _advance(db, service, state, claim, outputs):
         group["results"].append(dict(nativeId=call["nativeId"], content=catalog.encode(output).decode()))
     view["groups"].append(group)
     view["step"] += 1
+    # Make analysis callable as soon as there is data. Use the authorized
+    # index and the normal paging limits, without an extra describe round.
+    if (autonomous and state.get("resultIndex") and "analyze_results" in visible
+            and "analyze_results" not in loaded and not requested):
+        view["tools"].append(visible["analyze_results"])
+        _initial_catalog(view, state["budget"] + sum(len(p["image"]) for p in view.get("materials", ())),
+                         pin=state["pinnedTools"])
     if track := state.get("confirmedRead"):
         view["system"] = view["system"].removesuffix(track.get("progress", ""))
     force_final = False
