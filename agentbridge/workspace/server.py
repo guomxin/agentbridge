@@ -777,7 +777,8 @@ def create_workspace_http_server(
                     self._json(200, action(application.service.skill_authoring, account["user_subject"], body))
                     return
                 if route.path == "/api/skill-regressions":
-                    if not isinstance(body, dict) or set(body) != {'draft_id', 'expected_revision', 'job_id'}:
+                    required = {'draft_id', 'expected_revision', 'job_id'}
+                    if not isinstance(body, dict) or set(body) not in (required, required | {'expected_baseline'}):
                         raise ValueError('常用回归题需要草稿、修订和报告标识')
                     self._json(200, application.service.skill_authoring.workbench.set_regression(account['user_subject'], **body))
                     return

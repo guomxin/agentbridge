@@ -141,9 +141,9 @@ def check_links(db, owner, state, draft_id, cases):
         raise PermissionError
 
 
-def _current(authoring, db, owner, args):
+def _current(authoring, db, owner, args, *, cleanup=False):
     draft = authoring._owned(db, owner, args["draft_id"], args.get("expected_revision"))
-    if draft["state"] == "archived":
+    if draft["state"] == "archived" and not cleanup:
         raise PermissionError
     pending = authoring.workbench._pending_cases(db, owner, draft["draft_id"])
     regression = db.execute("SELECT job_id FROM skill_regressions WHERE draft_id=? AND owner_subject=?",
@@ -166,8 +166,8 @@ def _check_job(db, owner, job, state, binding, key, args):
         draft = db.execute("SELECT state,revision FROM skill_drafts WHERE draft_id=? AND owner_subject=?",
                            (payload["draft_id"], owner)).fetchone()
         # Cancel and clear operate on the pinned job, never on a new draft.
-        if (not draft or draft[0] == "archived" or payload["revision"] > draft[1]
-                or (key != CANCEL and not clearing and payload["revision"] != draft[1])):
+        if (not draft or payload["revision"] > draft[1] or
+                (key != CANCEL and not clearing and (draft[0] == "archived" or payload["revision"] != draft[1]))):
             raise PermissionError
     if key == REGRESSION:
         if (job["kind"] != "evaluation" or job["state"] != "succeeded"
@@ -184,7 +184,7 @@ def _check_job(db, owner, job, state, binding, key, args):
 def _verify(authoring, db, subject, state, binding, key, args):
     job_id = args.get("job_id")
     if "draft_id" in args:
-        draft, old, baseline = _current(authoring, db, subject, args)
+        draft, old, baseline = _current(authoring, db, subject, args, cleanup=key == REGRESSION and job_id is None)
         if key in (SAVE, REGRESSION) and choices.proof_for(state["private"], "pendingCases", draft["draft_id"]) != [
                 draft["draft_id"], draft["revision"], digest(old), baseline]:
             raise UserGrantConflict("题目或基线已变化")
@@ -243,7 +243,14 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
     if key == PENDING:
         with closing(authoring.store.connect()) as db:
             db.execute("BEGIN")
-            draft, pending, baseline = _current(authoring, db, owner, args)
+            cleanup = state["route"].get("authoringManage") and not state.get("limits", {}).get("noHistory")
+            draft, pending, baseline = _current(authoring, db, owner, args, cleanup=cleanup)
+            if draft["state"] == "archived":
+                # Bind the same proof for clearing without reopening case text or feedback.
+                choices.remember(state["private"], "pendingCases",
+                                 [draft["draft_id"], draft["revision"], digest(pending), baseline])
+                return dict(status="succeeded", result=dict(draft_id=draft["draft_id"], revision=draft["revision"],
+                                                             archived=True, regression_job_id=baseline))
             links = {}
             if pending and state["route"].get("autonomy") and not state.get("limits", {}).get("noHistory"):
                 links = _links(db, owner, draft["draft_id"], _ids(pending["value"]["cases"]))

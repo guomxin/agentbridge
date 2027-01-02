@@ -286,7 +286,8 @@ def test_multiple_drafts_pending_cases_keep_separate_proofs(client, monkeypatch)
 
 
 @pytest.mark.parametrize("cancel", [True, False])
-def test_manage_prior_revision_job_after_draft_edit(client, monkeypatch, cancel):
+@pytest.mark.parametrize("edit,archive", [(True, False), (True, True), (False, True)])
+def test_manage_prior_revision_job_after_draft_edit(client, monkeypatch, cancel, edit, archive):
     from tests.test_native_authoring import PROPOSAL
     mine = seed(client)
     author = client.service.skill_authoring
@@ -306,19 +307,74 @@ def test_manage_prior_revision_job_after_draft_edit(client, monkeypatch, cancel)
         pending(client, mine)
         job(client, jid)
         confirm(client, (tools.REGRESSION, dict(**mine, job_id=jid)))
-    author.save(OWNER, **mine, proposal=dict(PROPOSAL, instructions="修订后步骤"), request_key="fixture:revision2")
+    if edit:
+        author.save(OWNER, **mine, proposal=dict(PROPOSAL, instructions="修订后步骤"), request_key="fixture:revision2")
+    current = dict(mine, expected_revision=2 if edit else 1)
+    if archive:
+        bench.save_pending_cases(OWNER, **current, expected_version=0, value=VALUE)
+        reply = author.archive(OWNER, **current)
+        assert reply.get("active_jobs", 0) == int(cancel)
     client.open("请取消助手后台任务 " + jid if cancel else "请清除助手草稿“汇总演练”的回归基线")
-    current = dict(mine, expected_revision=2)
     if not cancel:
-        assert pending(client, current)["regression_job_id"] == jid
+        info = pending(client, current)
+        assert info["regression_job_id"] == jid
+        if archive:
+            assert info["archived"] and "cases" not in info
     job(client, jid)
     call = (tools.CANCEL, dict(job_id=jid)) if cancel else (tools.REGRESSION, dict(**current, job_id=None))
     confirm(client, call)
     if cancel:
         assert bench.jobs(OWNER, jid)["state"] == "canceled"
+        assert not bench.run_once(None, bound_completion=lambda *_: pytest.fail("canceled job executed"))
     else:
         assert not bench.regression(OWNER, mine["draft_id"])
         client.open("请设置助手草稿“汇总演练”的回归基线 " + jid)
         pending(client, current)
         job(client, jid)
         denied(client, tools.REGRESSION, dict(**current, job_id=jid))
+
+    if archive:
+        assert author.get(OWNER, mine["draft_id"])["state"] == "archived"
+
+
+def test_archived_cleanup_does_not_reopen_pending_edits(client):
+    mine = seed(client)
+    author = client.service.skill_authoring
+    author.workbench.save_pending_cases(OWNER, **mine, expected_version=0, value=VALUE)
+    author.archive(OWNER, **mine)
+    client.open(SAVE)
+    assert "cases" not in pending(client, mine)
+    denied(client, tools.SAVE, dict(**mine, expected_version=1, value=VALUE))
+
+
+@pytest.mark.parametrize("fault", ["running", "race", "different_origin"])
+def test_cancel_archived_job_still_requires_current_job_and_origin(client, monkeypatch, fault):
+    from agentbridge.core.user_grants import UserGrantConflict
+    mine = seed(client)
+    author = client.service.skill_authoring
+    bench = author.workbench
+    monkeypatch.setattr(bench, "_bound_completion", lambda *_: pytest.fail("unwanted model call"))
+    client.open("请评测助手草稿“汇总演练”")
+    result = confirm(client, (drafts.EVALUATE, dict(**mine, cases=[dict(profile="use", prompt="样例", contains=["合计"])])))
+    jid = result["result"]["job_id"]
+    queue = bench._job_queue()
+    if fault == "running":
+        claimed = queue.claim()
+    author.archive(OWNER, **mine)
+    client.open("请取消助手后台任务 " + jid)
+    job(client, jid)
+    if fault == "race":
+        queue.claim()
+    if fault == "different_origin":
+        original = drafts._binding
+        def other(*args):
+            return dict(original(*args), instance="another")
+        monkeypatch.setattr(drafts, "_binding", other)
+    if fault != "running":
+        denied(client, tools.CANCEL, dict(job_id=jid))
+        assert bench.jobs(OWNER, jid)["state"] != "canceled"
+        return
+    confirm(client, (tools.CANCEL, dict(job_id=jid)))
+    assert bench.jobs(OWNER, jid)["state"] == "canceled"
+    with pytest.raises(UserGrantConflict):
+        queue.active(claimed)

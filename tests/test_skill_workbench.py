@@ -824,6 +824,18 @@ class SkillWorkbenchTests(unittest.TestCase):
 
 
 
+    def test_archived_regression_can_only_clear_the_seen_baseline(self):
+        args = dict(draft_id=self.d['draft_id'], expected_revision=1)
+        jid = self.evaluate('fixed')['job_id']
+        self.run_jobs(lambda *_: {'text': '计划修复'})
+        self.w.set_regression('alice', **args, job_id=jid)
+        self.a.archive('alice', **args)
+        for extra in [dict(job_id=jid), dict(job_id=None), dict(job_id=None, expected_baseline='old')]:
+            with self.assertRaises(UserGrantConflict):
+                self.w.set_regression('alice', **args, **extra)
+        self.assertEqual(self.w.regression('alice', self.d['draft_id'])['job_id'], jid)
+        self.assertIsNone(self.w.set_regression('alice', **args, job_id=None, expected_baseline=jid))
+
     def test_fixed_regression_survives_ad_hoc_tests_and_new_revision(self):
         from agentbridge.core.skill_quality import case_fingerprint
         first = self.evaluate('fixed', repeats=2)

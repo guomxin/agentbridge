@@ -447,14 +447,22 @@ class SkillWorkbench:
                 'publication_evidence': publication_evidence(draft['bundle'], draft['revision'], draft['tested_profiles'], report),
                 'similar': self.similar(owner, draft['bundle']['manifest']['name'] + draft['bundle']['manifest']['description'], exclude=draft_id)}
 
-    def set_regression(self, owner, *, draft_id, expected_revision, job_id, check_current=None):
+    def set_regression(self, owner, *, draft_id, expected_revision, job_id, check_current=None, expected_baseline=None):
         from agentbridge.core.skill_authoring import text, revision
         text(draft_id, "草稿标识", 128)
         revision(expected_revision)
         if job_id is not None: text(job_id, "评测标识", 128)
         with closing(self.store.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            self.authoring._owned(db, owner, draft_id, expected_revision)
+            draft = self.authoring._owned(db, owner, draft_id, expected_revision)
+            if draft['state'] == 'archived' and (job_id is not None or not (check_current or expected_baseline)):
+                raise UserGrantConflict('草稿已归档，只能核对原报告后取消固定。')
+            if expected_baseline is not None:
+                text(expected_baseline, '原评测标识', 128)
+                if job_id is not None or not db.execute(
+                        'SELECT 1 FROM skill_regressions WHERE owner_subject=? AND draft_id=? AND job_id=?',
+                        (owner, draft_id, expected_baseline)).fetchone():
+                    raise UserGrantConflict('常用回归题已更新，请刷新后核对。')
             if check_current:
                 check_current(db)
             if job_id is None:

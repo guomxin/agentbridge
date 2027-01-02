@@ -2801,3 +2801,29 @@ test("revision lookup previews text and resource changes, switching target requi
   assert.equal(f.calls.find(c=>c.action==="restore").data.target_revision,2);
   f.view.dispose();
 });
+
+test('archive reports accepted background work without canceling it', async () => {
+  const f = skillFixture({onAction: action => action === 'archive' ? {status:'archived', active_jobs:2} : undefined});
+  await f.forms.showSkillDraft('draft');
+  await f.$('#draft-archive').onclick();
+  assert.equal(f.$('#skill-background-jobs').open, true);
+  assert.match(f.$('#draft-error').textContent, /2 个.*归档不会取消/);
+  assert.equal(f.calls.some(c => c.action === 'cancel_job'), false);
+  f.view.dispose();
+});
+
+test('archived drafts can clear only the displayed baseline and cannot pin another', async () => {
+  const requests = [];
+  const fixed = {job_id:'old-job', revision:2, cases:[], repeats:1};
+  const f = skillFixture({initial:{...editableDraft(), state:'archived'},
+    onAction: action => action === 'inspect' ? {...quality('检查'), regression:fixed} : undefined,
+    onRequest: (path, options) => { if (path === '/api/skill-regressions') {requests.push(options.body);return null;} }});
+  await f.forms.showSkillDraft('draft');
+  assert.equal(f.$('#skill-pin-regression').hidden, true);
+  assert.equal(f.$('#skill-clear-regression').hidden, false);
+  await f.$('#skill-clear-regression').onclick();
+  assert.deepEqual(requests,[{draft_id:'draft', expected_revision:3, job_id:null, expected_baseline:'old-job'}]);
+  assert.equal(f.$('#skill-clear-regression').hidden, true);
+  assert.equal(f.$('#skill-eval-submit').disabled, true);
+  f.view.dispose();
+});

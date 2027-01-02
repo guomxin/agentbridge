@@ -290,7 +290,7 @@ def execute(service, host, credential, row, state, key, args, call_id, *, check_
                 data["request_key"] = "unified:draft:" + digest([owner, key, source])
             receipt = service.skill_authoring.dispatch(owner, key.removeprefix(_PREFIX), data)
             result = {k: receipt[k] for k in ("draft_id", "revision", "status", "published",
-                                             "published_versions_unchanged") if k in receipt}
+                                             "published_versions_unchanged", "active_jobs") if k in receipt}
         return {"status": "succeeded", "result": result}
     except KeyError:
         return {"status": "not_found"}

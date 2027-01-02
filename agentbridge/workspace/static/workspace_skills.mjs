@@ -227,7 +227,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     if(!items.length)list.textContent=archived?"暂无已归档草稿。":"还没有草稿。可描述需求或选择对话回合来创建。";
     for(const d of items){const b=document.createElement("button");b.className="secondary";b.textContent=`${d.name} · 修订 ${d.revision} · ${draftStatus[d.review_state||d.state]||d.state}${d.published_version?" · 线上 "+d.published_version:" · 尚未发布"}`;b.onclick=()=>showSkillDraft(d.draft_id);list.append(b);}
   }
-  async function loadSkillDrafts(permit) {
+  async function loadSkillDrafts(permit, archivedJobs = 0) {
     const parent = getScope();
     if (!await leaveGuard.request(permit) || !parent.current()) return false;
     const scope = parent.replace("skill-draft-list");
@@ -253,6 +253,10 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         </section><div id="draft-detail" class="skill-manage"></div>`;
       $("#draft-generate").onclick=()=>{$("#skill-generate-form").hidden=false;$("#skill-generate-material").focus();};
       renderSkillWorkbenchHome(data);
+      if (archivedJobs > 0) {
+        $("#skill-background-jobs").open = true;
+        $("#draft-error").textContent = `归档时仍有 ${archivedJobs} 个排队或运行中的任务。归档不会取消任务，可在“后台生成与评测”中查看或取消。`;
+      }
       issuePanel({document, root:$('#skill-member-issues'), api:request, scope});
       $("#draft-auto").onchange=async e=>{try { const result = await navigateAfterAction(scope, async permit => {await draftAction("preferences",{value:{auto_draft:e.target.checked},expected_revision:data.preferences.revision}); await loadSkillDrafts(permit);}); if (result === false) e.target.checked=!e.target.checked; } catch(err){if(!scope.current()||isCancellation(err))return;$("#draft-error").textContent=err.message;e.target.checked=!e.target.checked;} };
       $("#draft-import").onclick=()=>{
@@ -423,13 +427,13 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       };
       leaveGuard.register(scope, {isDirty: () => isDirty() || evaluationDirty() || reviewDirty(), isBusy: () => busy, snapshot: editorSnapshot, refresh: refreshState,
         notify: message => error(new Error(message))});
-      const requireSaved = () => {
+      const requireSaved = ({clearingRegression = false} = {}) => {
         scope.assertCurrent();
         if (!initialReady) throw new Error(initialNotice);
         if (reviewDirty()) throw new Error("有未保存的复核说明，请先保存复核。");
         if (busy || leaveGuard.busy()) throw new Error("正在处理，请稍候。");
         if (isDirty()) throw new Error("有未保存修改，请先保存，再评测或申请发布。");
-        if (d.state === "archived") throw new Error("草稿已归档，不能评测或申请发布。");
+        if (d.state === "archived" && !clearingRegression) throw new Error("草稿已归档，不能评测或申请发布。");
       };
       const saveEdits = async () => {
         if (reviewDirty()) throw new Error("有未保存的复核说明，请先保存复核，再保存方法。");
@@ -562,7 +566,14 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         });
       };
       $("#draft-export").onclick=async()=>{try{const result=await draftAction("export",{draft_id:id});downloadJson(result, "skill-draft.json", scope);}catch(e){if(!scope.current()||isCancellation(e))return;error(e);}};
-      $("#draft-archive").onclick=async()=>{if(!await leaveGuard.request())return;const permit=leaveGuard.capture();return perform(async()=>{await draftAction("archive",{draft_id:id,expected_revision:d.revision});await loadSkillDrafts(permit);});};
+      $("#draft-archive").onclick = async () => {
+        if (!await leaveGuard.request()) return;
+        const permit = leaveGuard.capture();
+        return perform(async () => {
+          const receipt = await draftAction("archive", {draft_id:id, expected_revision:d.revision});
+          await loadSkillDrafts(permit, receipt?.active_jobs);
+        });
+      };
       $("#draft-submit").onsubmit = async e => {
         e.preventDefault();
         try {
@@ -1104,7 +1115,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
         `<label><input type="checkbox" name="profiles" value="${escapeHtml(c.profile)}" ${!c.eligible ? 'disabled' : !priorSelection || priorSelection.has(c.profile) ? 'checked' : ''}> ${escapeHtml(savedProfileLabel(c.profile, true))} — ${escapeHtml(c.evidence)}
           ${quality.conversation_modes?.[c.profile]?.message ? `<small>${escapeHtml(quality.conversation_modes[c.profile].message)}</small>` : ""}</label>`).join('');
       controls.setCoverage(coverage, report?.job_id || null);
-      $('#skill-pin-regression').hidden = !report;
+      $('#skill-pin-regression').hidden = !report || d.state === "archived";
       const previous = quality.previous_report;
       $('#skill-reuse-cases').hidden = !previous;
       $('#skill-reuse-source').hidden = !previous;
@@ -1250,9 +1261,9 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     $('#skill-add-case').onclick=()=>add();
     const refreshRegression = () => {
       const fixed = quality.regression;
-      $('#skill-use-regression').hidden = !fixed;
+      $('#skill-use-regression').hidden = !fixed || d.state === "archived";
       $('#skill-clear-regression').hidden = !fixed;
-      $('#skill-replace-regression').hidden = !fixed;
+      $('#skill-replace-regression').hidden = !fixed || d.state === "archived";
       const comparable = quality.evaluation?.case_fingerprint;
       $('#skill-regression-status').textContent = fixed
         ? `常用回归题：修订 ${fixed.revision} 的 ${fixed.cases.length} 题，每项重复 ${fixed.repeats} 次。仅复用题目，不继承通过结论。` +
@@ -1261,11 +1272,13 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
     };
     const pinRegression = async jobId => {
       try {
-        controls.requireSaved();
+        const clearingRegression = jobId === null && !!quality.regression?.job_id;
+        controls.requireSaved({clearingRegression});
+        const body = {draft_id:d.draft_id, expected_revision:d.revision, job_id:jobId};
+        if (clearingRegression) body.expected_baseline = quality.regression.job_id;
         await controls.perform(async () => {
           ++reportRequest;
-          quality.regression = await request('/api/skill-regressions', {method:'POST', csrf:true, scope,
-            body:{draft_id:d.draft_id, expected_revision:d.revision, job_id:jobId}});
+          quality.regression = await request('/api/skill-regressions', {method:'POST', csrf:true, scope, body});
           scope.assertCurrent(); refreshRegression();
           // Pinning changes the comparison source, not the report or edited inputs.
           quality.comparison = jobId ? {same_report:true,regressed_cases:[]} : null;

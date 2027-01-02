@@ -726,7 +726,14 @@ class SkillAuthoring:
                 raise UserGrantConflict('请先撤回待审批申请')
             db.execute("UPDATE skill_drafts SET state='archived',updated_at=? WHERE draft_id=?",(now(),draft_id))
             self._event(db,owner,'draft.archived',draft_id,{})
-            return {'status':'archived','published_versions_unchanged':True}
+            # Already accepted work keeps its frozen inputs until explicitly canceled.
+            active, = db.execute("""SELECT count(*) FROM skill_jobs WHERE owner_subject=?
+                AND state IN ('queued','running') AND json_extract(payload_json,'$.draft_id')=?""",
+                                 (owner, draft_id)).fetchone()
+            receipt = {'status':'archived','published_versions_unchanged':True}
+            if active:
+                receipt['active_jobs'] = active
+            return receipt
 
     def restore(self, owner, *, draft_id, expected_revision, target_revision, request_key):
         revision(target_revision)
