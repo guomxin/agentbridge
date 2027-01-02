@@ -2824,6 +2824,17 @@ test('archived drafts can clear only the displayed baseline and cannot pin anoth
   await f.$('#skill-clear-regression').onclick();
   assert.deepEqual(requests,[{draft_id:'draft', expected_revision:3, job_id:null, expected_baseline:'old-job'}]);
   assert.equal(f.$('#skill-clear-regression').hidden, true);
+  assert.match(f.$('#skill-regression-status').textContent, /已归档，当前没有固定/);
   assert.equal(f.$('#skill-eval-submit').disabled, true);
+  f.view.dispose();
+});
+
+test('archived job errors keep the reason but no longer offer retry', async () => {
+  const f = skillFixture({jobs:[{job_id:'old', kind:'evaluation', state:'failed', attempts:1,
+    error:'模型服务暂不可用', draft_archived:true}]});
+  await f.forms.loadSkillDrafts();
+  assert.match(f.$('#skill-jobs').innerHTML, /模型服务暂不可用/);
+  assert.match(f.$('#skill-jobs').innerHTML, /已归档，当前不能重试/);
+  assert.doesNotMatch(f.$('#skill-jobs').innerHTML, /retry_job/);
   f.view.dispose();
 });

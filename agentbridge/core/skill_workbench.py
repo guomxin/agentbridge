@@ -151,7 +151,14 @@ class SkillWorkbench:
 
     def _decorate_jobs(self, owner, result, job_id=None):
         with closing(self.store.connect()) as db:
-            for job in [result] if job_id else result['items']:
+            jobs = [result] if job_id else result['items']
+            failed = {j['draft_id'] for j in jobs if j['state'] == 'failed' and j.get('draft_id')}
+            archived = {row[0] for row in db.execute("""SELECT draft_id FROM skill_drafts
+                WHERE owner_subject=? AND state='archived' AND draft_id IN (SELECT value FROM json_each(?))""",
+                (owner, _json(list(failed))))} if failed else set()
+            for job in jobs:
+                if job['state'] == 'failed' and job.get('draft_id') in archived:
+                    job['draft_archived'] = True
                 if job['kind'] == 'evaluation' and job['state'] == 'succeeded':
                     report = self._report_reviews(db, owner, job['result'])
                     if report and isinstance(report.get('scores'), dict):

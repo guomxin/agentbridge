@@ -203,6 +203,8 @@ class SkillWorkbenchTests(unittest.TestCase):
         self.run_jobs(finish)
         self.assertEqual(self.w.jobs('alice', e['job_id'])['state'], 'succeeded')
         self.assertEqual(self.w.jobs('alice', g['job_id'])['state'], 'failed')
+        self.assertTrue(self.w.jobs('alice', g['job_id'])['draft_archived'])
+        self.assertTrue(next(j for j in self.w.jobs_page('alice')['items'] if j['job_id'] == g['job_id'])['draft_archived'])
         draft = self.a.get('alice', target['draft_id'])
         self.assertEqual((draft['state'], draft['revision']), ('archived', 1))
 

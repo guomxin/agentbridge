@@ -862,13 +862,14 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       <p>${escapeHtml(j.result?.candidate?.name || "")} · ${escapeHtml(j.created_at ? new Date(j.created_at).toLocaleString() : "")} · ${escapeHtml(j.job_id)}</p>
       ${skillOriginHtml(j.model_origin,{job:true})}${skillProgressHtml(j.progress_stats,{kind:j.kind})}
       ${j.result?`<p>${escapeHtml(kinds[j.result.classification]||'')} ${escapeHtml(j.result.summary||j.result.message||'')}</p>`:''}
-      ${j.error?`<p role="status">${escapeHtml(j.error)}</p>`:''}
+      ${j.error?`<p role="status">${j.draft_archived?'原失败记录：':''}${escapeHtml(j.error)}</p>`:''}
+      ${j.draft_archived?'<p>草稿已归档，当前不能重试。</p>':''}
       ${j.kind==='evaluation' && j.result?.rows ? `<details data-report-job="${escapeHtml(j.job_id)}"><summary>查看本次报告</summary>${skillReportHtml(j.result)}</details>` : ''}
       ${j.result?.draft_id?`<button type="button" class="secondary" data-open-draft="${escapeHtml(j.result.draft_id)}">查看草稿</button>`:''}
       ${(j.result?.similar||[]).map(x=>`<button type="button" class="secondary" data-open-draft="${escapeHtml(x.draft_id)}">相似草稿：${escapeHtml(x.name)}</button>`).join('')}
       ${j.result?.candidate?`<details data-candidate-job="${escapeHtml(j.job_id)}"><summary>查看候选方法并采用</summary><pre>${escapeHtml(j.result.candidate.instructions)}</pre><button type="button" class="secondary" data-adopt-job="${j.job_id}">另存为新草稿</button>${(j.result.similar||[]).map(x=>`<button type="button" class="secondary" data-preview-adopt="${escapeHtml(j.job_id)}" data-adopt-target="${escapeHtml(x.draft_id)}">对比并更新“${escapeHtml(x.name)}”</button>`).join('')}</details>`:''}
       ${['queued','running'].includes(j.state)?`<button type="button" class="secondary" data-job-action="cancel_job" data-job="${j.job_id}">取消</button>`:''}
-      ${j.state==='failed'&&j.attempts<3?`<button type="button" class="secondary" data-job-action="retry_job" data-job="${j.job_id}">重试</button>`:''}</article>`).join('')||'<p>暂无后台任务。</p>';
+      ${j.state==='failed'&&!j.draft_archived&&j.attempts<3?`<button type="button" class="secondary" data-job-action="retry_job" data-job="${j.job_id}">重试</button>`:''}</article>`).join('')||'<p>暂无后台任务。</p>';
     root.querySelectorAll('[data-report-job]').forEach(d => {d.open = openReports.has(d.dataset.reportJob);});
     root.querySelectorAll('[data-candidate-job]').forEach(d => { d.open = openCandidates.has(d.dataset.candidateJob); });
     root.querySelectorAll('[data-open-draft]').forEach(b=>b.onclick=()=>showSkillDraft(b.dataset.openDraft));
@@ -1268,7 +1269,7 @@ export function createSkillForms({ document, state, $, api: request, startTrial,
       $('#skill-regression-status').textContent = fixed
         ? `常用回归题：修订 ${fixed.revision} 的 ${fixed.cases.length} 题，每项重复 ${fixed.repeats} 次。仅复用题目，不继承通过结论。` +
           (comparable ? comparable === fixed.case_fingerprint ? ' 题目、断言和重复次数一致；模型比较见报告。' : ' 本次评测的题目或条件已调整，分数不直接比较。' : '')
-        : '可固定一组常用回归题，临时测试不会替换它。';
+        : d.state === "archived" ? '草稿已归档，当前没有固定的常用回归题。' : '可固定一组常用回归题，临时测试不会替换它。';
     };
     const pinRegression = async jobId => {
       try {
