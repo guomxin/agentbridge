@@ -599,11 +599,9 @@ class AttachedCentralBrowserWorker:
                 )
             self._context = contexts[0]
         except Exception:
-            if self._controller is not None:
-                self._controller.stop()
-            self._controller = None
-            self._browser = None
-            self._context = None
+            # Detach even after a partial connection. Preserve the startup error.
+            with suppress(Exception):
+                self.close()
             raise
         return self
 

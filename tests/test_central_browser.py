@@ -20,6 +20,26 @@ from agentbridge.browser.read_budget import ReadBudgetExceeded, read_deadline_sc
 
 
 class CentralBrowserTests(unittest.TestCase):
+    def test_attached_start_detaches_and_preserves_first_error_if_cleanup_fails(self):
+        controller = FakePlaywrightController()
+        worker = AttachedCentralBrowserWorker(
+            cdp_endpoint="http://127.0.0.1:9222", allowed_origins=set(), playwright_starter=lambda: controller,
+        )
+        controller.browser.contexts = []
+        with patch.object(controller.browser, "close", side_effect=RuntimeError("disconnect")) as close, \
+                patch.object(controller, "stop", side_effect=RuntimeError("stop")) as stop:
+            with self.assertRaisesRegex(RuntimeError, "exactly one browser context"):
+                worker.start()
+            worker.close()
+        close.assert_called_once()
+        stop.assert_called_once()
+        self.assertIsNone(worker._browser)
+        self.assertIsNone(worker._controller)
+        self.assertIsNone(worker._context)
+        controller.browser.contexts = [controller.context]
+        worker.start().close()
+        self.assertTrue(controller.browser.closed and controller.stopped)
+
     def test_start_deadline_closes_context_even_when_controller_stop_fails(self):
         with TemporaryDirectory() as directory:
             ctrl = FakePlaywrightController()
