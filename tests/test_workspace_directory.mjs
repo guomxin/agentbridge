@@ -112,11 +112,21 @@ test("directory navigate guards unsaved views via switchView, toggles batch mana
   const origAdd = globalThis.addEventListener;
   globalThis.addEventListener = () => {};
   try { dir.bind(); } finally { globalThis.addEventListener = origAdd; }
-  state.conversation.recentDirectory = firstPage;
+  // Archiving another thread changes the recent page but not the active
+  // selection, last message, or visible titles in the complete thread list.
+  state.conversation.conversations.push({...state.conversation.conversations[0],id:"c2",title:"次会话"});
+  state.conversation.recentDirectory = {...firstPage, items:[
+    ...firstPage.items, {...firstPage.items[0],id:"c2",title:"次会话"}]};
   dir.update();
+  assert.equal($("#thread-list").children.length, 2);
+  state.conversation = {...state.conversation, revision:4, recentDirectory:firstPage};
+  dir.update({force:true});
   assert.equal(reads, 0);
   assert.equal($("#thread-list").children.length, 1);
-  await dir.read();
+  dir.update({force:true});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 1);
+  dir.update();
   assert.equal(reads, 1);
   // Mobile drawer open / close toggles attributes cleanly.
   $("#thread-drawer-open").onclick();

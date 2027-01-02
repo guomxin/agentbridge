@@ -307,7 +307,7 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
       }
     }
   }
-  function update() {
+  function update({force = false} = {}) {
     if (!state.conversation?.capabilities?.directory || state.conversationBlocked) {
       $("#chat-title").hidden=false;
       setDrawer(false);
@@ -324,12 +324,12 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
     if (!account && state.account) account=state.account;
     pruneStaleDrafts(view);
     renderDraftsBar();
-    // Consume only on adoption of this server view. Explicit refreshes,
-    // archive navigation and search always request their own page.
+    // A manual refresh can change a different thread's archive or pin state
+    // without changing the active thread. read() reuses only a matching page.
     const firstPage=view.recentDirectory;
     delete view.recentDirectory;
     const next=JSON.stringify([view.activeId,view.activeDirectory?.revision,view.activeDirectory?.titleRevision,view.activeDirectory?.syncRevision,host(),view.endpoints.map(e=>e.paused),view.messages.at(-1)?.seq,view.conversations.map(c=>[c.title,c.epoch,c.available])]);
-    if (stamp!==next) {
+    if (force || stamp!==next) {
       stamp=next;
       // Browser history is not a cursor. A reload or Back must never select
       // an old topic on every other device.

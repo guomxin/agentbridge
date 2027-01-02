@@ -544,8 +544,12 @@ function bindActions() {
   $("#refresh-chat").addEventListener("click", () => {
     if (state.conversationBlocked) return reloadHostWorkspace();
     conversations.clearSendError();
-    if (!state.conversation?.activeId) void conversations.refresh();
-    loadChat();
+    if (state.conversation?.capabilities?.unified) {
+      void conversations.refresh({refreshDirectory:true});
+    } else {
+      if (!state.conversation?.activeId) void conversations.refresh();
+      loadChat();
+    }
     loadGatewayStatus();
   });
   $("#refresh-tasks").addEventListener("click", () => {

@@ -243,7 +243,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     if (emptySummary.textContent !== text) emptySummary.textContent = text;
   }
 
-  function sync() {
+  function sync({refreshDirectory = false} = {}) {
     openHeadChannel();
     const active = selected();
     const web = currentWeb();
@@ -255,7 +255,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
     memory.sync();
     syncComposer?.();
     syncSkillSources?.();
-    directory?.update();
+    directory?.update({force:refreshDirectory});
     const heading = $("#chat-title");
     heading.textContent = active?.title || "与智能体协作";
     heading.title = active?.title || "";
@@ -1114,7 +1114,8 @@ export function createConversations({document, $, state, api, getScope, reload, 
     if (switched) restoreReading ? restoreReading() : scrollChat(true);
   }
 
-  async function refresh({switchingHost = false, detach = false, reconcile = false, priority = false} = {}) {
+  async function refresh({switchingHost = false, detach = false, reconcile = false, priority = false,
+                          refreshDirectory = false} = {}) {
     if (receiptReads && !priority && !switchingHost && !detach && !reconcile) {
       if (canFollow()) deferSelection();
       return false;
@@ -1153,7 +1154,7 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const oldPreference = selected()?.preferenceRevision;
       state.conversation = result;
       if (oldPreference !== selected()?.preferenceRevision) refreshPicker?.();
-      sync();
+      sync({refreshDirectory});
       if (result.activeId || result.capabilities?.unified) {
         for (const key of rejected) {
           decisionLocks.delete(key);
