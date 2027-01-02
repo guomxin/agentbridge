@@ -154,7 +154,8 @@ def latest_trusted(runs, sha, repository, exclude_id=None):
     return run if run and run.get('status') == 'completed' and run.get('conclusion') == 'success' else None
 
 
-def github_runs(repository, sha):
+def github_runs(repository, sha, *, opener=None):
+    open_page = opener or urllib.request.urlopen
     url = f'https://api.github.com/repos/{repository}/actions/runs?' + urllib.parse.urlencode(
         {'head_sha': sha, 'event': 'push', 'per_page': 100})
     headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'AgentBridge-CI'}
@@ -162,7 +163,7 @@ def github_runs(repository, sha):
         headers['Authorization'] = 'Bearer ' + os.environ['GH_TOKEN']
     runs = []
     for page in range(1, 11):
-        with urllib.request.urlopen(urllib.request.Request(url + f'&page={page}', headers=headers), timeout=30) as response:
+        with open_page(urllib.request.Request(url + f'&page={page}', headers=headers), timeout=30) as response:
             batch = json.load(response)['workflow_runs']
         runs.extend(batch)
         if len(batch) < 100:
