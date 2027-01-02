@@ -158,8 +158,9 @@ export function createConversations({document, $, state, api, getScope, reload, 
       const target=state.conversation.conversations.find(c=>c.id===body.conversationId);
       body={...body,requestKey:crypto.randomUUID(),...(target ? {epoch:body.epoch??target.epoch} : {})};
     }
+    if (body && body.action!=="page") body={...body,expectedRevision:state.conversation?.revision};
     const result = await api(path, {scope, timeoutMs:15000,
-      ...(body ? {method:"POST", csrf:true, body:{...body, expectedRevision:state.conversation?.revision}} : {})});
+      ...(body ? {method:"POST", csrf:true, body} : {})});
     scope.assertCurrent();
     if (!Number.isSafeInteger(result?.revision) || !Array.isArray(result.endpoints)
         || !Array.isArray(result.messages) || !Array.isArray(result.conversations)
@@ -168,6 +169,15 @@ export function createConversations({document, $, state, api, getScope, reload, 
     }
     if (state.conversation?.capabilities?.unified && !result.capabilities?.unified)
       throw new Error("会话协议已变化，请更新工作台。");
+    // A host can register during its first legacy reply. The next read then
+    // advertises unified support without a selection. Negotiate on this same
+    // page before adopting the view or asking for the directory.
+    if (!body && state.webPage && !state.conversation?.capabilities?.unified &&
+        result.capabilities?.pages && result.capabilities.unified && !result.access) {
+      const upgraded = await request(scope,{action:"page",webPage:state.webPage,headProtocol:1});
+      if (!upgraded.capabilities?.unified || !upgraded.access) throw new Error("会话协议尚未就绪");
+      return upgraded;
+    }
     return directory && (!body || body.action==="page") ? directory.decorate(result) : result;
   }
 

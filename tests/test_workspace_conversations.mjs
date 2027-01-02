@@ -37,8 +37,9 @@ async function fixture(data = active) {
     if (!elements.has(selector)) elements.set(selector, document.createElement("div"));
     return elements.get(selector);
   };
-  if (data.capabilities?.unified) {
+  if (data.capabilities?.unified || data.capabilities?.directory) {
     $("#thread-directory").querySelector = () => null;
+    $("#thread-rename").querySelector = () => document.createElement("span");
     $("#thread-query").value = "";
   }
   const input = $("#chat-form textarea[name='message']");
@@ -1271,6 +1272,41 @@ function unified(activeId, revision, epoch=1) {
   return {...active, revision, activeId, access:"active", epoch, messages:[],
     capabilities:{unified:1,pages:1}, conversations:active.conversations.map(row=>({...row,epoch}))};
 }
+
+test("a legacy tab negotiates the newly advertised protocol before refreshing the directory",async()=>{
+  const f = await fixture({revision:0,activeId:null,conversations:[],endpoints:[],messages:[],
+    capabilities:{pages:1,directory:1},recentDirectory:{items:[]}});
+  try {
+    const webPage=f.state.webPage;
+    assert.ok(webPage);
+    const capabilities={pages:1,directory:1,unified:1};
+    f.data={revision:0,activeId:null,conversations:[],endpoints,messages:[],capabilities};
+    const upgraded={...f.data,revision:1,access:"empty",recentDirectory:{items:[]}};
+    f.respond=body=>body.action==="page" ? upgraded : {items:[]};
+    f.posts.length=0;
+    assert.equal(await f.ui.refresh(),true);
+    assert.deepEqual(f.posts,[{action:"page",webPage,headProtocol:1}]);
+    assert.equal(f.state.conversation.activeId,"draft");
+    assert.equal(f.state.hostBlocked,false);
+    f.data={...upgraded,recentDirectory:{items:[]}};
+    assert.equal(await f.ui.refresh({refreshDirectory:true}),true);
+    assert.equal(f.posts.length,1);
+  } finally {f.scope.dispose();}
+});
+
+test("a failed upgrade cannot adopt the incomplete view or resend the previous message",async()=>{
+  const f=await fixture({...active,capabilities:{pages:1,directory:1},recentDirectory:{items:[]}});
+  try {
+    const original=f.state.conversation;
+    f.data={...active,capabilities:{pages:1,directory:1,unified:1}};
+    f.postError=new Error("failed");
+    f.input.value="未发送";
+    assert.equal(await f.ui.refresh(),false);
+    assert.equal(f.state.conversation,original);
+    assert.equal(f.input.value,"未发送");
+    assert.deepEqual(f.sends,[]);
+  } finally {f.scope.dispose();}
+});
 
 test("a page follows the account selection without sending its draft to the other topic",async()=>{
   const f=await fixture(unified("a",7));

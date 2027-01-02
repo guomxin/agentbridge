@@ -5,6 +5,30 @@ from agentbridge.workspace.stores import WorkspaceConflictError
 from tests.test_conversation_openclaw import gateway
 
 
+def test_an_open_page_can_upgrade_after_first_host_registration(gateway, monkeypatch):
+    service, account, _, _ = gateway
+    store = service.workspace
+    login = store.create_session(account["account_id"])
+    account = {**account, "session_id": login["session_id"]}
+    page = uuid4().hex
+
+    def request(action, **fields):
+        return conv.workspace(store, account, dict(webPage=page, action=action, **fields), service=service)
+
+    with monkeypatch.context() as before_registration:
+        before_registration.setattr(conv, "endpoints", lambda db, subject: {})
+        before_registration.setattr(conv.heads, "waiting", lambda db, subject: False)
+        assert not request("page")["capabilities"].get("unified")
+    advertised = request("read")
+    assert advertised["capabilities"]["unified"] and "access" not in advertised
+    with pytest.raises(WorkspaceConflictError):
+        request("directory", desktop=1)
+    upgraded = request("page", headProtocol=1)
+    assert upgraded["access"] == "active"
+    assert upgraded["recentDirectory"] == request("directory", desktop=1)
+    assert request("read")["revision"] == upgraded["revision"]
+
+
 def test_pages_bind_accepted_turns_to_session(gateway):
     service, account, _, initial = gateway
     store = service.workspace
