@@ -89,8 +89,13 @@ def test_data_display_keeps_catalog_as_input_to_next_step(conversation, monkeypa
     assert "items" in json.loads(result["content"])
     _finish(op, advanced, "已核对本人目录。")
     assert display.arguments(dict(key=display.DATABASE, args=dict(display="data"))) == {}
+    for mode in ("data", "context"):
+        assert display.arguments(dict(key=oa.lists.PENDING, args=dict(display=mode, limit=3))) == {"limit": 3}
+    for mode in ("card", "unknown"):
+        with pytest.raises(ValueError):
+            display.arguments(dict(key=oa.lists.PENDING, args=dict(display=mode)))
     with pytest.raises(ValueError):
-        display.arguments(dict(key=oa.lists.PENDING, args=dict(display="data")))
+        display.arguments(dict(key=oa._DETAIL, args=dict(display="data")))
 
 
 @pytest.mark.parametrize("key,args", [
