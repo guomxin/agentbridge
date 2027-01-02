@@ -1136,7 +1136,9 @@ def test_direct_field_review_keeps_first_risky_touch_behind_the_owner(lab, open_
     monkeypatch.setattr(lab.service, "invoke", track)
     op, view = open_proposals("准备核对所选事项")
     args = {"log_date": "2026-10-21", "hours": 8} if form == forms.LOG else {}
-    direct(lab, op, view, forms.KEYS[form], dict(mode="prepare", **args), shown=False, display="card")
+    answer = direct(lab, op, view, forms.KEYS[form], dict(mode="prepare", **args), shown=False, display="card")
+    assert ("核对卡 · " if form == forms.LOG else "确认项 · ") in answer
+    assert ("改变草稿" in answer) == (form != forms.LOG)
     (item, body), = present(lab.service, OWNER)
     if form == forms.LOG:
         assert calls == [form] and item["task"]["card"]["action"] == "open"

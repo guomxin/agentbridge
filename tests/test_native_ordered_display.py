@@ -146,6 +146,52 @@ def test_same_title_subset_binds_displayed_order_only_after_receipt(setup, shown
     _only_queries(setup, 1)
 
 
+@pytest.mark.parametrize("shown", [False, True])
+def test_custom_oa_table_binds_only_the_rows_actually_presented_across_hosts(setup, shown):
+    _seed(setup, 3, long=True)
+    op, view = setup.start(FIRST, "待办倒序列成序号、日期、完整标题和发起人四列")
+    view, (out,) = _group(op, view, (lists.PENDING, dict(limit=10)))
+    rows = out["result"]["items"]
+    args = dict(resultRef=out["resultRef"], columns=["date", "title", "sender"],
+                fullTitle=True, positions=[3, 2, 1])
+    answer = _direct(setup, op, view, "read_result", args, shown)
+    assert "| 序号 | 日期 | 标题 | 发起人 |" in answer
+    assert "…" not in answer and "rowRef" not in answer and "synthetic-private" not in answer
+    assert all(r["title"] in line for r, line in zip(reversed(rows), answer.splitlines()[-3:], strict=True))
+    _, follow = setup.start(LAST, "按刚才顺序看第二条", turn_limits={"noFetch": True})
+    hint = _hint(follow)
+    if shown:
+        assert [row["sourcePosition"] for row in hint["items"]] == [3, 2, 1]
+        assert [row["rowRef"] for row in hint["items"]] == [r["rowRef"] for r in reversed(rows)]
+    else:
+        assert not hint
+    _only_queries(setup, 1)
+
+
+@pytest.mark.parametrize("bad", [dict(columns=["title", "rowRef"]), dict(columns=["title", "title"]),
+                                 dict(columns=["date"]), dict(fullTitle=1), dict(columns="title"),
+                                 dict(columns=["title"], groupBy="sender")])
+def test_custom_table_rejects_unknown_hidden_or_unidentifiable_fields(setup, bad):
+    _seed(setup, 3)
+    op, view = setup.start(FIRST, "列出待办")
+    view, (out,) = _group(op, view, (lists.PENDING, dict(limit=10)))
+    _, (invalid,) = _group(op, view, ("read_result", dict(resultRef=out["resultRef"], display="list", **bad)))
+    assert invalid["reason"] == "invalid_display" and not invalid["executed"]
+    _only_queries(setup, 1)
+
+
+def test_grouped_table_flattens_actual_display_order_and_escapes_cells():
+    rows = [dict(title="甲|乙\\丙\n###", sender="张三"), dict(title="下条", sender="李四"),
+            dict(title="末条", sender="张三")]
+    args = dict(columns=["title", "sender"], groupBy="sender", fullTitle=True)
+    lines, order = display.table(rows, [1, 2, 3], "title sender", args)
+    assert order == [1, 3, 2]
+    assert any("甲｜乙＼丙 ###" in line for line in lines)
+    assert "| 3 | 下条 | 李四 |" in lines
+    with pytest.raises(ValueError):
+        display.table([dict(title="https://example.test/hidden")], [1], "title", {"columns": ["title"]})
+
+
 def test_incomplete_scope_returns_to_model(setup):
     _seed(setup)
     op, view = setup.start(FIRST, "核对这次范围")

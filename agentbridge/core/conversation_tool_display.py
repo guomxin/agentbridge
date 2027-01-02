@@ -68,6 +68,11 @@ LAYOUTS = {
 }
 
 
+OA_COLUMNS = {"title": "标题", "sender": "发起人", "date": "日期", "read": "已读状态",
+              "initiated_at": "发起时间", "processed_at": "处理时间", "workflow_state_text": "流程状态"}
+FORMAT = {"columns", "groupBy", "fullTitle"}
+
+
 def fields(key):
     from . import conversation_tool_proposal as forms, conversation_tool_plans as plans
     from . import conversation_tool_authoring as authoring
@@ -84,12 +89,18 @@ def fields(key):
         spec["positions"] = dict(type="array", items=dict(type="integer", minimum=1),
                                  uniqueItems=True, minItems=1, maxItems=100,
                                  description="display=list 展示顺序，源行号从 1 起")
+    if key == "read_result":
+        spec.update(columns=dict(type="array", items=dict(type="string", enum=list(OA_COLUMNS)), minItems=1,
+                                 maxItems=len(OA_COLUMNS), uniqueItems=True, description="OA 流程列，必含 title，自动编号"),
+                    fullTitle=dict(type="boolean"), groupBy=dict(type="string", enum=["sender", "date", "read"]))
     return spec
 
 
 def arguments(call):
     args = call["args"]
     key = call["key"]
+    if key == "read_result" and FORMAT & args.keys() and args.get("display") != "list":
+        raise ValueError
     if "display" not in args and not ((key == "read_result" or key in HISTORY) and "positions" in args):
         return args
     allowed = fields(key)
@@ -127,6 +138,15 @@ def _selection(state, args):
     if (key not in LAYOUTS or ref not in state["refs"] or entry.get("continuationPage")
             or entry.get("historical") and not entry.get("displayedRows")):
         raise ValueError
+    if FORMAT & args.keys():
+        columns = args.get("columns", ["title"])
+        if (key not in HISTORY and key not in WORKFLOWS or not isinstance(columns, list)
+                or not all(isinstance(c, str) for c in columns) or "title" not in columns
+                or len(set(columns)) != len(columns) or set(columns) - set(LAYOUTS[key][1].split())
+                or type(args.get("fullTitle", True)) is not bool
+                or "groupBy" in args and ("columns" not in args or args["groupBy"] not in columns
+                                          or args["groupBy"] not in ("sender", "date", "read"))):
+            raise ValueError
     result = json.loads(state["refs"][ref])
     rows = _rows(key, result.get("result", result))
     if not isinstance(rows, list) or any(i > len(rows) for i in args.get("positions", ())):
@@ -141,8 +161,10 @@ def continuation_page(args):
 def validate(state, call, count):
     if "display" in call["args"]:
         # Never consume an explicit row projection as an ordinary unfiltered read.
-        if (("positions" in call["args"] and (count != 1 or state["private"].get("groupedLists")))
-                or "display" not in state["index"][call["key"]]["parameters"]["properties"]):
+        projection = ("positions" in call["args"] or FORMAT & call["args"].keys())
+        if projection and (count != 1 or state["private"].get("groupedLists")):
+            raise ValueError
+        if "display" not in state["index"][call["key"]]["parameters"]["properties"]:
             raise ValueError
         if call["key"] == "read_result":
             _selection(state, call["args"])
@@ -157,8 +179,8 @@ def ready_card(db, turn, calls, outputs):
         return
     replies = [_card_reply(db, turn, c, o) for c, o in zip(calls, outputs, strict=True)]
     if all(replies):
-        return (replies[0] if len(replies) == 1 else
-                f"已准备 {len(replies)} 张核对卡。请逐项核对操作范围和影响，确认后才会执行。")
+        return replies[0] if len(replies) == 1 else "\n".join(
+            f"{index}. {text}" for index, text in enumerate(replies, 1))
 
 
 def _card_reply(db, turn, call, output):
@@ -167,17 +189,27 @@ def _card_reply(db, turn, call, output):
         (turn, catalog.digest(call["callId"]))).fetchone()
     if not action or action["expires"] <= time.time():
         return
+    from . import conversation_tool_proposal as forms
+    from .conversation_task_import import label
     if action["kind"] == "confirm" and output.get("status") == "confirmation_required":
-        return "请在工作台核对本次操作范围及影响，确认后才会执行。"
+        if call["key"] in forms.KEYS:
+            name = label(forms.KEYS[call["key"]])
+            return f"确认项 · {name}。打开业务页面可能改变草稿，请在工作台核对并确认。尚未提交。"
+        from . import conversation_tool_authoring as authoring, conversation_tool_plans as plans
+        name = {plans.PREPARE: "启动任务计划", plans.SELECTED_PREPARE: "按所选事项启动任务计划",
+                 authoring.SUBMIT: "送审助手草稿", authoring.evaluations.GENERATE: "生成私有助手草稿"}.get(call["key"])
+        if name:
+            return f"确认项 · {name}。请在工作台核对范围和影响，确认后才会执行。"
     if (action["kind"] == "card" and output.get("status") == "succeeded"
             and output.get("result", {}).get("cardPrepared") is True
             and db.execute("""SELECT 1 FROM agent_tasks WHERE task_id=?
                 AND current_interaction_id=? AND status='waiting_user'""",
                 (action["task_id"], action["interaction_id"])).fetchone()):
-        return "核对卡已准备好，尚未提交。请打开原卡核对。"
+        if call["key"] in forms.KEYS:
+            return f"核对卡 · {label(forms.KEYS[call['key']])}。尚未提交，请打开原卡核对。"
 
 
-def _cell(row, key):
+def _cell(row, key, *, full=False):
     value = row
     for name in key.split("."):
         value = value.get(name) if isinstance(value, dict) else None
@@ -197,9 +229,34 @@ def _cell(row, key):
         return ""
     # Source content cannot introduce new table rows, links or formatting.
     text = text.translate(str.maketrans("|<>[]*_`~\\", "｜＜＞［］＊＿｀～＼"))
-    if key in ("title", "content", "message", "prompt", "comment") and len(text) > 36:
+    if not full and key in ("title", "content", "message", "prompt", "comment") and len(text) > 36:
         text = text[:28] + "…" + text[-7:]
     return text + (" 小时" if key == "hours" else "")
+
+
+def table(rows, positions, fields, args):
+    """Render only projected columns. Group order follows the first selected row of each group."""
+    columns = args.get("columns")
+    group = args.get("groupBy")
+    groups = {}
+    for i in positions:
+        name = _cell(rows[i - 1], group) if group else None
+        groups.setdefault(name, []).append(i)
+    labels = ["序号", *([OA_COLUMNS[c] for c in columns] if columns else ["摘要"])]
+    lines, order = [], []
+    for name, indices in groups.items():
+        if group:
+            lines.extend(["", OA_COLUMNS[group] + " · " + (name or "未提供")])
+        lines.extend(["", "| " + " | ".join(labels) + " |", "|" + " --- |" * len(labels)])
+        for i in indices:
+            cells = [_cell(rows[i - 1], field, full=field == "title" and args.get("fullTitle", bool(columns)))
+                     for field in (columns or fields.split())]
+            if not any(cells) or columns and not cells[columns.index("title")]:
+                raise ValueError
+            summary = " | ".join(cells) if columns else " · ".join(filter(None, cells))
+            order.append(i)
+            lines.append(f"| {len(order)} | {summary} |")
+    return lines, order
 
 
 def _scope(key, result, rows, *, selected=False):
@@ -351,15 +408,8 @@ def prepare(state, calls, outputs):
             heading += " · " + scope
         if len(positions) != len(rows):
             heading += f" · 展示 {len(positions)} 项"
-        lines = [heading]
-        if rows:
-            lines.extend(["", "| 序号 | 摘要 |", "| --- | --- |"])
-        for number, i in enumerate(positions, 1):
-            summary = " · ".join(filter(None, (_cell(rows[i-1], field) for field in columns.split())))
-            if not summary:
-                return
-            lines.append(f"| {number} | {summary} |")
-        text = "\n".join(lines)
+        lines, positions = table(rows, positions, columns, args)
+        text = "\n".join([heading, *lines])
         if not catalog.public_mirror_text(text, maximum=12000) or catalog.statement(text):
             return
         proof = dict(key=key, positions=positions, answer=catalog.digest(text))

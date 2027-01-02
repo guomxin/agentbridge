@@ -639,9 +639,13 @@ test("TG badges follow local and remote changes without a selection change or a 
     input.value="保留草稿";
     $("#thread-query").value="当前";
     const quick=$("#thread-sync-state"), list=$("#thread-list");
+    state.hostChoices.items=[{instance_id:"pi1",display_name:"Pi 办公"}];
+    quick.options=[{value:"off"},{value:"results"},{value:"all"}];
     const draw=async()=>{dir.update();await new Promise(resolve=>setImmediate(resolve));};
     await draw();
     assert.equal(quick.value,"off");
+    assert.ok(quick.options.every(o=>o.textContent.includes("Pi 办公")));
+    assert.match(quick.ariaLabel,/Pi 办公/);
     assert.doesNotMatch(list.textContent,/TG/);
     quick.value="results";
     await quick.onchange();

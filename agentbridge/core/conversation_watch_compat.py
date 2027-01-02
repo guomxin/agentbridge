@@ -71,10 +71,27 @@ _HINTS = {
 }
 
 
+def _before_columns(tools):
+    projected = deepcopy(tools)
+    for tool in projected:
+        if tool["name"] != "read_result":
+            continue
+        fields = tool["parameters"]["properties"]
+        if fields.get("columns") == dict(
+                type="array", items=dict(type="string", enum=["title", "sender", "date", "read",
+                                                              "initiated_at", "processed_at", "workflow_state_text"]),
+                minItems=1, maxItems=7, uniqueItems=True, description="OA 流程列，必含 title，自动编号") and (
+                fields.get("groupBy") == dict(type="string", enum=["sender", "date", "read"])
+                and fields.get("fullTitle") == dict(type="boolean")):
+            for name in ("columns", "groupBy", "fullTitle"):
+                del fields[name]
+    return projected
+
+
 def _single_list(tools):
     """Reconstruct only the exact pre-serial display options on existing read tools."""
     from .conversation_tool_display import DATABASE, LAYOUTS
-    projected = deepcopy(tools)
+    projected = _before_columns(tools)
     for tool in projected:
         fields = tool["parameters"]["properties"]
         expected = dict(type="string", enum=["data", "context", "list"])
@@ -118,4 +135,4 @@ def matches(service, subject, token, route, tools, revision, key):
     if key not in {watches.CREATE, watches.UPDATE} or not route.get("autonomy"):
         return False
     return any(revision == catalog.revision(service, subject, token, route, project(tools))
-               for project in (_single_list, _previous))
+               for project in (_before_columns, _single_list, _previous))

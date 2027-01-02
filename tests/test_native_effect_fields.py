@@ -168,9 +168,10 @@ def test_review_of_ten_recipients_includes_owner_and_last_account(editor, monkey
     result, = c.call((prefs.RECIPIENTS, {}))
     refs = {p["name"]: p["recipientRef"] for p in result["result"]["items"]}
     c.call((author.INSPECT, dict(draft_id=target["draft_id"])))
-    direct(c, c.op, c.reply, author.SUBMIT, dict(**target, audienceRefs=[refs[n] for n in owners],
+    answer = direct(c, c.op, c.reply, author.SUBMIT, dict(**target, audienceRefs=[refs[n] for n in owners],
            reason="多人送审验收", expected_report_job_id=None), False, display="card")
     (item, body), = present(c.service, OWNER)
+    assert "确认项 · 送审助手草稿" in answer and "核对卡" not in answer
     assert "共享范围：共 11 项" in item["overview"] and "〔1〕本人" in item["summary"]
     assert "〔11〕reader09" in item["summary"] and all(name in item["summary"] for name in owners)
     assert not any(r in item["summary"] for r in refs.values())

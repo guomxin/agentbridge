@@ -714,7 +714,14 @@ export function createDirectory({document,$,state,api,getScope,turn,toast,applyS
     pause.textContent=target?.archived ? "归档中，已暂停同步" :
       target?.paused ? "推送已暂停，可用 /resume 恢复" : "";
     if (!target) {frozenTarget=null;return;}
-    quick.title="仅更改当前宿主（"+hostDisplay(target.instance)+"），不补发历史";
+    const name=hostDisplay(target.instance);
+    quick.title="仅更改当前宿主（"+name+"），不补发历史";
+    quick.ariaLabel=name+" 的 TG 推送";
+    const labels={off:"TG 推送关闭",results:"TG 仅回复",all:"TG 提问和回复"};
+    for (const option of quick.options || []) {
+      const label=name+" · "+labels[option.value];
+      if (option.textContent!==label) option.textContent=label;
+    }
     if (!changingSync) {
       quick.value=target.mode;
       frozenTarget={item:current,target};

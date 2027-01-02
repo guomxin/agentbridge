@@ -194,6 +194,30 @@ def test_legacy_read_offer_still_needs_a_real_owner_click(tmp_path, monkeypatch,
             downstream.assert_called_once()
 
 
+def test_mixed_delivery_labels_match_each_actual_waiting_item():
+    import sqlite3
+    import time
+    from agentbridge.core import conversation_tool_display as display, conversation_tool_plans as plans
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute("CREATE TABLE conversation_actions (kind,task_id,interaction_id,expires,turn,call_id,state,item)")
+    db.execute("CREATE TABLE agent_tasks (task_id,current_interaction_id,status)")
+    db.execute("INSERT INTO agent_tasks VALUES ('task','iid','waiting_user')")
+    calls = []
+    for key, kind in [(forms.KEYS[forms.MEETING], "card"), (plans.PREPARE, "confirm")]:
+        calls.append(dict(key=key, args=dict(display="card"), callId=key))
+        db.execute("INSERT INTO conversation_actions VALUES (?,'task','iid',?,'turn',?,'waiting',0)",
+                   (kind, time.time() + 30, catalog.digest(key)))
+    outputs = [dict(status="succeeded", result=dict(cardPrepared=True)), dict(status="confirmation_required")]
+    first, second = display.ready_card(db, "turn", calls, outputs).splitlines()
+    assert first.startswith("1. 核对卡") and "尚未提交" in first
+    assert second.startswith("2. 确认项") and "任务计划" in second and "核对卡" not in second
+    db.execute("UPDATE conversation_actions SET state='expired' WHERE kind='confirm'")
+    assert not display.ready_card(db, "turn", calls, outputs)
+    db.close()
+
+
 @pytest.mark.parametrize("channel", ["web", "telegram"])
 @pytest.mark.parametrize("count", [1, 2])
 def test_terminal_card_arrives_without_tail_and_late_answer_cannot_reopen(route, channel, monkeypatch, count):
@@ -224,6 +248,7 @@ def test_terminal_card_arrives_without_tail_and_late_answer_cannot_reopen(route,
     proof["snapshotId"] = result["snapshotId"]
     assert not op("finish", **proof, answer="已提交")["allowed"]
     answer = result["directReply"]
+    assert answer.count("核对卡 · ") == count and "尚未提交" in answer and "会议" in answer
     assert op("finish", **proof, answer=answer)["allowed"]
     receipt = dict(answerHash=_hash(answer), presentationVersion=3)
     if channel == "telegram":
