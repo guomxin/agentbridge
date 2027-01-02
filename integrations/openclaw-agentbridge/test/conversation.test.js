@@ -340,6 +340,52 @@ function runtimeTelegram(options = {}) {
   return fixture({complete:assert.fail,open:{...SHARED,history:[],directReply:"<pending>&"},...options});
 }
 
+function nativeStatus(f, overrides={}) {
+  const slash = "agent:main:telegram:slash:501";
+  const message = {sessionKey:slash,from:"telegram:501",senderId:"501",messageId:"123",
+    content:"/status",timestamp:1700000000000,metadata:{originatingChannel:"telegram",originatingTo:"telegram:501"},
+    ...overrides.received};
+  const context = {sessionKey:slash,accountId:"default",channelId:"telegram",conversationId:"telegram:501",
+    ...overrides.context};
+  const ctx = {SessionKey:slash,CommandTargetSessionKey:TG,CommandAuthorized:true,CommandSource:"native",
+    CommandTurn:{authorized:true,body:"/status",kind:"native",source:"native"},SenderId:"501",MessageSid:"123",
+    OriginatingTo:"telegram:501",OriginatingChannel:"telegram",From:"telegram:501",To:"slash:501",
+    ChatType:"direct",AccountId:"default",RawBody:"/status",Timestamp:1700000000000,...overrides.input};
+  if (!overrides.missing) assert.equal(f.plugin.capture(message,context,assert.fail),message.content === "/status");
+  return () => f.plugin.telegram({sessionKey:TG,ctx,sendPolicy:"allow",...overrides.event},
+    {dispatcher:{sendFinalReply:assert.fail}},assert.fail);
+}
+
+test("native status consumes only the exact slash receipt and replies to its private target once", async () => {
+  const log = [];
+  const f = runtimeTelegram({info:line=>log.push(line)});
+  const send = nativeStatus(f);
+  assert.ok((await send()).queuedFinal);
+  assert.ok(!(await send()).queuedFinal);
+  assert.equal(f.native.length,1);
+  assert.equal(f.native[0].replyToId,"123");
+  const [receive] = f.calls;
+  assert.equal(receive.data.inputHash,digest("/status"));
+  assert.equal(receive.data.receivedAt,1700000000);
+  assert.ok(f.calls.some(c=>c.action==="present"));
+  assert.ok(log.some(line=>line.includes('"stage":"intake"')));
+  assert.ok(!log.join("").includes("/status"));
+});
+
+test("native status rejects unproven messages before central intake or private delivery", async () => {
+  for (const fault of [{missing:true},{input:{CommandAuthorized:false}},{input:{MessageSid:"456"}},
+    {input:{CommandTargetSessionKey:"agent:other:telegram:direct:501"}},{input:{SenderId:"502"}},
+    {input:{MessageThreadId:7}},{input:{ParentSessionKey:TG}},{input:{RawBody:"/pending"}},
+    {input:{CommandTurn:undefined}},{context:{accountId:"other"}},{received:{content:"/pending"}},
+    {received:{from:"telegram:502"}},{received:{timestamp:1700000000001}},
+    {event:{isTailDispatch:true}},{event:{sendPolicy:"deny"}}]) {
+    const f = runtimeTelegram();
+    const result = await nativeStatus(f,fault)();
+    assert.ok(result.handled && !result.queuedFinal);
+    assert.deepEqual([...f.calls,...f.native],[]);
+  }
+});
+
 const documents = ["csv", "pdf"].map((type,index) => {
   const body = index ? "%PDF-fixture" : "field\nsynthetic-data";
   return {id:"opaque-"+index,filename:"合成."+type,sha256:digest(body),

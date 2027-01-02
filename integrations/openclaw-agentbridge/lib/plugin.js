@@ -176,7 +176,8 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
     : null;
   coordinator.hostRuntimeReporter = hostRuntimeReporter;
   const conversations = registerConversations(api, {modelId:config.conversationModel,
-    runtimeModel:config.conversationRuntimeModel, router:identityRouter, sharedState, telegramReferenceReply});
+    runtimeModel:config.conversationRuntimeModel, router:identityRouter, sharedState, telegramReferenceReply,
+    bindTelegram:(event, context)=>bindTrustedDeliveryRoute(coordinator,identityRouter,event,context)});
 
   function toolTimingContext(event = {}, context = {}, requireObservedCall = false) {
     const value = {};
@@ -702,6 +703,12 @@ export function registerAgentBridgeInteractions(api, dependencies = {}) {
       if (conversations?.isolated(sessionKey) && channelFromPrivateSessionKey(sessionKey) === "telegram") {
         // A native command callback alone has no confirmed inbound message
         // receipt. Never recover a local card or expose a private queue here.
+        if (action === "status") {
+          try {
+            const result = await conversations.privateStatus(context);
+            if (result) return result;
+          } catch { api.logger.warn("AgentBridge private status unavailable"); }
+        }
         return { text: action === "pending"
           ? "请发 /pending 或「找回原卡」，在统一会话核验并选择原任务。"
           : "请发 /status 查看当前私聊状态，或发 /pending 查找原任务。" };

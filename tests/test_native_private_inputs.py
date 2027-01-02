@@ -260,6 +260,36 @@ def test_private_commands_are_central_only_and_status_is_receipt_bound(conversat
         assert not db.execute("SELECT 1 FROM conversation_resumptions").fetchone()
 
 
+def test_private_status_plugin_has_no_inbox_turn_and_checks_current_route_and_grants(conversation, monkeypatch):
+    from tests.authorization_fixtures import PERMISSIONS, grant_permissions
+
+    service, _, _ = conversation
+    with service.workspace._connect() as db:
+        entry = conv.endpoints(db, OWNER)["openclaw-telegram"]
+        count = db.execute("SELECT COUNT(*) FROM conversation_turns").fetchone()[0]
+    approval = next(x for x in json.loads(os.environ[catalog.ROUTES]) if x["host"] == "openclaw")
+    host = dict(agentHost="openclaw", hostVersion=approval["version"], hostInstanceId=approval["instance"])
+    request = dict(endpointKey=entry["key"], routeRef=entry["routeRef"], toolRoute=ROUTE)
+
+    def status(token=entry["credential"], **updates):
+        return turns.host_call(service.workspace, OWNER, token, host, "privateStatus", dict(request, **updates),
+                               service=service)
+
+    assert status() == turns.STOP
+    enable(monkeypatch, navigation=True, autonomy=True)
+    answer = status()
+    assert answer["mode"] == "status" and "统一会话已连接" in answer["answer"]
+    assert "业务助手" in answer["answer"] and "语雀公共知识库" in answer["answer"]
+    assert "数据库" not in answer["answer"]
+    assert status(routeRef="bad") == status(endpointKey="telegram:*:other") == status("wrong") == turns.STOP
+    assert status(requestKey="tg:synthetic:1") == status(toolRoute=dict(ROUTE, model="other")) == turns.STOP
+    grant_permissions(service.user_grants, OWNER, set(PERMISSIONS) - {"yuque.content.read"})
+    assert "语雀公共知识库" not in status()["answer"]
+    with service.workspace._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM conversation_turns").fetchone()[0] == count
+        assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()
+
+
 @pytest.mark.parametrize("host", HOSTS)
 def test_autonomous_status_projects_only_the_current_directory(conversation, monkeypatch, host):
     from tests.authorization_fixtures import PERMISSIONS, grant_permissions

@@ -50,6 +50,24 @@ def menu_selection(db, row, options, prompt):
     ).fetchone())
 
 
+def status_text(service, subject, token, route, host, *, directory):
+    from . import conversation_tool_catalog as catalog
+
+    name = {"openclaw": "OpenClaw", "nanobot": "NanoBot", "pi": "Pi"}[host]
+    answer = (f"{name} 私聊已绑定，统一会话已连接。发 /pending 查找本会话中的任务，"
+              "回复任务消息发 /continue 查看原卡。/stop 或 /cancel 只申请取消，需在工作台确认。"
+              "暂停推送请用 /pause。")
+    if directory:
+        try:
+            service.user_grants.require_tool(subject, catalog.PROFILE, {})
+            names = {tool["name"] for tool in catalog.definitions(service, subject, token, route)}
+            if catalog.PROFILE in names:
+                answer += "\n本入口可用服务：" + "、".join(catalog.profile_domains(names)) + "。"
+        except (PermissionError, KeyError, ValueError):
+            answer += "\n暂时无法核实可用服务，请稍后重新查看。"
+    return answer
+
+
 def resolve(store, service, host, token, claim, still_active):
     from . import conversation_context as context
     from . import conversation_tasks as tasks
@@ -137,18 +155,8 @@ def resolve(store, service, host, token, claim, still_active):
     except (PermissionError, ValueError, KeyError):
         return deny()
     if action in ("about", "status"):
-        name = {"openclaw": "OpenClaw", "nanobot": "NanoBot", "pi": "Pi"}[row["host"]]
-        answer = (f"{name} 私聊已绑定，统一会话已连接。发 /pending 查找本会话中的任务，"
-                  "回复任务消息发 /continue 查看原卡。/stop 或 /cancel 只申请取消，需在工作台确认。"
-                  "暂停推送请用 /pause。")
-        if text in ("/agentbridge", "/agentbridge status"):
-            try:
-                service.user_grants.require_tool(subject, catalog.PROFILE, {})
-                names = {tool["name"] for tool in catalog.definitions(service, subject, token, route)}
-                if catalog.PROFILE in names:
-                    answer += "\n本入口可用服务：" + "、".join(catalog.profile_domains(names)) + "。"
-            except (PermissionError, KeyError, ValueError):
-                answer += "\n暂时无法核实可用服务，请稍后重新查看。"
+        answer = status_text(service, subject, token, route, row["host"],
+                             directory=text in ("/agentbridge", "/agentbridge status"))
         if action == "status" and reply:
             answer = "已核实被引用的回复已投递到本私聊。业务进度请在原任务中查看。"
         return direct(answer, "continue", "task_status", purpose="task")

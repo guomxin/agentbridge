@@ -8247,6 +8247,44 @@ test("Telegram rewrites only the original target and exact run when delivery put
   coordinator.stopAll();
 });
 
+test("native status without a receipt uses only the authorized private catalog", async () => {
+  const model = "openai/synthetic";
+  const h = fakeApi({autoPoll:false,conversationRuntimeModel:model});
+  h.api.config.agents = {defaults:{model}};
+  h.api.runtime.version = "2026.7.1";
+  const sessionKey = "agent:main:telegram:direct:501";
+  const command = {sessionKey,channel:"telegram",agentId:"main",senderId:"501",from:"telegram:501",
+    to:"telegram:501",accountId:"default",args:"status",commandBody:"/agentbridge status",isAuthorizedSender:true};
+  const binding = {key:"telegram:*:501",channel:"telegram",senderId:"501"};
+  const calls = [];
+  const client = {async callTool(name, params) {
+    calls.push([name,params]);
+    return {mode:"status",answer:"本入口可用服务：业务助手。"};
+  }};
+  const identity = {bound:true,binding,client};
+  const router = {enabled:true,resolve:()=>identity,resolvePinnedSession:()=>identity,
+    endpointKeyForSession:()=>binding.key};
+  const coordinator = registerAgentBridgeInteractions(h.api, {identityRouter:router});
+  coordinator.statusForSession = coordinator.pendingForSession = assert.fail;
+  try {
+    for (const patch of [{from:"telegram:502"},{isAuthorizedSender:false},{to:"telegram:502"},
+      {senderId:"502"},{accountId:"other"},{messageThreadId:42},{commandBody:"/agentbridge pending"},
+      {args:"pending"},{agentId:"other"}]) {
+      assert.ok(!(await h.command.handler({...command,...patch})).text.includes("本入口可用服务"));
+    }
+    assert.equal(calls.length,0);
+    assert.match((await h.command.handler(command)).text,/本入口可用服务/);
+    assert.equal(calls.length,1);
+    const [[name,{action,data}]] = calls;
+    assert.equal(name,"agentbridge_host_conversation");
+    assert.equal(action,"privateStatus");
+    assert.deepEqual(Object.keys(data).sort(),["endpointKey","routeRef","toolRoute"]);
+    router.resolve = () => ({bound:false});
+    assert.ok(!(await h.command.handler(command)).text.includes("本入口可用服务"));
+    assert.equal(calls.length,1);
+  } finally { coordinator.stopAll(); }
+});
+
 test("native private command callbacks without message receipts never disclose the host queue", async () => {
   const model = "agentbridge-shared/synthetic";
   const harness = fakeApi({autoPoll:false, conversationRuntimeModel:model});

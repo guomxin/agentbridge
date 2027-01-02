@@ -878,10 +878,15 @@ def _operate(db, row, action, data, service, host=None, token=None):
 
 def host_call(store, subject, token, host, action, data, *, service=None):
     key, endpoint = data.get("requestKey"), data.get("endpointKey")
-    if not isinstance(key, str) or not isinstance(endpoint, str):
+    status_only = action == "privateStatus"
+    if not isinstance(endpoint, str) or not status_only and not isinstance(key, str):
         return STOP
     tg = endpoint.startswith("telegram:")
-    if tg and not re.fullmatch("tg:" + re.escape(endpoint[9:]) + ":[1-9][0-9]{0,17}", key):
+    if status_only:
+        if (not tg or host["agentHost"] != "openclaw" or service is None
+                or set(data) != {"endpointKey", "routeRef", "toolRoute"}):
+            return STOP
+    elif tg and not re.fullmatch("tg:" + re.escape(endpoint[9:]) + ":[1-9][0-9]{0,17}", key):
         return STOP
     if not tg and action == "open" and not key.startswith("shared:"):
         return LEGACY
@@ -889,13 +894,13 @@ def host_call(store, subject, token, host, action, data, *, service=None):
     if gateway and host["hostInstanceId"] != "openclaw-gateway":
         return STOP
     _, instance = instance_key(host["agentHost"], host["hostInstanceId"])
-    if tg and gateway:
+    if tg and gateway and not status_only:
         # OpenClaw keys carry an account alias, not the numeric Bot id.
         # Keep their receipt namespace distinct from Pi and NanoBot.
         key = "oc:" + key
         data = {**data, "requestKey": key}
     # Delivery and generation checks don't need the global writer lock.
-    read_only = action in ("deliver", "generationStatus")
+    read_only = status_only or action in ("deliver", "generationStatus")
     stop_turn_id = None
     tx = store._connect() if read_only else store_transaction(store)
     with tx as db:
@@ -918,6 +923,23 @@ def host_call(store, subject, token, host, action, data, *, service=None):
         if gateway and tg and (not route.get("routeRef") or route["routeRef"] != data.get("routeRef")):
             return STOP
         eid = route["id"]
+        if status_only:
+            # Plugin callbacks have no Telegram message receipt. Never enter
+            # the turn state machine or advance an account or message cursor.
+            from . import conversation_commands, conversation_tool_catalog as catalog
+
+            cid = conv.cursor(db, subject, eid)["active"]
+            selected = catalog.select(dict(subject=subject, channel="telegram"), host, 1, data["toolRoute"])
+            if (not cid or route["channel"] != "telegram" or not selected
+                    or not heads.access(db, cid, routes, eid)
+                    or conv.approved_tool_route(db, subject, route, "navigation", selected=selected) != selected):
+                return STOP
+            try:
+                catalog.verify(service, subject, host, token)
+                text = conversation_commands.status_text(service, subject, token, selected, "openclaw", directory=True)
+            except (PermissionError, KeyError, ValueError):
+                return STOP
+            return dict(mode="status", answer=text)
         if tg and action == "receive":
             return _receive(db, subject, routes, route, data, service)
         row = db.execute(

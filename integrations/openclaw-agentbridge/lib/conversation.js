@@ -13,6 +13,7 @@ const PROVIDER = "agentbridge-shared";
 const ENGINE = "agentbridge-interactions";
 const WEB = /^agent:[^:]+:agentbridge-workspace:direct:/iu;
 const TG = /^agent:[^:]+:telegram:(?:direct|dm):([1-9][0-9]*)$/iu;
+const SLASH = /^agent:([^:]+):telegram:slash:([1-9][0-9]*)$/u;
 const COMMAND = /^\/(?:threads|private|pause|resume|use(?: [0-9a-f]{8})?|newchat(?: .{1,48})?)$/u;
 const NAVIGATION = /^\/(?:pending|continue|stop|cancel|status|start|agentbridge(?: pending| status)?)$/u;
 const MARKER = "[AgentBridge 已隔离的共享文字]";
@@ -79,7 +80,7 @@ function pinnedDefault(config, pinned) {
     (config.agents?.list || []).every(agent => !agent.model || selected(agent.model));
 }
 
-export function registerConversations(api, {modelId, runtimeModel, router, sharedState, telegramReferenceReply, loadRuntimeSdk}) {
+export function registerConversations(api, {modelId, runtimeModel, router, sharedState, telegramReferenceReply, loadRuntimeSdk, bindTelegram}) {
   if (!modelId && !runtimeModel) return null;
   const ready = () => runtimeModel ? !modelId &&
     pinnedDefault(api.runtime?.config?.current?.() || api.config, runtimeModel) :
@@ -150,7 +151,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
   function capture(event, context, resume) {
     const key = event.sessionKey || context.sessionKey;
     if (WEB.test(key)) return isolated(key);
-    if (!TG.test(key)) return false;
+    if (!TG.test(key) && !(SLASH.test(key) && event.content === "/status")) return false;
     if (context.channelId === "telegram" && event.messageId) {
       received.set(JSON.stringify([key,String(event.messageId)]), {event,context,resume});
       if (received.size > 512) received.delete(received.keys().next().value);
@@ -209,15 +210,77 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       files, display?.parts, revalidate);
   }
 
+  // Native /status has its own slash key. A full private target is trusted
+  // only after both SDK hooks agree on the original message and sender.
+  function nativeTarget(key, sender, id, input, source, event) {
+    const slash = SLASH.exec(input.SessionKey);
+    const cmd = input.CommandTurn, message = source?.event, channel = source?.context;
+    if (!message || !slash || slash[1] !== key.split(":")[1] || slash[2] !== sender ||
+        input.CommandTargetSessionKey !== key || input.CommandSource !== "native" ||
+        input.CommandAuthorized !== true || cmd?.kind !== "native" || cmd.source !== "native" ||
+        cmd.authorized !== true || cmd.body !== "/status" || input.RawBody !== cmd.body ||
+        input.To !== "slash:" + sender || input.ChatType !== "direct" || input.ParentSessionKey ||
+        input.ModelParentSessionKey || input.OriginatingChannel !== "telegram" ||
+        input.OriginatingTo !== "telegram:" + sender || input.From !== input.OriginatingTo ||
+        String(input.SenderId) !== sender || message.sessionKey !== input.SessionKey ||
+        channel.sessionKey !== input.SessionKey || message.content !== cmd.body ||
+        channel.channelId !== "telegram" || peer(channel.conversationId) !== sender ||
+        peer(message.senderId) !== sender || peer(message.from) !== sender ||
+        !sameTelegramAccount(channel.accountId,input.AccountId) ||
+        !Number.isSafeInteger(input.Timestamp) || message.timestamp !== input.Timestamp ||
+        !/^[1-9][0-9]{0,17}$/u.test(id) || !plainDispatch(input,id,cmd.body) ||
+        !plainMessage(message,channel) || event.isTailDispatch || event.sendPolicy !== "allow" ||
+        [message.threadId,channel.threadId,input.MessageThreadId,event.originatingThreadId].some(v=>v!=null))
+      return false;
+    bindTelegram?.({sessionKey:key, senderId:sender}, {channelId:"telegram",
+      conversationId:input.OriginatingTo,accountId:input.AccountId});
+    return true;
+  }
+
+  async function privateStatus(ctx) {
+    const key = ctx.sessionKey, sender = TG.exec(key)?.[1];
+    if (!sender || !ready() || ctx.agentId !== key.split(":")[1] || ctx.channel !== "telegram" ||
+        ctx.isAuthorizedSender !== true || String(ctx.senderId) !== sender ||
+        ctx.from !== "telegram:" + sender || ctx.to !== ctx.from ||
+        ctx.messageThreadId != null || ctx.threadParentId != null ||
+        !["/agentbridge","/agentbridge status"].includes(ctx.commandBody)) return;
+    // No message id/time is available here. No synthetic turn, delivery receipt or private queue.
+    const identity = router.resolve({sessionKey:key,channel:"telegram",senderId:sender,accountId:ctx.accountId});
+    const endpointKey = identity?.binding?.key;
+    const live = () => api.runtime?.config?.current?.() || api.config;
+    const routeRef = telegramBotRouteRef(live(),ctx.accountId,sender);
+    const current = () => {
+      const pinned = router.resolvePinnedSession({sessionKey:key,channel:"telegram",accountId:ctx.accountId});
+      return ready() && pinned?.bound && pinned.binding.key === endpointKey && pinned.client === identity.client &&
+        router.endpointKeyForSession(key) === endpointKey && pinned.binding.channel === "telegram" &&
+        String(pinned.binding.senderId) === sender && sameTelegramAccount(ctx.accountId,pinned.binding.accountId) &&
+        telegramBotRouteRef(live(),ctx.accountId,sender) === routeRef;
+    };
+    const selected = toolRoute(true);
+    if (!identity?.bound || !endpointKey || !routeRef || !selected || !current()) return;
+    const reply = await conversationCall(identity.client,"privateStatus",{endpointKey,routeRef,toolRoute:selected});
+    if (current() && reply?.mode === "status" && typeof reply.answer === "string" && reply.answer.length <= 2000)
+      return {text:reply.answer};
+  }
+
   async function telegram(event, context, legacy) {
     const input = event.ctx || {}, key = event.sessionKey || input.SessionKey;
     const sender = TG.exec(key)?.[1];
+    if (!sender && SLASH.test(input.SessionKey) && input.RawBody === "/status")
+      return {handled:true,queuedFinal:false,counts:{tool:0,block:0,final:0}};
     if (!sender) return WEB.test(key) && isolated(key) ? undefined : legacy();
     const id = String(input.MessageSidFull ?? input.MessageSid ?? input.MessageSidFirst ?? "");
-    const index = JSON.stringify([key,id]);
+    const slash = SLASH.test(input.SessionKey);
+    const index = JSON.stringify([slash ? input.SessionKey : key,id]);
     const source = received.get(index);
     received.delete(index);
-    let senderForTurn;
+    const startIntake = performance.now();
+    if (slash && !nativeTarget(key,sender,id,input,source,event)) {
+      api.logger.warn("AgentBridge shared Telegram rejected native command evidence");
+      return {handled:true,queuedFinal:false,counts:{tool:0,block:0,final:0}};
+    }
+    const target = slash ? {...event,ctx:{...input,SessionKey:key}} : event;
+    let senderForTurn, intake = "source";
     const dispatch = async text => {
       let sent = false;
       const route = routes.get(key);
@@ -244,6 +307,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     };
     const reply = reason => {
       const stopped = install(key, {...stopTicket(reason),sourceId:id,runId:event.runId});
+      stopped.trace?.("intake",intake,startIntake);
       return dispatch(stopped.reason);
     };
     try {
@@ -253,12 +317,13 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       const endpointKey = router.endpointKeyForSession(key);
       const account = source?.context?.accountId;
       if (!source || !identity?.bound || !endpointKey || !/^[1-9][0-9]*$/u.test(id) ||
-          input.SessionKey !== key || input.ChatType !== "direct" || input.ParentSessionKey ||
+          target.ctx.SessionKey !== key || input.ChatType !== "direct" || input.ParentSessionKey ||
           binding.channel !== "telegram" || String(binding.senderId) !== sender ||
           peer(receivedMessage.senderId) !== sender || peer(receivedMessage.from) !== sender ||
           peer(input.From) !== sender || peer(source.context.conversationId) !== sender ||
           !sameTelegramAccount(account, binding.accountId) || !sameTelegramAccount(account, input.AccountId) ||
           event.isTailDispatch || event.sendPolicy !== "allow") return reply();
+      intake = "identity";
       const {routeRef, native} = await authorizeConversation(api.config,identity.client,binding);
       if (!routeRef || routeRef !== telegramBotRouteRef(api.config,account,sender)) return reply();
       const requestKey = "tg:" + endpointKey.slice(9) + ":" + id;
@@ -282,9 +347,12 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
         {kind:"unsupported"};
       const scope = {endpointKey,requestKey,routeRef};
       if (runtimeModel || native && telegramReferenceReply?.sharedSender) {
-        senderForTurn = await telegramReferenceReply.sharedSender(event, context,
+        intake = "sender";
+        senderForTurn = await telegramReferenceReply.sharedSender(target, context,
           {sessionKey:key,sourceId:id,routeRef,endpointKey});
       }
+      if (slash && !senderForTurn) return reply();
+      intake = senderForTurn ? "central" : "no_sender";
       const decision = await conversationCall(identity.client,"receive",{...scope,receivedAt,...intent,headProtocol:1});
       // A pre-upgrade response must never release the raw Telegram update
       // into the host's private transcript, even if the user quoted a message.
@@ -294,6 +362,7 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
       const route = install(key,{mode:"pending", client:identity.client, bindingKey:binding.key, message, sourceId:id,
         privateSender:Boolean(senderForTurn), toolRoute:toolRoute(native),
         scope:{...scope,runId:randomUUID()}});
+      route.trace?.("intake",senderForTurn ? "accepted" : "no_sender",startIntake);
       if (!runtimeModel) {
         if (senderForTurn) documentSenders.set(route, senderForTurn);
         return undefined;
@@ -442,5 +511,5 @@ export function registerConversations(api, {modelId, runtimeModel, router, share
     await route?.stop?.();
     return reply(UNAVAILABLE);
   }
-  return {bind, capture, telegram, beforeReply, isolated, end, delivery};
+  return {bind, capture, telegram, privateStatus, beforeReply, isolated, end, delivery};
 }
