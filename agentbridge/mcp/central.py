@@ -95,7 +95,11 @@ from agentbridge.adapters.seeyon_pending_actions import (
     ANNUAL_LEAVE_QUOTA_APPROVAL_PREPARE_CAPABILITY,
     ANNUAL_LEAVE_QUOTA_APPROVE_CAPABILITY,
     PRODUCT_INITIATION_APPROVAL_PREPARE_CAPABILITY,
+    RESEARCH_PROJECT_APPROVAL_PREPARE_CAPABILITY,
+    CONFIG_LIBRARY_APPROVAL_PREPARE_CAPABILITY,
     PRODUCT_INITIATION_APPROVE_CAPABILITY,
+    RESEARCH_PROJECT_APPROVE_CAPABILITY,
+    CONFIG_LIBRARY_APPROVE_CAPABILITY,
     OVERTIME_APPROVAL_PREPARE_CAPABILITY,
     OVERTIME_APPROVE_CAPABILITY,
     RESIGNATION_APPROVAL_PREPARE_CAPABILITY,
@@ -289,6 +293,8 @@ AGENT_FACING_TOOL_SCOPE_REQUIREMENTS: Mapping[str, frozenset[str]] = {
     "oa_leave_approval_prepare": frozenset({"oa:write:approval"}),
     "oa_annual_leave_quota_approval_prepare": frozenset({"oa:write:approval"}),
     "oa_product_initiation_approval_prepare": frozenset({"oa:write:approval"}),
+    "oa_research_project_approval_prepare": frozenset({"oa:write:approval"}),
+    "oa_config_library_approval_prepare": frozenset({"oa:write:approval"}),
     "oa_resignation_approval_prepare": frozenset({"oa:write:approval"}),
     "oa_work_handover_approval_prepare": frozenset({"oa:write:approval"}),
     "oa_flight_application_approval_prepare": frozenset({"oa:write:approval"}),
@@ -1663,6 +1669,40 @@ def create_central_mcp_server(
                 "initiation request, and verify complete pending absence and exact done identity."
             ),
             "commit_capability": PRODUCT_INITIATION_APPROVE_CAPABILITY,
+        },
+        {
+            "prepare_tool_name": "oa_research_project_approval_prepare",
+            "prepare_title": "Prepare OA Research Project Approval",
+            "prepare_description": (
+                "Bind one exact pending research project approval (研发项目立项书). "
+                "Verify the read-only 审批 node and freeze project dates, manager, effort, tasks, configuration library and linked product. "
+                "Pass any opinion already supplied by the user."
+            ),
+            "prepare_capability": RESEARCH_PROJECT_APPROVAL_PREPARE_CAPABILITY,
+            "commit_tool_name": "oa_research_project_approve",
+            "commit_title": "Approve Authorized OA Research Project Request",
+            "commit_description": (
+                "Consume one approved authorization, approve the exact frozen research project "
+                "request, and verify complete pending absence and exact done identity."
+            ),
+            "commit_capability": RESEARCH_PROJECT_APPROVE_CAPABILITY,
+        },
+        {
+            "prepare_tool_name": "oa_config_library_approval_prepare",
+            "prepare_title": "Prepare OA Config Library Approval",
+            "prepare_description": (
+                "Bind one exact pending config library approval (配置库申请单). "
+                "Verify the read-only 研发审核 node and freeze product, library type, development groups, members and subsystems. "
+                "Pass any opinion already supplied by the user."
+            ),
+            "prepare_capability": CONFIG_LIBRARY_APPROVAL_PREPARE_CAPABILITY,
+            "commit_tool_name": "oa_config_library_approve",
+            "commit_title": "Approve Authorized OA Config Library Request",
+            "commit_description": (
+                "Consume one approved authorization, approve the exact frozen config library "
+                "request, and verify complete pending absence and exact done identity."
+            ),
+            "commit_capability": CONFIG_LIBRARY_APPROVE_CAPABILITY,
         },
         {
             "prepare_tool_name": "oa_work_handover_approval_prepare",
@@ -3367,7 +3407,7 @@ def create_central_mcp_server(
         workflow_types: list[Literal[
             "missed_punch", "efficiency_data", "travel_expense", "business_trip",
             "business_settlement", "labor_contract_renewal", "intellectual_property_declaration", "intellectual_property_reward", "overtime",
-            "leave", "annual_leave_quota", "product_initiation", "resignation", "work_handover", "flight_application", "attendance_confirmation",
+            "leave", "annual_leave_quota", "product_initiation", "research_project", "config_library", "resignation", "work_handover", "flight_application", "attendance_confirmation",
             "weekly_report", "quarterly_performance", "standard_collaboration",
         ]] | None = None,
         keyword: Annotated[str | None, Field(max_length=200)] = None,

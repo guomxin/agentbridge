@@ -356,16 +356,21 @@ def test_backward_compat_and_permission_filtering(oa_lab, monkeypatch):
              turnId=opened_dis["turnId"], snapshotId=opened_dis["snapshotId"])
 
 
-def test_product_shorthand_lookup_is_a_workflow_filter_and_retains_source_numbers(oa_lab):
-    oa_lab.oa.add_affair("synthetic-product", profile="product_initiation")
-    req, opened = oa_lab.open_turn("帮我查一下 OA 待办里有没有产品审批单，先只查，不建卡")
+@pytest.mark.parametrize("profile,query,label", [
+    ("product_initiation", "产品审批单", "产品立项审批"),
+    ("research_project", "研发项目立项书", "研发项目立项书"),
+    ("config_library", "配置库申请单", "配置库申请单"),
+])
+def test_workflow_lookup_filters_and_retains_source_numbers(oa_lab, profile, query, label):
+    oa_lab.oa.add_affair("synthetic-product", profile=profile)
+    req, opened = oa_lab.open_turn(f"帮我查一下 OA 待办里有没有{query}，先只查，不建卡")
     response = oa_lab.op(
         req, "propose", turnId=opened["turnId"], snapshotId=opened["snapshotId"],
-        proposal={"action": "oa_pending_lookup", "arguments": {"workflow_type": "产品审批单"}},
+        proposal={"action": "oa_pending_lookup", "arguments": {"workflow_type": query}},
     )
     assert response["mode"] == "direct"
     answer = response["directReply"]
-    assert "类别「产品立项审批」" in answer and "第 3 项" in answer and "月度考勤" not in answer
+    assert f"类别「{label}」" in answer and "第 3 项" in answer and "月度考勤" not in answer
     assert oa_lab.op(req, "finish", turnId=opened["turnId"], snapshotId=response["snapshotId"],
                      answer=answer) == {"allowed": True}
     assert not oa_lab.oa.writes

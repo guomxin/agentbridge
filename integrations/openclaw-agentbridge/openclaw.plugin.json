@@ -24,6 +24,8 @@
       "oa_leave_approval_prepare",
       "oa_annual_leave_quota_approval_prepare",
       "oa_product_initiation_approval_prepare",
+      "oa_research_project_approval_prepare",
+      "oa_config_library_approval_prepare",
       "oa_work_handover_approval_prepare",
       "oa_flight_application_approval_prepare",
       "oa_attendance_confirmation_prepare",

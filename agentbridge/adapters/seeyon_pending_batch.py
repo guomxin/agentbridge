@@ -15,7 +15,7 @@ PENDING_BATCH_TYPES = (
     "meeting_reply", "missed_punch", "efficiency_data", "travel_expense", "business_trip", "business_settlement",
     "labor_contract_renewal",
     "intellectual_property_declaration", "intellectual_property_reward", "overtime", "leave", "annual_leave_quota",
-    "product_initiation", "resignation", "work_handover",
+    "product_initiation", "research_project", "config_library", "resignation", "work_handover",
     "flight_application",
     "attendance_confirmation", "weekly_report", "quarterly_performance", "standard_collaboration",
 )
@@ -58,13 +58,14 @@ def _supports_pending_category(row: dict) -> bool:
 
 def _profile(row):
     title = str(row.get("title") or "")
-    return (
-        {"profile": "meeting_reply", "prepare_capability": "oa.meeting.reply.prepare",
-         "commit_capability": "oa.meeting.reply"} if str(row.get("category") or "").strip() == "会议" else
-        {"profile": "missed_punch", "prepare_capability": MISSED_PUNCH_APPROVAL_PREPARE_CAPABILITY,
-         "commit_capability": MISSED_PUNCH_APPROVE_CAPABILITY}
-        if "补签申请单" in title else pending_action_profile_for_title(title)
-    )
+    if str(row.get("category") or "").strip() == "会议":
+        return {"profile": "meeting_reply", "prepare_capability": "oa.meeting.reply.prepare",
+                "commit_capability": "oa.meeting.reply"}
+    candidate = pending_action_profile_for_title(title)
+    if "补签申请单" in title and (candidate or {}).get("profile") not in {"research_project", "config_library"}:
+        return {"profile": "missed_punch", "prepare_capability": MISSED_PUNCH_APPROVAL_PREPARE_CAPABILITY,
+                "commit_capability": MISSED_PUNCH_APPROVE_CAPABILITY}
+    return candidate
 
 
 def pending_workflow(row):

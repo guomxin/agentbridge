@@ -7,7 +7,7 @@ import { interactionActionLabel as workspaceLabel, displayTaskTitle } from "../.
 test("all registered business entry labels match Workspace and never borrow a final action label", () => {
   const schema = JSON.parse(readFileSync(new URL('../../../schemas/agent-host/v1/interaction-presentation.schema.json',import.meta.url)));
   const profiles = schema.properties.display.properties.businessView.properties.profileId.enum;
-  assert.equal(profiles.length,31);
+  assert.equal(profiles.length,33);
   for (const profileId of profiles) {
     let recognized=0;
     for (const viewKind of ['work_log','meeting_room','approval','form','future']) {
@@ -104,4 +104,16 @@ test("product initiation uses the verified review label before authorization", (
       profileId: "oa.product_initiation.acknowledgement"}}), "填写信息");
   }
   assert.equal(displayTaskTitle("Prepare OA Product Initiation Approval"), "OA 产品立项审批");
+});
+
+test("R&D review entries are distinct from product initiation", () => {
+  assert.equal(displayTaskTitle("Prepare OA Research Project Approval"), "OA 研发项目立项审批");
+  assert.equal(displayTaskTitle("Prepare OA Config Library Approval"), "OA 配置库申请审批");
+  for (const [kind, expected] of [["research_project", "核对研发项目立项"], ["config_library", "核对配置库申请"]]) {
+    const businessView = {schemaVersion: "agentbridge.business-view.v1", profileVersion: "1",
+      profileId: `oa.${kind}.approval`, viewKind: "approval", entryLabel: "同意立项"};
+    for (const label of [interactionActionLabel, workspaceLabel]) {
+      assert.equal(label("business_input", {businessView}), expected);
+    }
+  }
 });

@@ -147,7 +147,7 @@ CONTRACT["capability_permissions"].update({SP: SC, SC: SC})
 CONTRACT["planning"].update(SETTLEMENT["planning"])
 
 # Each additional approval has its own frozen form, permission and review contract.
-APPROVAL_EXTENSIONS = ("annual_leave_quota", "product_initiation")
+APPROVAL_EXTENSIONS = ("annual_leave_quota", "product_initiation", "research_project", "config_library")
 for profile in APPROVAL_EXTENSIONS:
     extension = json.loads((Path(__file__).parent / f"fixtures/oa_{profile}_contract.json").read_text())
     prepare, commit = f"oa.{profile}.approval.prepare", f"oa.{profile}.approve"
@@ -239,11 +239,11 @@ def test_oa_write_fixture_remains_the_frozen_5020bf6_contract():
     assert hashlib.sha256(CONTRACT_BYTES).hexdigest() == (
         "5815e56c49564f20a8b67a0acb588a84c0937b6a8a958f53d7725ccd69606d3e"
     )
-    assert len(SPECS) == 60
-    assert len(DEFINITIONS) == 31
-    assert len(CONTRACT["commits"]) == 29
-    assert sum("preflight_function" in definition for _, definition in CONTRACT["definitions"]) == 19
-    assert len(PREFLIGHT_PREPARES) == 19
+    assert len(SPECS) == 64
+    assert len(DEFINITIONS) == 33
+    assert len(CONTRACT["commits"]) == 31
+    assert sum("preflight_function" in definition for _, definition in CONTRACT["definitions"]) == 21
+    assert len(PREFLIGHT_PREPARES) == 21
 
 
 def test_full_registry_catalog_and_scope_insertion_orders_are_unchanged():
@@ -380,14 +380,14 @@ def test_new_declarations_project_the_frozen_pair_or_alias_contract(prepare_name
 
 def test_unified_declarations_cover_all_pairs_and_two_prepare_aliases():
     assert list(OA_WRITE_DECLARATIONS) == NEW_PREPARES
-    assert len(PAIR_PREPARES) == 25
+    assert len(PAIR_PREPARES) == 27
     specs = oa_write_capability_specs_by_name()
     expected_names = {
         name for prepare in NEW_PREPARES
         for name in (prepare, DEFINITIONS[prepare]["commit_capability"])
     }
     assert set(specs) == expected_names
-    assert len(specs) == 52
+    assert len(specs) == 56
     for name, spec in specs.items():
         assert spec.to_dict() == SPECS[name]
         _change_schema(spec)

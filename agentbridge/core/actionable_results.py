@@ -23,9 +23,9 @@ from agentbridge.core.task_state_rules import TERMINAL_TASK_STATUSES
 
 
 SKILL_ID = "oa-pending"
-# Reviewed bundled oa-pending 1.5.3, including its explicit execution limits.
+# Reviewed bundled oa-pending 1.5.4, including its explicit execution limits.
 # Keep a fixed full-bundle pin: published/customized bundles need route review.
-REVIEWED_SKILL_HASH = "1f0b590c335e3a76ec04f468fe7b7bbceaefb1d955b2e01057fd2268ba470d68"
+REVIEWED_SKILL_HASH = "883def762e085e71b528741c6dfb54581fc1e3edb235ca58683342f87a34286d"
 SOURCE_TTL_SECONDS = 600
 COMMAND_KIND = "oa_pending_prepare"
 _MUTABLE_COMMAND_FIELDS = {"state", "operationId", "error"}
@@ -35,6 +35,8 @@ _LABELS = {
     "business_trip": "出差审批", "labor_contract_renewal": "合同续签",
     "business_settlement": "业务结算单", "intellectual_property_declaration": "知识产权申报", "intellectual_property_reward": "知识产权奖励",
     "product_initiation": "产品立项审批",
+    "research_project": "研发项目立项审批",
+    "config_library": "配置库申请审批",
     "overtime": "加班审批", "leave": "请假审批", "annual_leave_quota": "年假剩余额度处理",
     "resignation": "离职审批", "work_handover": "工作交接", "flight_application": "乘机申请",
     "attendance_confirmation": "考勤确认", "weekly_report": "周报阅办", "quarterly_performance": "季度绩效阅办", "standard_collaboration": "协同审批",

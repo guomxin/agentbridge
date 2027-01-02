@@ -328,6 +328,26 @@ class ActionableResultsTests(unittest.TestCase):
             self.queue({**body, "requestKey": uuid4().hex})
         self.assertEqual(len(self.fixture.oa.writes), 0)
 
+    def test_research_approvals_require_separate_grants_even_for_matching_product_names(self):
+        for kind in ("research_project", "config_library"):
+            self.fixture.oa.add_affair("synthetic-" + kind, profile=kind)
+        self.source = self.fixture.add_query_case(case_key=uuid4().hex)
+        base = ["oa.workflow.read", "oa.product_initiation.approve", "oa.standard_collaboration.approve"]
+        for index, kind in ((-2, "research_project"), (-1, "config_library")):
+            grant_permissions(self.service.user_grants, OWNER, base + [f"oa.{kind}.approve"])
+            self.assertEqual(self.groups()[0]["targets"][index]["workflowType"], kind)
+            other = -1 if index == -2 else -2
+            self.assertFalse(self.groups()[0]["targets"][other]["enabled"])
+            with self.assertRaises(PermissionError):
+                self.queue(self.body((-2, -1)))
+        for index, kind in ((-2, "research_project"), (-1, "config_library")):
+            grant_permissions(self.service.user_grants, OWNER, base + [f"oa.{kind}.approve"])
+            queued = self.queue(self.body((index,)))
+            self.assertEqual(self.command(queued)["capabilityName"], f"oa.{kind}.approval.prepare")
+            self.assertEqual(self.execute(queued)["status"], "requires_user_action")
+        self.assertEqual(self.count("write_authorizations"), 0)
+        self.assertEqual(len(self.fixture.oa.writes), 0)
+
     def test_product_initiation_selection_requires_its_independent_approval_permission(self):
         self.fixture.oa.add_affair("synthetic-product", profile="product_initiation")
         self.source = self.fixture.add_query_case(case_key=uuid4().hex)

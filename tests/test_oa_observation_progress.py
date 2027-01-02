@@ -40,7 +40,7 @@ def save(ctx, kind, affair, phases, *, principal="Alice", state="consumed", veri
 def item(ctx, name, user="user-a"):
     data = progress.progress(ctx.service.db_path, user_subject=user)
     assert "private" not in str(data) and "Alice" not in str(data) and "user-a" not in str(data)
-    assert len(data["items"]) == data["total"] == 25
+    assert len(data["items"]) == data["total"] == 27
     return next(row for row in data["items"] if row["capability"] == name)
 
 

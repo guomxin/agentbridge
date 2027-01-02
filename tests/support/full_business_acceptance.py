@@ -28,12 +28,14 @@ from tests.test_seeyon_flight_application import FlightFrame, snapshot as flight
 from tests.test_seeyon_missed_punch import FakeAdapter as MissedAdapter, FakeApprovalPage
 from tests.test_seeyon_business_settlement import SettlementFrame, snapshot as settlement_snapshot
 from tests.test_seeyon_annual_leave_quota import AnnualLeaveQuotaFrame, snapshot as annual_leave_quota_snapshot
+from tests.test_seeyon_research_forms import ResearchFrame, research_case
 from tests.test_seeyon_product_initiation import ProductInitiationFrame, product_initiation_case
 from tests.test_seeyon_quarterly_performance import PerformanceFrame, snapshot as performance_snapshot
 from tests.test_seeyon_intellectual_property_reward import RewardFrame, snapshot as reward_snapshot
 
 # Preserve ALL_PENDING_PROFILES as the historical 14-type benchmark contract.
-FULL_REVIEW_PROFILES = (*ALL_PENDING_PROFILES, "business_settlement", "annual_leave_quota", "product_initiation", "quarterly_performance",
+FULL_REVIEW_PROFILES = (*ALL_PENDING_PROFILES, "business_settlement", "annual_leave_quota", "product_initiation",
+                        "research_project", "config_library", "quarterly_performance",
                         "intellectual_property_reward")
 
 
@@ -101,6 +103,9 @@ def oa_case(profile, affair_id):
         attitudes = ["agree", "disagree"] if profile in {"business_settlement", "annual_leave_quota"} else []
         fixture["signals"].update(node_policy=node_policy, node_policy_name=node_policy_name, attitude_codes=attitudes)
         fixture["signals"]["identity"].update(template_id=module.TEMPLATE_ID, form_app_id=module.FORM_APP_ID, body_type="20")
+    elif profile in {"research_project", "config_library"}:
+        fixture, data = research_case(profile)
+        fixture.update(profile=profile, row_snapshot=data)
     elif profile == "product_initiation":
         fixture, data = product_initiation_case()
         fixture.update(profile=profile, row_snapshot=data)
@@ -154,6 +159,7 @@ class FullOaPage(SyntheticOaPage):
                 return [FlightFrame(fixture["row_snapshot"])]
             frame = {"business_settlement": SettlementFrame, "annual_leave_quota": AnnualLeaveQuotaFrame,
                      "product_initiation": ProductInitiationFrame,
+                     "research_project": ResearchFrame, "config_library": ResearchFrame,
                      "quarterly_performance": PerformanceFrame, "intellectual_property_reward": RewardFrame}.get(fixture["profile"])
             if frame:
                 return [frame(fixture["row_snapshot"])]

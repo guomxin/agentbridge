@@ -55,6 +55,8 @@ test("all native authorization paths keep the exact approved URL and business-sp
     ["oa.business_settlement.approve", "核对业务结算单"],
     ["oa.annual_leave_quota.approve", "核对年假剩余额度处理"],
     ["oa.product_initiation.approve", "核对产品立项"],
+    ["oa.research_project.approve", "核对研发项目立项"],
+    ["oa.config_library.approve", "核对配置库申请"],
     ["oa.quarterly_performance.acknowledge", "核对季度绩效"],
     ["oa.intellectual_property_reward.acknowledge", "核对知识产权奖励并阅办"],
     ["oa.weekly_report.acknowledge", "核对周报"],

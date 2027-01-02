@@ -808,7 +808,7 @@ test('product initiation separates pending and application dates and links to th
 });
 
 test('all registered review layouts expose their existing key facts without editable decisions', () => {
-  assert.equal(Object.keys(REVIEW_DESIGNS).length, 26);
+  assert.equal(Object.keys(REVIEW_DESIGNS).length, 28);
   for (const [kind, design] of Object.entries(REVIEW_DESIGNS)) {
     const document = createDocument(), target = document.createElement('div');
     target.querySelectorAll = () => [];
@@ -1534,4 +1534,25 @@ test('approval facts link to the exact original and disappear after a manual edi
   assert.ok(descendants(target).some(n => n.id === link.href.slice(1)));
   renderEvidence(document, target, review, review.kind);
   assert.doesNotMatch(target.textContent, /审批意见依据|第 3 版/);
+});
+
+test('R&D cards highlight the selected option and keep detail rows distinct', () => {
+  for (const [kind, label, value] of [['research_project', '是否新建配置库', '否'], ['config_library', '产品库属性', '新建']]) {
+    const document = createDocument(), target = document.createElement('div');
+    target.querySelectorAll = () => [];
+    const fields = [{label, value}];
+    renderEvidence(document, target, {fields:[
+      {label:'事项', value:'合成待办'}, {label:'发起人', value:'甲'}, {label:'日期', value:'2026-12-29'}, ...fields,
+    ], sections:[
+      {id:kind.replace('_','-')+'-information', kind:'facts', title:'核对信息', fields},
+      {id:kind.replace('_','-')+'-rows', kind:'table', title:'明细', columns:[{key:'a', label:'人员'}],
+        rows:[{id:'1', cells:{a:'乙'}},{id:'2', cells:{a:'丙'}}]},
+      {id:'original-fields', kind:'facts', title:'原始字段', fields:[{label,value:'全部选项'}]},
+    ]}, kind);
+    const links = descendants(target).filter(node => node.tag === 'a');
+    assert.equal(links.find(link => link.textContent === value)?.href, '#review-section-0-field-0');
+    assert.ok(!links.some(link => link.textContent === '全部选项'));
+    assert.deepEqual(descendants(target).filter(node => node.tag === 'tr' && node.dataset.rowId).map(node => node.dataset.rowId), ['1', '2']);
+    assert.match(target.textContent, /待办日期2026-12-29/);
+  }
 });

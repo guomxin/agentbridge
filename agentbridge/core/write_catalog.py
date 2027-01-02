@@ -159,7 +159,11 @@ from agentbridge.adapters.seeyon_pending_actions import (
     ANNUAL_LEAVE_QUOTA_APPROVAL_PREPARE_CAPABILITY,
     ANNUAL_LEAVE_QUOTA_APPROVE_CAPABILITY,
     PRODUCT_INITIATION_APPROVAL_PREPARE_CAPABILITY,
+    RESEARCH_PROJECT_APPROVAL_PREPARE_CAPABILITY,
+    CONFIG_LIBRARY_APPROVAL_PREPARE_CAPABILITY,
     PRODUCT_INITIATION_APPROVE_CAPABILITY,
+    RESEARCH_PROJECT_APPROVE_CAPABILITY,
+    CONFIG_LIBRARY_APPROVE_CAPABILITY,
     OVERTIME_APPROVAL_FIELD_CARD_SCHEMA,
     OVERTIME_APPROVAL_PREPARE_CAPABILITY,
     OVERTIME_APPROVE_CAPABILITY,
@@ -198,6 +202,8 @@ from agentbridge.adapters.seeyon_pending_actions import (
     approve_leave_request,
     approve_annual_leave_quota,
     approve_product_initiation,
+    approve_research_project,
+    approve_config_library,
     approve_overtime,
     approve_resignation,
     approve_work_handover,
@@ -212,6 +218,8 @@ from agentbridge.adapters.seeyon_pending_actions import (
     prepare_leave_approval,
     prepare_annual_leave_quota_approval,
     prepare_product_initiation_approval,
+    prepare_research_project_approval,
+    prepare_config_library_approval,
     prepare_overtime_approval,
     prepare_resignation_approval,
     prepare_work_handover_approval,
@@ -295,6 +303,12 @@ _TRUSTED_WRITE_DEFINITIONS.update(
         ].legacy_definition(),
         PRODUCT_INITIATION_APPROVAL_PREPARE_CAPABILITY: OA_WRITE_DECLARATIONS[
             PRODUCT_INITIATION_APPROVAL_PREPARE_CAPABILITY
+        ].legacy_definition(),
+        RESEARCH_PROJECT_APPROVAL_PREPARE_CAPABILITY: OA_WRITE_DECLARATIONS[
+            RESEARCH_PROJECT_APPROVAL_PREPARE_CAPABILITY
+        ].legacy_definition(),
+        CONFIG_LIBRARY_APPROVAL_PREPARE_CAPABILITY: OA_WRITE_DECLARATIONS[
+            CONFIG_LIBRARY_APPROVAL_PREPARE_CAPABILITY
         ].legacy_definition(),
         RESIGNATION_APPROVAL_PREPARE_CAPABILITY: OA_WRITE_DECLARATIONS[
             RESIGNATION_APPROVAL_PREPARE_CAPABILITY
@@ -457,6 +471,18 @@ _CAPABILITY_SCOPES = {
     ],
     PRODUCT_INITIATION_APPROVE_CAPABILITY: _OA_WRITE_SCOPES[
         PRODUCT_INITIATION_APPROVE_CAPABILITY
+    ],
+    RESEARCH_PROJECT_APPROVAL_PREPARE_CAPABILITY: _OA_WRITE_SCOPES[
+        RESEARCH_PROJECT_APPROVAL_PREPARE_CAPABILITY
+    ],
+    RESEARCH_PROJECT_APPROVE_CAPABILITY: _OA_WRITE_SCOPES[
+        RESEARCH_PROJECT_APPROVE_CAPABILITY
+    ],
+    CONFIG_LIBRARY_APPROVAL_PREPARE_CAPABILITY: _OA_WRITE_SCOPES[
+        CONFIG_LIBRARY_APPROVAL_PREPARE_CAPABILITY
+    ],
+    CONFIG_LIBRARY_APPROVE_CAPABILITY: _OA_WRITE_SCOPES[
+        CONFIG_LIBRARY_APPROVE_CAPABILITY
     ],
     RESIGNATION_APPROVAL_PREPARE_CAPABILITY: _OA_WRITE_SCOPES[
         RESIGNATION_APPROVAL_PREPARE_CAPABILITY

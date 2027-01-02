@@ -43,10 +43,14 @@ def test_inventory_is_exhaustive_and_trusted_calls_are_disjoint():
         return sha256("\n".join(sorted(names)).encode()).hexdigest()
 
     public = set(AGENT_FACING_TOOL_SCOPE_REQUIREMENTS)
-    assert set(NAMES.values()) == public and len(public) == 120
-    assert stamp(public - {NAMES["T035"], NAMES["T112"]}) == LEGACY
-    assert stamp(public) == UNIFIED
-    assert len(trusted.REVIEWED) == 38
+    assert set(NAMES.values()) == public and len(public) == 122
+    assert NAMES["T121"] == "oa_research_project_approval_prepare"
+    assert NAMES["T122"] == "oa_config_library_approval_prepare"
+    baseline = public - {NAMES["T121"], NAMES["T122"]}
+    assert stamp(baseline - {NAMES["T035"], NAMES["T112"]}) == LEGACY
+    assert stamp(baseline) == UNIFIED
+    assert {NAMES["T121"], NAMES["T122"]} <= set(trusted.REVIEWED)
+    assert len(trusted.REVIEWED) == 40
     assert len(authoring.KEYS) == 11 and len(plans.KEYS) == 4
     functions = {k.removeprefix("agentbridge_skill_authoring_")
                  for k in set(authoring.KEYS) | authoring.OPENCLAW_KEYS}
@@ -62,7 +66,7 @@ def test_inventory_is_exhaustive_and_trusted_calls_are_disjoint():
     assert set(plans.KEYS) == {NAMES[f"T{n}"] for n in range(104, 108)}
     text = ADMISSION.read_text(encoding="utf-8").split("## 内部调用隔离清单", 1)[1].split("## 防止漏接或越权", 1)[0]
     private = set(re.findall(r"`([a-z_0-9]+)`", text))
-    assert len(private) == 74 and private.isdisjoint(public | set(authoring.KEYS) | authoring.OPENCLAW_KEYS)
+    assert len(private) == 76 and private.isdisjoint(public | set(authoring.KEYS) | authoring.OPENCLAW_KEYS)
 
 
 def _bind_tasks(svc, monkeypatch):
@@ -214,7 +218,7 @@ def test_autonomy_private_calls_cannot_be_discovered_submitted_or_planned(conver
     aliases = {"oa.attendance_confirmation.confirm": "oa_attendance_confirm",
                "smartlight.alarm.dispose": "smartlight_rtu_alarm_dispose"}
     registered = set(_TRUSTED_WRITE_COMMITS)
-    assert len(registered) == 34 and len(commits) == 33 and len(private) == 74
+    assert len(registered) == 36 and len(commits) == 35 and len(private) == 76
     assert {aliases.get(k, k.replace(".", "_")) for k in registered - {"oa.meeting.reply"}} == commits
     svc, start, _ = conversation
     routes = [dict(route, autonomy=True, **dict.fromkeys(catalog.SWITCHES, True))

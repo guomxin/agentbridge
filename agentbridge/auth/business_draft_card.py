@@ -17,6 +17,8 @@ from agentbridge.adapters.seeyon_pending_actions import (
     BUSINESS_SETTLEMENT_APPROVAL_FIELD_CARD_SCHEMA,
     LEAVE_APPROVAL_FIELD_CARD_SCHEMA,
     PRODUCT_INITIATION_APPROVAL_FIELD_CARD_SCHEMA,
+    RESEARCH_PROJECT_APPROVAL_FIELD_CARD_SCHEMA,
+    CONFIG_LIBRARY_APPROVAL_FIELD_CARD_SCHEMA,
 )
 from agentbridge.core.business_draft_profiles import PROFILES, profile_for_source
 
@@ -276,6 +278,10 @@ def _render_page(state: dict, token: str, path: str, nonce: str) -> str:
         default_effect = ANNUAL_LEAVE_QUOTA_APPROVAL_FIELD_CARD_SCHEMA["effect"]
     elif registered.review_kind == "product_initiation":
         default_effect = PRODUCT_INITIATION_APPROVAL_FIELD_CARD_SCHEMA["effect"]
+    elif registered.review_kind == "research_project":
+        default_effect = RESEARCH_PROJECT_APPROVAL_FIELD_CARD_SCHEMA["effect"]
+    elif registered.review_kind == "config_library":
+        default_effect = CONFIG_LIBRARY_APPROVAL_FIELD_CARD_SCHEMA["effect"]
     # Keep the bound effect verbatim. Some previews describe the resulting
     # state only, so retain the additional action scope alongside that effect.
     effect_scope = {

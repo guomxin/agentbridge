@@ -765,8 +765,8 @@ class TelegramResultViewTests(unittest.TestCase):
                 self.assertEqual(response["status"], "requires_user_action")
                 hint = response["interaction"]["display"]["actionView"]
                 self.assertIn(hint["capabilityId"], {item.commit for item in PROFILES})
-                if profile == "product_initiation":
-                    self.assertEqual(hint["capabilityId"], "oa.product_initiation.approve")
+                if profile in {"product_initiation", "research_project", "config_library"}:
+                    self.assertEqual(hint["capabilityId"], f"oa.{profile}.approve")
         self.assertEqual({item.commit for item in PROFILES} - {row["commit_capability"] for row in _TRUSTED_WRITE_DEFINITIONS.values()}, set())
         self.assertEqual(len(self.fixture.oa.writes), 0)
         self.assertEqual(self.counts()["business_draft_decisions"], 0)

@@ -23,6 +23,8 @@ _FOCUS = {
     "business_settlement": ("结算单应付金额合计", "费用明细和付款记录", "按规定结算"),
     "intellectual_property_declaration": ("申报的知识产权类型", "权属信息及申报材料", "办理申报手续"),
     "product_initiation": ("产品立项申请日期", "产品信息、立项类型和立项材料", "办理产品立项手续"),
+    "research_project": ("研发立项填写日期", "项目任务、工时和进度计划", "办理研发项目立项手续"),
+    "config_library": ("配置库申请时间", "产品信息、配置库属性和开发小组分工", "办理配置库申请手续"),
     "efficiency_data": ("效能数据单据日期", "统计周期和指标口径", "按流程报送"),
     "standard_collaboration": ("协同事项日期", "正文所列要求和办理范围", "按流程办理"),
 }
@@ -141,6 +143,8 @@ def _anchor(kind, review):
         "work_handover": "交接日期",
         "flight_application": "申请日期",
         "product_initiation": "申请日期",
+        "research_project": "填写日期",
+        "config_library": "申请时间",
         "efficiency_data": "日期",
         "standard_collaboration": "日期",
     }[kind]

@@ -120,6 +120,8 @@ class BusinessDraftCardTests(unittest.TestCase):
             ("oa.business_settlement.approval", "", "不登记或执行付款"),
             ("oa.annual_leave_quota.approval", "", "不修改处理方式或年假天数"),
             ("oa.product_initiation.approval", "", "不修改产品信息或立项材料"),
+            ("oa.research_project.approval", "", "不修改项目任务、工时或计划"),
+            ("oa.config_library.approval", "", "不创建配置库或修改成员权限"),
             ("oa.intellectual_property_reward.acknowledgement", "仅记录本人的阅办知会", "仅记录本人的阅办知会"),
             ("smartlight.alarm.remark.update", "", "留空会清除原备注"),
         ):

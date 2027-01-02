@@ -27,13 +27,13 @@ FIELD_LABELS = {
 _OPTIONAL_VALUES = {"field0008_id", "field0010_id", "field0015_id"}
 
 
-def _validated_files(files) -> list[dict]:
+def validate_cap4_files(files) -> list[dict]:
     if not isinstance(files, list) or not 1 <= len(files) <= 40:
-        raise ValueError("The product initiation materials are missing or incomplete.")
+        raise ValueError("The CAP4 materials are missing or incomplete.")
     result, seen = [], set()
     for item in files:
         if not isinstance(item, dict):
-            raise ValueError("The product initiation attachment is invalid.")
+            raise ValueError("The CAP4 attachment is invalid.")
         file_id, name, size = item.get("id"), item.get("name"), item.get("size")
         if (
             not isinstance(file_id, str) or not re.fullmatch(r"-?[1-9][0-9]{0,19}", file_id)
@@ -41,7 +41,7 @@ def _validated_files(files) -> list[dict]:
             or any(ord(c) < 32 for c in name)
             or not isinstance(size, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", size)
         ):
-            raise ValueError("The product initiation attachment identity is incomplete or ambiguous.")
+            raise ValueError("The CAP4 attachment identity is incomplete or ambiguous.")
         seen.add(file_id)
         result.append({"id": file_id, "name": name, "size": size})
     return result
@@ -76,7 +76,7 @@ def product_initiation_business_snapshot(page) -> dict:
             raise ValueError
     except ValueError:
         raise ValueError("The product initiation application date is invalid.") from None
-    files = _validated_files(data.get("files"))
+    files = validate_cap4_files(data.get("files"))
     if values["field0014_id"] != "\n".join(item["name"] for item in files):
         raise ValueError("The displayed product initiation materials do not match the attachments.")
     archive_label = data.get("archive_label")

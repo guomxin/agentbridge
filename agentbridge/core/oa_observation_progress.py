@@ -29,6 +29,8 @@ LABELS = {
     "oa.resignation.approve": "离职审批",
     "oa.work_handover.approve": "工作交接审批",
     "oa.product_initiation.approve": "产品立项审批",
+    "oa.research_project.approve": "研发项目立项审批",
+    "oa.config_library.approve": "配置库申请审批",
     "oa.intellectual_property_declaration.approve": "知识产权申报审批",
     "oa.flight_application.approve": "乘机申请审批",
     "oa.weekly_report.acknowledge": "周报知会",

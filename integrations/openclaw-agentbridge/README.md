@@ -23,6 +23,11 @@ Workspace 的“查询 OA 待办”与 Telegram 选择页的“重新查询”�
 固定 `oa.workflow.pending.list`；丢失响应使用同一请求标识恢复，不继承旧批次或选择。
 查询完成后的办理仍要求当前助手说明、材料校验及用户最终确认，查询不会授权或提交业务。
 
+研发项目立项书和配置库申请单分别使用 `oa_research_project_approval_prepare` 和
+`oa_config_library_approval_prepare`，对应 `oa.research_project.approve` 和
+`oa.config_library.approve` 独立权限。仅支持产品类项目的审批和产品配置库的研发审核，
+逐单确认同意。即使项目同名也要按原待办的实际表单核对。
+
 产品立项审批需要独立权限 `oa.product_initiation.approve`。用户可在待办中选择一份或多份
 「【研发】产品立项审批单」，通过“核对产品立项”逐项检查只读信息和立项材料。每项仅支持同意，
 须单独确认。单项准备使用 `oa_product_initiation_approval_prepare`，批量准备使用

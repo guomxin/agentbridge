@@ -73,6 +73,8 @@ from agentbridge.adapters.seeyon_pending_actions import (
     ATTENDANCE_CONFIRMATION_FIELD_CARD_SCHEMA,
     ANNUAL_LEAVE_QUOTA_APPROVAL_FIELD_CARD_SCHEMA,
     PRODUCT_INITIATION_APPROVAL_FIELD_CARD_SCHEMA,
+    RESEARCH_PROJECT_APPROVAL_FIELD_CARD_SCHEMA,
+    CONFIG_LIBRARY_APPROVAL_FIELD_CARD_SCHEMA,
     BUSINESS_TRIP_APPROVAL_FIELD_CARD_SCHEMA,
     BUSINESS_SETTLEMENT_APPROVAL_FIELD_CARD_SCHEMA,
     EFFICIENCY_DATA_APPROVAL_FIELD_CARD_SCHEMA,
@@ -110,6 +112,8 @@ from agentbridge.adapters.seeyon_pending_actions import (
     approve_work_handover,
     approve_annual_leave_quota,
     approve_product_initiation,
+    approve_research_project,
+    approve_config_library,
     confirm_attendance,
     preflight_pending_action,
     prepare_attendance_confirmation,
@@ -130,6 +134,8 @@ from agentbridge.adapters.seeyon_pending_actions import (
     prepare_work_handover_approval,
     prepare_annual_leave_quota_approval,
     prepare_product_initiation_approval,
+    prepare_research_project_approval,
+    prepare_config_library_approval,
 )
 from agentbridge.adapters.seeyon_pending_batch import (
     PENDING_BATCH_INPUT_SCHEMA,
@@ -245,6 +251,20 @@ _PENDING_ACTION_BINDINGS = {
         commit_function=approve_product_initiation,
         field_message="The product initiation approval opinion must be entered in the trusted field card.",
         authorization_message="The product initiation approval requires trusted confirmation.",
+    ),
+    'research_project': _PendingActionBinding(
+        field_schema=RESEARCH_PROJECT_APPROVAL_FIELD_CARD_SCHEMA,
+        prepare_function=prepare_research_project_approval,
+        commit_function=approve_research_project,
+        field_message="The research project approval opinion must be entered in the trusted field card.",
+        authorization_message="The research project approval requires trusted confirmation.",
+    ),
+    'config_library': _PendingActionBinding(
+        field_schema=CONFIG_LIBRARY_APPROVAL_FIELD_CARD_SCHEMA,
+        prepare_function=prepare_config_library_approval,
+        commit_function=approve_config_library,
+        field_message="The config library approval opinion must be entered in the trusted field card.",
+        authorization_message="The config library approval requires trusted confirmation.",
     ),
     'resignation': _PendingActionBinding(
         field_schema=RESIGNATION_APPROVAL_FIELD_CARD_SCHEMA,

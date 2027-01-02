@@ -87,10 +87,20 @@ def review_materials(profile, detail, business_snapshot=None):
     if profile == "flight_application" and snapshot:
         from agentbridge.adapters.seeyon_flight_application import FIELD_LABELS, LEG_FIELDS
         sections.append(_table("flight-legs", "航段明细", snapshot, FIELD_LABELS, LEG_FIELDS))
+    if profile in {"research_project", "config_library"} and snapshot:
+        from agentbridge.adapters.seeyon_research_forms import FORMS, ROWS, summary_fields
+        title, table = (("研发项目立项", "销售合同明细") if profile == "research_project"
+                        else ("配置库申请", "开发小组明细"))
+        prefix = profile.replace("_", "-")
+        sections.append({"id": prefix + "-information", "title": title + "信息（只读）",
+                         "kind": "facts", "fields": summary_fields(profile, snapshot)})
+        labels = {key: label for key, (label, _) in FORMS[profile].items()}
+        sections.append(_table(prefix + "-rows", table, snapshot, labels, ROWS[profile]))
     if profile == "product_initiation" and snapshot:
         from agentbridge.adapters.seeyon_product_initiation import product_initiation_summary_fields
         sections.append({"id": "product-initiation-information", "title": "产品立项信息（只读）", "kind": "facts",
                          "fields": product_initiation_summary_fields(snapshot)})
+    if profile in {"product_initiation", "research_project"} and snapshot.get("files"):
         # Expand the CAP4 group without hiding separate workflow attachments.
         files = [{"name": item["name"]} for item in snapshot["files"]]
         remaining = material["attachments"]

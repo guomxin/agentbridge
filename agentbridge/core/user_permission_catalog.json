@@ -492,6 +492,38 @@
       "resource": "绑定下游账号实际可见范围"
     },
     {
+      "id": "oa.research_project.approve",
+      "label": "研发项目立项审批",
+      "capabilities": [
+        "oa.research_project.approval.prepare",
+        "oa.research_project.approve"
+      ],
+      "tools": [
+        "oa_research_project_approval_prepare"
+      ],
+      "legacy_scopes": [
+        "oa:write:approval"
+      ],
+      "dependencies": "可信表单/流程类型核验；查列表或详情另需 oa.workflow.read",
+      "resource": "绑定下游账号实际可见范围"
+    },
+    {
+      "id": "oa.config_library.approve",
+      "label": "配置库申请审批",
+      "capabilities": [
+        "oa.config_library.approval.prepare",
+        "oa.config_library.approve"
+      ],
+      "tools": [
+        "oa_config_library_approval_prepare"
+      ],
+      "legacy_scopes": [
+        "oa:write:approval"
+      ],
+      "dependencies": "可信表单/流程类型核验；查列表或详情另需 oa.workflow.read",
+      "resource": "绑定下游账号实际可见范围"
+    },
+    {
       "id": "oa.resignation.approve",
       "label": "离职审批",
       "capabilities": [

@@ -34,8 +34,8 @@ def test_fixed_preparations_never_enable_commit_replay():
             }} <= OA_REQUEST_FIRST_PREPARATIONS
     assert "oa.workflow.revoke.prepare" in OA_REQUEST_FIRST_PREPARATIONS
     assert OA_REQUEST_FIRST_COMMITS == {k for k in _TRUSTED_WRITE_COMMITS if k.startswith("oa.")}
-    assert len(OA_REQUEST_FIRST_COMMITS) == 29
-    assert len(OA_REQUEST_FIRST_PREPARATIONS) == 31
+    assert len(OA_REQUEST_FIRST_COMMITS) == 31
+    assert len(OA_REQUEST_FIRST_PREPARATIONS) == 33
 
 
 @pytest.mark.parametrize("capability", ["oa.meeting.create.prepare", "oa.meeting_room.application.prepare"])

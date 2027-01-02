@@ -94,6 +94,8 @@ _WORKFLOW_ALIASES = {
     "知识产权奖励": "intellectual_property_reward",
     "产品立项": "product_initiation",
     "产品立项审批单": "product_initiation",
+    "研发项目立项书": "research_project",
+    "配置库申请单": "config_library",
     "产品审批": "product_initiation",
     "产品审批单": "product_initiation",
     "年假": "annual_leave_quota",

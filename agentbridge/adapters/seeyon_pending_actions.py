@@ -27,6 +27,7 @@ from agentbridge.adapters.seeyon_business_trip import (
 from agentbridge.adapters.seeyon_flight_application import (
     flight_application_business_snapshot, flight_application_summary_fields,
 )
+from agentbridge.adapters import seeyon_research_forms as research_forms
 from agentbridge.adapters.seeyon_product_initiation import (
     FIELD_LABELS as PRODUCT_INITIATION_FIELDS,
     TEMPLATE_ID as PRODUCT_INITIATION_TEMPLATE_ID,
@@ -80,7 +81,11 @@ LEAVE_APPROVE_CAPABILITY = "oa.leave.approve"
 ANNUAL_LEAVE_QUOTA_APPROVAL_PREPARE_CAPABILITY = "oa.annual_leave_quota.approval.prepare"
 ANNUAL_LEAVE_QUOTA_APPROVE_CAPABILITY = "oa.annual_leave_quota.approve"
 PRODUCT_INITIATION_APPROVAL_PREPARE_CAPABILITY = "oa.product_initiation.approval.prepare"
+RESEARCH_PROJECT_APPROVAL_PREPARE_CAPABILITY = "oa.research_project.approval.prepare"
+CONFIG_LIBRARY_APPROVAL_PREPARE_CAPABILITY = "oa.config_library.approval.prepare"
 PRODUCT_INITIATION_APPROVE_CAPABILITY = "oa.product_initiation.approve"
+RESEARCH_PROJECT_APPROVE_CAPABILITY = "oa.research_project.approve"
+CONFIG_LIBRARY_APPROVE_CAPABILITY = "oa.config_library.approve"
 RESIGNATION_APPROVAL_PREPARE_CAPABILITY = "oa.resignation.approval.prepare"
 RESIGNATION_APPROVE_CAPABILITY = "oa.resignation.approve"
 WORK_HANDOVER_APPROVAL_PREPARE_CAPABILITY = "oa.work_handover.approval.prepare"
@@ -209,6 +214,18 @@ PRODUCT_INITIATION_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
     schema_version="agentbridge.oa_product_initiation_approval_fields.v1",
     title="填写产品立项审批意见",
     effect="同意当前产品立项审批单，不修改产品信息或立项材料",
+    submit_label="提交审批意见",
+)
+RESEARCH_PROJECT_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
+    schema_version="agentbridge.oa_research_project_approval_fields.v1",
+    title="填写研发项目立项审批意见",
+    effect="同意当前研发项目立项书，不修改项目任务、工时或计划",
+    submit_label="提交审批意见",
+)
+CONFIG_LIBRARY_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
+    schema_version="agentbridge.oa_config_library_approval_fields.v1",
+    title="填写配置库申请审批意见",
+    effect="同意当前配置库申请单的研发审核，不创建配置库或修改成员权限",
     submit_label="提交审批意见",
 )
 RESIGNATION_APPROVAL_FIELD_CARD_SCHEMA = _opinion_card(
@@ -548,6 +565,50 @@ _PROFILES = {
         "authorize_label": "授权审批通过",
         "business_snapshot_policy": "product_initiation_v1",
     },
+    "research_project": {
+        "prepare_capability": RESEARCH_PROJECT_APPROVAL_PREPARE_CAPABILITY,
+        "commit_capability": RESEARCH_PROJECT_APPROVE_CAPABILITY,
+        "contract_version": "seeyon-research-project-approval-v1",
+        "plan_schema": "agentbridge.oa_research_project_approval_plan.v1",
+        "result_schema": "agentbridge.oa_research_project_approval_result.v1",
+        "business_intent": "approve_research_project",
+        "title_rule": {"kind": "named", "value": "【研发】研发项目立项书-"},
+        "required_fields": {"研发项目名称", "研发立项类型", "研发项目编号", "研发项目任务", "是否新建配置库"},
+        "allowed_fields": None,
+        "template_id": "3848631999319592188",
+        "form_app_id": "7935401510799270433",
+        "node_policies": {"approve"},
+        "node_policy_names": {"审批"},
+        "action_kind": "approval",
+        "attitude_code": "agree",
+        "action_display": "同意研发项目立项",
+        "summary_title": "审批研发项目立项书",
+        "summary_effect": "同意当前研发项目立项书，不修改项目任务、工时或计划",
+        "authorize_label": "授权审批通过",
+        "business_snapshot_policy": "research_project_v1",
+    },
+    "config_library": {
+        "prepare_capability": CONFIG_LIBRARY_APPROVAL_PREPARE_CAPABILITY,
+        "commit_capability": CONFIG_LIBRARY_APPROVE_CAPABILITY,
+        "contract_version": "seeyon-config-library-approval-v1",
+        "plan_schema": "agentbridge.oa_config_library_approval_plan.v1",
+        "result_schema": "agentbridge.oa_config_library_approval_result.v1",
+        "business_intent": "approve_config_library",
+        "title_rule": {"kind": "named", "value": "【研发】配置库申请单(", "suffix": ")"},
+        "required_fields": {"申请人", "配置库类型", "产品名称", "产品库属性", "开发组长"},
+        "allowed_fields": None,
+        "template_id": "2799031709043477377",
+        "form_app_id": "-2244179114085627917",
+        "node_policies": {"研发审核"},
+        "node_policy_names": {"研发审核"},
+        "action_kind": "approval",
+        "attitude_code": "agree",
+        "action_display": "同意配置库申请",
+        "summary_title": "审批配置库申请单",
+        "summary_effect": "同意当前配置库申请单的研发审核，不创建配置库或修改成员权限",
+        "authorize_label": "授权审批通过",
+        "business_snapshot_policy": "config_library_v1",
+    },
     "resignation": {
         "prepare_capability": RESIGNATION_APPROVAL_PREPARE_CAPABILITY,
         "commit_capability": RESIGNATION_APPROVE_CAPABILITY,
@@ -760,6 +821,8 @@ _SPECIALIZED_TITLE_MARKERS = (
     "【用印】",
     "【知识产权】",
     "产品立项审批单",
+    "研发项目立项书",
+    "配置库申请单",
     "产品审批单",
     "乘坐飞机申请单",
 )
@@ -915,6 +978,46 @@ def approve_product_initiation(
         worker,
         plan,
         profile_key="product_initiation",
+        enter_commit_boundary=enter_commit_boundary,
+    )
+
+
+def prepare_research_project_approval(adapter, worker, arguments: dict) -> dict:
+    return _prepare_pending_action(adapter, worker, arguments, "research_project")
+
+
+def approve_research_project(
+    adapter,
+    worker,
+    plan: dict,
+    *,
+    enter_commit_boundary: Callable[[], None],
+) -> dict:
+    return _commit_pending_action(
+        adapter,
+        worker,
+        plan,
+        profile_key="research_project",
+        enter_commit_boundary=enter_commit_boundary,
+    )
+
+
+def prepare_config_library_approval(adapter, worker, arguments: dict) -> dict:
+    return _prepare_pending_action(adapter, worker, arguments, "config_library")
+
+
+def approve_config_library(
+    adapter,
+    worker,
+    plan: dict,
+    *,
+    enter_commit_boundary: Callable[[], None],
+) -> dict:
+    return _commit_pending_action(
+        adapter,
+        worker,
+        plan,
+        profile_key="config_library",
         enter_commit_boundary=enter_commit_boundary,
     )
 
@@ -1211,6 +1314,7 @@ def preflight_pending_action(
 
 
 _COLLABORATION_BODY_TYPES = {
+    "research_project": "20", "config_library": "20",
     "standard_collaboration": "10", "efficiency_data": "10", "weekly_report": "20",
     "quarterly_performance": "20", "intellectual_property_reward": "20",
 }
@@ -1226,7 +1330,8 @@ def _check_pending_identity(source: dict, profile_key: str | None, frozen_target
     if body in ("10", "20") and body != _COLLABORATION_BODY_TYPES[profile_key]:
         raise PendingActionContractMismatch("The OA pending body type contradicts the workflow profile.")
     policy = facts.get("node_policy_name")
-    if policy in ("审批", "知会") and policy not in profile["node_policy_names"]:
+    check_policy = policy in ("审批", "知会") or (policy and profile_key in research_forms.FORMS)
+    if check_policy and policy not in profile["node_policy_names"]:
         raise PendingActionContractMismatch("The OA pending node contradicts the workflow profile.")
     template = facts.get("template_id")
     if template and ("" if template == "null" else template) != profile["template_id"]:
@@ -1386,7 +1491,12 @@ def _validate_target(
 ) -> dict:
     _check_pending_materials(profile_key, profile, source, detail)
     signals = page.evaluate(_PAGE_CONTRACT_SCRIPT, affair_id)
-    return _validate_target_signals(profile_key, profile, detail, signals, page)
+    validated = _validate_target_signals(profile_key, profile, detail, signals, page)
+    if profile_key == "research_project":
+        project = next(f for f in validated["business_snapshot"]["fields"] if f["id"] == "field0001_id")
+        if source.get("title") != profile["title_rule"]["value"] + project["value"]:
+            raise PendingActionContractMismatch("The R&D project title does not match the form.")
+    return validated
 
 
 def _validate_target_signals(profile_key: str, profile: dict, detail: dict, signals: dict, page) -> dict:
@@ -1468,6 +1578,15 @@ def _validate_target_signals(profile_key: str, profile: dict, detail: dict, sign
     elif profile.get("business_snapshot_policy") == "leave_approval_v1":
         signals = dict(signals)
         signals["business_snapshot"] = _leave_business_snapshot(page)
+    elif profile_key in research_forms.FORMS:
+        if (node_policy not in profile["node_policies"] or node_policy_name not in profile["node_policy_names"]
+                or attitudes != {"agree", "disagree"} or str(identity.get("body_type")).upper() not in {"20", "FORM"}
+                or not str(identity.get("form_record_id") or "").strip()):
+            raise PendingActionContractMismatch("The R&D approval node or form record is inconsistent.")
+        try:
+            signals = {**signals, "business_snapshot": research_forms.research_snapshot(page, profile_key)}
+        except ValueError as exc:
+            raise PendingActionContractMismatch(str(exc)) from exc
     elif profile.get("business_snapshot_policy") == "product_initiation_v1":
         if node_policy != "approve" or node_policy_name != "审批" or attitudes != {"agree", "disagree"}:
             raise PendingActionContractMismatch("The product initiation approval node is inconsistent.")
@@ -2269,6 +2388,8 @@ def _summary(
                 fields.append({"label": label, "value": snapshot[name]})
     elif profile_key == "business_settlement":
         fields.extend(business_settlement_summary_fields(target["business_snapshot"]))
+    elif profile_key in research_forms.FORMS:
+        fields.extend(research_forms.summary_fields(profile_key, target["business_snapshot"]))
     elif profile_key == "product_initiation":
         fields.extend(product_initiation_summary_fields(target["business_snapshot"]))
     elif profile_key == "annual_leave_quota":
@@ -2347,9 +2468,14 @@ def _validate_plan(plan: dict, profile_key: str, profile: dict) -> None:
         )
 
 
+# A project name can contain other workflow keywords. Keep routing priority
+# independent of the registry order exposed to clients.
+_TITLE_PROFILES = sorted(_PROFILES.items(), key=lambda item: item[1]["title_rule"]["kind"] != "named")
+
+
 def pending_action_profile_for_title(title: str) -> dict | None:
     """Return a routing candidate; the existing node/form preflight remains mandatory."""
-    for key, profile in _PROFILES.items():
+    for key, profile in _TITLE_PROFILES:
         if _title_matches(profile["title_rule"], title):
             return {
                 "profile": key,
@@ -2362,6 +2488,10 @@ def pending_action_profile_for_title(title: str) -> dict | None:
 def _title_matches(rule: dict, title: str) -> bool:
     kind = rule.get("kind")
     value = str(rule.get("value") or "")
+    if kind == "named":
+        suffix = rule.get("suffix", "")
+        return (title.startswith(value) and title.endswith(suffix)
+                and bool(title[len(value):len(title) - len(suffix)].strip()))
     if kind == "contains":
         return value in title
     if kind == "optional_auto_prefix":

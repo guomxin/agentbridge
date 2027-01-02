@@ -108,6 +108,8 @@ WORKFLOW_NAMES = {
     "intellectual_property_declaration": "知识产权申报",
     "intellectual_property_reward": "知识产权奖励",
     "product_initiation": "产品立项审批",
+    "research_project": "研发项目立项书",
+    "config_library": "配置库申请单",
     "overtime": "加班申请",
     "leave": "请假申请",
     "annual_leave_quota": "年假剩余额度处理",

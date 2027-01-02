@@ -102,7 +102,7 @@ def test_business_views_match_closed_schema_and_ignore_arbitrary_payload_labels(
         schema["properties"]["display"]["properties"]["businessView"]["properties"]["profileId"]["enum"]
     )
     assert set(BUSINESS_VIEWS.keys()) == set(bview_def)
-    assert len(BUSINESS_VIEWS) == 31
+    assert len(BUSINESS_VIEWS) == 33
 
     for profile_id, (view_kind, expected_label) in BUSINESS_VIEWS.items():
         card = _interaction(
@@ -160,6 +160,8 @@ def test_action_labels_and_batch_progress_labels():
     assert primary["text"] == "第 2/4 项 · 核对请假材料"
     assert primary["web_app"]["url"] == auth["presentation"]["url"]
     assert ACTION_LABELS["oa.product_initiation.approve"] == "核对产品立项"
+    assert ACTION_LABELS["oa.research_project.approve"] == "核对研发项目立项"
+    assert ACTION_LABELS["oa.config_library.approve"] == "核对配置库申请"
     assert ACTION_LABELS["oa.attendance_confirmation.confirm"] == "核对月度考勤"
     assert ACTION_LABELS["smartlight.alarm.dispose"] == "核对 RTU 告警处置"
 

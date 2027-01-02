@@ -44,7 +44,7 @@ def test_all_field_profiles_plus_fieldless_and_mixed_batch_over_real_http(tmp_pa
     try:
         actual = {case["capability"] for case in fixture.meta["material_cases"]}
         assert actual == {profile.prepare for profile in PROFILES} | set(FIELDLESS)
-        assert len(actual) == 34 and len(PROFILES) == 31
+        assert len(actual) == 36 and len(PROFILES) == 33
         assert set(FULL_REVIEW_PROFILES) == {profile.review_kind for profile in PROFILES if profile.view_kind == "approval"}
         assert len(ALL_PENDING_PROFILES) == 14  # Historical benchmark remains fixed.
         with serving(fixture):
@@ -68,13 +68,13 @@ def test_all_field_profiles_plus_fieldless_and_mixed_batch_over_real_http(tmp_pa
                 if index == 0:
                     case = {**case, "input_id": result["nextAction"]["inputSubmissionId"],
                         "input_interaction": result["interaction"]["interactionId"]}
-        assert len(rows) == 56
+        assert len(rows) == 60
         assert {row["capability"] for row in rows} == {profile.commit for profile in PROFILES} | {
             "smartlight.alarm.work_area.submit", "smartlight.alarm.work_area.revoke", "smartlight.alarm.dispose"}
         assert sum("synthetic OA prepare/commit boundary" in row["evidenceBoundary"] for row in rows) == len(SYNTHETIC_BINDINGS) == 8
         audit = fixture.audit()
-        assert audit["decisions"] == 53 and audit["authorizations"] == {"consumed": 56}
-        assert audit["syntheticWrites"] == 56 and audit["coordinatorErrors"] == []
+        assert audit["decisions"] == 57 and audit["authorizations"] == {"consumed": 60}
+        assert audit["syntheticWrites"] == 60 and audit["coordinatorErrors"] == []
         assert audit["modelDispatches"] == 0
         (tmp_path / "coverage-report.json").write_text(json.dumps({"rows": rows, "audit": audit}, ensure_ascii=False, indent=2))
     finally:
@@ -83,6 +83,7 @@ def test_all_field_profiles_plus_fieldless_and_mixed_batch_over_real_http(tmp_pa
 
 @pytest.mark.parametrize("profile,field_id", [("business_settlement", "field0002_id"),
     ("product_initiation", "field0012_id"),
+    ("research_project", "field0011_id"), ("config_library", "field0019_id"),
     ("quarterly_performance", "field0006_id"), ("intellectual_property_reward", "field0008_id")])
 def test_added_profile_raw_material_change_rejects_old_confirmation_without_effect(tmp_path, profile, field_id):
     fixture = CardMaterialAcceptanceFixture(tmp_path, seed="empty")

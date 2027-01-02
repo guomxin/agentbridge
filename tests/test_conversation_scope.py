@@ -65,15 +65,20 @@ def test_scope_without_query(lab, shared_oa):
     assert not lab.oa.writes
 
 
-def test_product_shorthand_previews_only_the_matching_rows_and_requires_selection(lab, shared_oa):
+@pytest.mark.parametrize("profile,query,title", [
+    ("product_initiation", "产品审批单", "产品立项审批单"),
+    ("research_project", "研发项目立项书", "研发项目立项书"),
+    ("config_library", "配置库申请单", "配置库申请单"),
+])
+def test_workflow_previews_only_the_matching_rows_and_requires_selection(lab, shared_oa, profile, query, title):
     lab.oa.data["affairs"].clear()
-    for n, kind in enumerate(("product_initiation", "leave", "product_initiation"), 1):
+    for n, kind in enumerate((profile, "leave", profile), 1):
         lab.oa.add_affair(f"synthetic-{n}", profile=kind)
     shared_oa(QUERY)
     cases.displayed(lab)
-    preview, _ = shared_oa("办理待办里的产品审批单")
+    preview, _ = shared_oa(f"办理待办里的{query}")
     assert "匹配 2 项" in preview and "第 1、3 项待办" in preview
-    assert "产品立项审批单" in preview and "请假" not in preview
+    assert title in preview and "请假" not in preview
     with lab.service.tasks._connect() as db:
         assert not db.execute("SELECT 1 FROM conversation_pending WHERE profile!='query'").fetchone()
         assert not db.execute("SELECT 1 FROM write_authorizations").fetchone()

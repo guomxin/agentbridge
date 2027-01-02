@@ -52,7 +52,7 @@ def view(tmp_path, monkeypatch):
 def test_full_catalog_matches_documented_batches_and_excludes_private_calls(view):
     document = (ROOT / "docs/测试与验收/统一会话业务工具准入清单.md").read_text(encoding="utf-8")
     rows = [line.split("|") for line in document.splitlines() if line.startswith("| T")]
-    assert [row[1].strip() for row in rows] == [f"T{i:03d}" for i in range(1, 121)]
+    assert [row[1].strip() for row in rows] == [f"T{i:03d}" for i in range(1, 123)]
     aliases = {"smartlight_leakage_analysis", "smartlight_leakage_summary"}
     expected = {row[3].strip(" `") for row in rows
                 if row[-3].strip() in {"2", "3", "4", "5", "6", "9"}}
@@ -63,7 +63,7 @@ def test_full_catalog_matches_documented_batches_and_excludes_private_calls(view
 
     section = document.split("## 内部调用隔离清单", 1)[1].split("## 防止漏接或越权", 1)[0]
     internal = set(re.findall(r"`([a-z_0-9]+)`", section))
-    assert len(internal) == 74
+    assert len(internal) == 76
     assert internal.isdisjoint(index)
     for key in internal | aliases:
         with pytest.raises(ValueError):

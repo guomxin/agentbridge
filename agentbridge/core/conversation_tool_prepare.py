@@ -22,6 +22,7 @@ oa.efficiency_data.approval.prepare oa.flight_application.approval.prepare
 oa.intellectual_property_declaration.approval.prepare oa.intellectual_property_reward.acknowledgement.prepare
 oa.labor_contract_renewal.approval.prepare oa.leave.approval.prepare oa.meeting.reply.prepare
 oa.missed_punch.approval.prepare oa.overtime.approval.prepare oa.product_initiation.approval.prepare
+oa.research_project.approval.prepare oa.config_library.approval.prepare
 oa.quarterly_performance.acknowledgement.prepare oa.resignation.approval.prepare
 oa.standard_collaboration.approval.prepare oa.travel_expense.approval.prepare
 oa.weekly_report.acknowledgement.prepare oa.work_handover.approval.prepare
